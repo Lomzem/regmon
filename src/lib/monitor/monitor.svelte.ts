@@ -1,5 +1,5 @@
 import { Cause, Effect, Either, Fiber } from 'effect';
-import mockOutput from '../../../examples/example_output.txt?raw';
+import mockOutput from '../../../examples/example_uart.txt?raw';
 import { parseSystemRdl } from '$lib/rdl/parser';
 import type { RdlError, RegisterMap } from '$lib/rdl/types';
 import { RegisterDumpAssembler } from '$lib/registers/dump';
