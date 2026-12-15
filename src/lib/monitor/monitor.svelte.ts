@@ -1,5 +1,7 @@
-import { Cause, Data, Effect, Either, Exit, Fiber } from 'effect';
+import { Cause, Data, Effect, Either, Exit, Fiber, type Scope } from 'effect';
 import mockOutput from '../../../examples/example_uart.txt?raw';
+import { DEFAULT_BRIDGE_REQUEST_TIMEOUT_MS, openBridgeTransport } from '$lib/bridge/client';
+import { DEFAULT_BRIDGE_URL, parseBridgeUrl, type BridgeTarget } from '$lib/bridge/protocol';
 import { parseSystemRdl } from '$lib/rdl/parser';
 import type { RdlError, RdlWarning, RegisterMap } from '$lib/rdl/types';
 import { RegisterDumpAssembler } from '$lib/registers/dump';
@@ -19,7 +21,8 @@ import {
 	MIN_POLL_INTERVAL_MS,
 	PersistenceError,
 	saveSettings,
-	type MonitorSettings
+	type MonitorSettings,
+	type TransportMode
 } from './persistence';
 import {
 	createSerialSnapshotTransport,
@@ -63,6 +66,10 @@ export type MonitorErrorView =
 
 export interface MonitorView {
 	readonly status: ConnectionStatus;
+	readonly transportMode: TransportMode;
+	readonly serialSupported: boolean;
+	readonly bridgeUrl: string;
+	readonly bridgeTarget: BridgeTarget | null;
 	readonly ports: readonly PortOption[];
 	readonly selectedPort: SerialPort | null;
 	readonly paused: boolean;
@@ -83,6 +90,8 @@ export interface MonitorView {
 }
 
 export type MonitorAction =
+	| { readonly type: 'set-transport-mode'; readonly mode: TransportMode }
+	| { readonly type: 'set-bridge-url'; readonly url: string }
 	| { readonly type: 'refresh-ports' }
 	| { readonly type: 'choose-port' }
 	| { readonly type: 'select-port'; readonly port: SerialPort | null }
@@ -98,8 +107,18 @@ export type MonitorAction =
 	| { readonly type: 'select-address'; readonly address: number | null }
 	| { readonly type: 'clear-log' };
 
+interface ActiveTransport {
+	readonly transport: SnapshotTransport;
+	readonly serialConnection?: SerialConnection;
+	readonly bridgeTarget: BridgeTarget | null;
+}
+
 const initialView: MonitorView = {
 	status: 'disconnected',
+	transportMode: 'serial',
+	serialSupported: false,
+	bridgeUrl: DEFAULT_BRIDGE_URL,
+	bridgeTarget: null,
 	ports: [],
 	selectedPort: null,
 	paused: false,
@@ -166,6 +185,7 @@ export class BrowserMonitor {
 	private rdlLoadGeneration = 0;
 	private closed = false;
 	private refreshQueued = false;
+	private persistedBridgeUrl = DEFAULT_BRIDGE_URL;
 	private readonly serialChange = () => this.refreshPorts();
 
 	constructor() {
@@ -176,6 +196,9 @@ export class BrowserMonitor {
 		}
 
 		this.serial = 'serial' in navigator ? navigator.serial : undefined;
+		const serialSupported = this.serial !== undefined;
+		this.patch({ serialSupported });
+
 		const storageResult = Effect.runSync(Effect.either(getBrowserStorage()));
 		if (Either.isRight(storageResult)) {
 			this.storage = storageResult.right;
@@ -185,12 +208,11 @@ export class BrowserMonitor {
 		}
 
 		if (import.meta.env.DEV) this.loadDevelopmentFixture();
-		this.restore();
+		const restoredMode = this.restore();
+		const transportMode: TransportMode = restoredMode ?? (serialSupported ? 'serial' : 'bridge');
+		this.patch({ transportMode, status: this.idleStatus(transportMode) });
 
-		if (!this.serial) {
-			this.patch({ status: 'unsupported' });
-			return;
-		}
+		if (!this.serial) return;
 
 		this.serial.addEventListener('connect', this.serialChange);
 		this.serial.addEventListener('disconnect', this.serialChange);
@@ -204,6 +226,12 @@ export class BrowserMonitor {
 	dispatch(action: MonitorAction): void {
 		if (this.closed) return;
 		switch (action.type) {
+			case 'set-transport-mode':
+				this.setTransportMode(action.mode);
+				break;
+			case 'set-bridge-url':
+				this.setBridgeUrl(action.url);
+				break;
 			case 'refresh-ports':
 				this.refreshPorts();
 				break;
@@ -270,6 +298,40 @@ export class BrowserMonitor {
 		this._view = immutableView({ ...this._view, ...patch });
 	}
 
+	private idleStatus(mode: TransportMode = this._view.transportMode): ConnectionStatus {
+		return mode === 'serial' && !this.serial ? 'unsupported' : 'disconnected';
+	}
+
+	private isSessionActive(): boolean {
+		return (
+			this._view.status === 'connecting' ||
+			this._view.status === 'connected' ||
+			this._view.status === 'disconnecting' ||
+			this.disconnecting !== undefined
+		);
+	}
+
+	private setTransportMode(mode: TransportMode): void {
+		if (this.isSessionActive() || mode === this._view.transportMode) return;
+		this.patch({
+			transportMode: mode,
+			status: this.idleStatus(mode),
+			bridgeTarget: null,
+			error: null
+		});
+		this.persist();
+	}
+
+	private setBridgeUrl(url: string): void {
+		if (this._view.transportMode === 'bridge' && this.isSessionActive()) return;
+		this.patch({ bridgeUrl: url });
+		const parsed = Effect.runSync(Effect.either(parseBridgeUrl(url)));
+		if (Either.isRight(parsed)) {
+			this.persistedBridgeUrl = parsed.right;
+			this.persist();
+		}
+	}
+
 	private setPaused(paused: boolean): void {
 		this.patch({ paused });
 		if (paused) this.clearPollTimer();
@@ -308,21 +370,25 @@ export class BrowserMonitor {
 		});
 	}
 
-	private restore(): void {
-		if (!this.storage) return;
+	private restore(): TransportMode | undefined {
+		if (!this.storage) return undefined;
 		const result = Effect.runSync(Effect.either(loadSettings(this.storage)));
 		if (Either.isLeft(result)) {
 			this.patch({ error: result.left });
-			return;
+			return undefined;
 		}
 		const value = result.right;
+		const bridgeUrl = value.bridgeUrl ?? DEFAULT_BRIDGE_URL;
+		this.persistedBridgeUrl = bridgeUrl;
 		this.patch({
 			intervalMs: value.intervalMs ?? DEFAULT_POLL_INTERVAL_MS,
-			watchlist: value.watchlist ?? []
+			watchlist: value.watchlist ?? [],
+			bridgeUrl
 		});
 		if (value.rdlSource) {
 			this.applyRdlSource(value.rdlSource, value.rdlFileName ?? '', false);
 		}
+		return value.transportMode;
 	}
 
 	private persist(): void {
@@ -331,7 +397,9 @@ export class BrowserMonitor {
 			intervalMs: this._view.intervalMs,
 			watchlist: this._view.watchlist,
 			rdlSource: this._view.rdlSource,
-			rdlFileName: this._view.rdlFileName
+			rdlFileName: this._view.rdlFileName,
+			transportMode: this._view.transportMode,
+			bridgeUrl: this.persistedBridgeUrl
 		};
 		this.run(saveSettings(this.storage, settings));
 	}
@@ -374,17 +442,45 @@ export class BrowserMonitor {
 	}
 
 	private connect(port: SerialPort | null): void {
-		if (!port || this._view.status !== 'disconnected' || this.disconnecting) return;
+		if (this._view.status !== 'disconnected' || this.disconnecting) return;
+		if (this._view.transportMode === 'bridge') {
+			const bridgeUrl = this._view.bridgeUrl;
+			this.startConnection(
+				openBridgeTransport(bridgeUrl).pipe(
+					Effect.map((connection) => ({
+						transport: connection,
+						bridgeTarget: connection.target
+					}))
+				)
+			);
+			return;
+		}
+		if (!port) return;
+		this.patch({ selectedPort: port });
+		this.startConnection(
+			openSerialPort(port).pipe(
+				Effect.map((connection) => ({
+					transport: createSerialSnapshotTransport(connection),
+					serialConnection: connection,
+					bridgeTarget: null
+				}))
+			)
+		);
+	}
+
+	private startConnection(
+		acquire: Effect.Effect<ActiveTransport, MonitorErrorView, Scope.Scope>
+	): void {
 		const generation = ++this.generation;
-		this.patch({ status: 'connecting', selectedPort: port, error: null });
+		this.patch({ status: 'connecting', bridgeTarget: null, error: null });
 
 		const program = Effect.scoped(
 			Effect.gen(this, function* () {
-				const connection = yield* openSerialPort(port);
+				const active = yield* acquire;
 				if (this.closed || generation !== this.generation) return yield* Effect.interrupt;
-				this.connection = connection;
-				this.transport = createSerialSnapshotTransport(connection);
-				this.patch({ status: 'connected' });
+				this.connection = active.serialConnection;
+				this.transport = active.transport;
+				this.patch({ status: 'connected', bridgeTarget: active.bridgeTarget });
 				this.schedulePoll(0);
 				return yield* Effect.never;
 			})
@@ -403,7 +499,7 @@ export class BrowserMonitor {
 					this.transport = undefined;
 					this.connectionFiber = undefined;
 					this.clearPollTimer();
-					this.patch({ status: this.serial ? 'disconnected' : 'unsupported', polling: false });
+					this.patch({ status: this.idleStatus(), bridgeTarget: null, polling: false });
 				})
 			)
 		);
@@ -420,7 +516,7 @@ export class BrowserMonitor {
 		this.connectionFiber = undefined;
 		if (!fiber) {
 			if (!this.disconnecting) {
-				this.patch({ status: this.serial ? 'disconnected' : 'unsupported', polling: false });
+				this.patch({ status: this.idleStatus(), bridgeTarget: null, polling: false });
 			}
 			return;
 		}
@@ -429,7 +525,7 @@ export class BrowserMonitor {
 			if (this.disconnecting !== teardown) return;
 			this.disconnecting = undefined;
 			if (this.closed) return;
-			this.patch({ status: this.serial ? 'disconnected' : 'unsupported', polling: false });
+			this.patch({ status: this.idleStatus(), bridgeTarget: null, polling: false });
 		});
 		this.disconnecting = teardown;
 	}
@@ -458,9 +554,13 @@ export class BrowserMonitor {
 	private poll(): void {
 		const transport = this.transport;
 		if (!transport || this._view.polling) return;
+		const timeoutMs =
+			this._view.transportMode === 'bridge'
+				? DEFAULT_BRIDGE_REQUEST_TIMEOUT_MS
+				: DEFAULT_RESPONSE_TIMEOUT_MS;
 		this.patch({ polling: true, error: null });
 		const request = transport.requestSnapshot({
-			timeoutMs: DEFAULT_RESPONSE_TIMEOUT_MS,
+			timeoutMs,
 			onRawText: (text) => this.patch({ rawLog: this.rawLog.append(text) })
 		});
 		void Effect.runPromiseExit(request).then((exit) => {

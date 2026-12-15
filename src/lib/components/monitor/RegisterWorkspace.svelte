@@ -113,7 +113,7 @@
 						<Binoculars class="mb-3 size-7 text-muted-foreground" />
 						<p class="font-medium text-foreground">No register snapshot</p>
 						<p class="mt-1 max-w-md text-xs text-muted-foreground">
-							Select an authorized device and connect to request the 256-byte register dump.
+							Connect a serial device or local OGP bridge to request the 256-byte register dump.
 						</p>
 					</div>
 				{:else}

@@ -33,7 +33,9 @@ describe('monitor persistence', () => {
 			intervalMs: 500,
 			watchlist: [0x00, 0x10, 0xff],
 			rdlSource: 'addrmap m { reg { field {} F[0]; } R @ 0x10; };',
-			rdlFileName: 'chip.rdl'
+			rdlFileName: 'chip.rdl',
+			transportMode: 'bridge',
+			bridgeUrl: 'ws://127.0.0.1:9000'
 		};
 
 		Effect.runSync(saveSettings(storage, settings));
@@ -67,7 +69,12 @@ describe('monitor persistence', () => {
 		['null interval', JSON.stringify({ intervalMs: null })],
 		['string interval', JSON.stringify({ intervalMs: '1000' })],
 		['non-string rdlSource', JSON.stringify({ rdlSource: 123 })],
-		['non-string rdlFileName', JSON.stringify({ rdlFileName: false })]
+		['non-string rdlFileName', JSON.stringify({ rdlFileName: false })],
+		['invalid transportMode', JSON.stringify({ transportMode: 'tcp' })],
+		['non-string transportMode', JSON.stringify({ transportMode: 1 })],
+		['http bridgeUrl', JSON.stringify({ bridgeUrl: 'http://127.0.0.1:8765' })],
+		['malformed bridgeUrl', JSON.stringify({ bridgeUrl: 'not-a-url' })],
+		['non-string bridgeUrl', JSON.stringify({ bridgeUrl: 8765 })]
 	])('rejects invalid stored data: %s', (_label, raw) => {
 		const storage = memoryStorage({ 'regmon.monitor.v1': raw });
 		const result = Effect.runSync(Effect.either(loadSettings(storage)));
@@ -108,7 +115,9 @@ describe('monitor persistence', () => {
 					intervalMs: 1_000,
 					watchlist: [],
 					rdlSource: '',
-					rdlFileName: ''
+					rdlFileName: '',
+					transportMode: 'serial',
+					bridgeUrl: 'ws://127.0.0.1:8765'
 				})
 			)
 		);

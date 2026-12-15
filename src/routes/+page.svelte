@@ -52,7 +52,7 @@
 	<title>Regmon · Browser Register Monitor</title>
 	<meta
 		name="description"
-		content="Local Web Serial diagnostic console for inspecting 256-byte 8-bit device registers."
+		content="Local Web Serial and OGP bridge diagnostic console for inspecting 256-byte 8-bit device registers."
 	/>
 </svelte:head>
 
@@ -61,9 +61,14 @@
 		<header class="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-4">
 			<div class="flex items-baseline gap-3">
 				<h1 class="font-mono text-lg font-semibold tracking-tight text-foreground">regmon</h1>
-				<p class="text-xs text-muted-foreground">Web Serial 8-bit register console</p>
+				<p class="text-xs text-muted-foreground">8-bit register console</p>
 			</div>
 			<div class="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+				{#if view.bridgeTarget}
+					<span class="font-mono tabular-nums">
+						{view.bridgeTarget.host}:{view.bridgeTarget.port} · slot {view.bridgeTarget.slot}
+					</span>
+				{/if}
 				{#if view.registerMap}
 					<span class="font-mono tabular-nums">
 						{view.registerMap.registers.length} mapped

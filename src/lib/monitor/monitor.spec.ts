@@ -210,6 +210,8 @@ describe('BrowserMonitor', () => {
 		first.dispatch({ type: 'set-interval', intervalMs: 500 });
 		first.dispatch({ type: 'set-watchlist', addresses: [0x10, 0x20, 0x10, 0x1ff] });
 		first.dispatch({ type: 'set-rdl-source', source: rdl, fileName: 'restored.rdl' });
+		first.dispatch({ type: 'set-bridge-url', url: 'ws://127.0.0.1:9123' });
+		first.dispatch({ type: 'set-bridge-url', url: 'http://invalid.example' });
 		first.close();
 
 		const storedRaw = storage.getItem('regmon.monitor.v1');
@@ -222,10 +224,12 @@ describe('BrowserMonitor', () => {
 		expect(second.view.watchlist).toEqual([0x10, 0x20]);
 		expect(second.view.rdlFileName).toBe('restored.rdl');
 		expect(second.view.registerMap?.name).toBe('restored');
+		expect(second.view.transportMode).toBe('bridge');
+		expect(second.view.bridgeUrl).toBe('ws://127.0.0.1:9123');
 		second.close();
 	});
 
-	it('surfaces PersistenceError when window.localStorage getter throws', () => {
+	it('defaults to bridge mode when Web Serial is absent and reports unsupported only in serial mode', () => {
 		const throwingWindow = {};
 		Object.defineProperty(throwingWindow, 'localStorage', {
 			get() {
@@ -237,6 +241,12 @@ describe('BrowserMonitor', () => {
 
 		const monitor = new BrowserMonitor();
 		expect(monitor.view.error?._tag).toBe('PersistenceError');
+		expect(monitor.view.serialSupported).toBe(false);
+		expect(monitor.view.transportMode).toBe('bridge');
+		expect(monitor.view.status).toBe('disconnected');
+
+		monitor.dispatch({ type: 'set-transport-mode', mode: 'serial' });
+		expect(monitor.view.transportMode).toBe('serial');
 		expect(monitor.view.status).toBe('unsupported');
 		monitor.close();
 	});

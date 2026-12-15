@@ -1,15 +1,20 @@
-import { Data, Effect } from 'effect';
+import { Data, Effect, Either } from 'effect';
+import { parseBridgeUrl } from '$lib/bridge/protocol';
 
 const STORAGE_KEY = 'regmon.monitor.v1';
 
 export const MIN_POLL_INTERVAL_MS = 100;
 export const MAX_POLL_INTERVAL_MS = 60_000;
 
+export type TransportMode = 'serial' | 'bridge';
+
 export interface MonitorSettings {
 	readonly intervalMs: number;
 	readonly watchlist: readonly number[];
 	readonly rdlSource: string;
 	readonly rdlFileName: string;
+	readonly transportMode: TransportMode;
+	readonly bridgeUrl: string;
 }
 
 export class PersistenceError extends Data.TaggedError('PersistenceError')<{
@@ -53,6 +58,20 @@ function parseStringField(value: unknown, fieldName: string): string {
 	return value;
 }
 
+function parseTransportMode(value: unknown): TransportMode {
+	if (value !== 'serial' && value !== 'bridge') {
+		throw new Error('Invalid transportMode');
+	}
+	return value;
+}
+
+function parseStoredBridgeUrl(value: unknown): string {
+	if (typeof value !== 'string') throw new Error('Invalid bridgeUrl');
+	const parsed = Effect.runSync(Effect.either(parseBridgeUrl(value)));
+	if (Either.isLeft(parsed)) throw new Error(parsed.left.message);
+	return parsed.right;
+}
+
 function parseStoredSettings(raw: unknown): Partial<MonitorSettings> {
 	if (!isRecord(raw)) throw new Error('Stored settings must be an object');
 	const result: {
@@ -60,12 +79,20 @@ function parseStoredSettings(raw: unknown): Partial<MonitorSettings> {
 		watchlist?: readonly number[];
 		rdlSource?: string;
 		rdlFileName?: string;
+		transportMode?: TransportMode;
+		bridgeUrl?: string;
 	} = {};
 	if (raw.intervalMs !== undefined) result.intervalMs = parseInterval(raw.intervalMs);
 	if (raw.watchlist !== undefined) result.watchlist = parseWatchlist(raw.watchlist);
 	if (raw.rdlSource !== undefined) result.rdlSource = parseStringField(raw.rdlSource, 'rdlSource');
 	if (raw.rdlFileName !== undefined) {
 		result.rdlFileName = parseStringField(raw.rdlFileName, 'rdlFileName');
+	}
+	if (raw.transportMode !== undefined) {
+		result.transportMode = parseTransportMode(raw.transportMode);
+	}
+	if (raw.bridgeUrl !== undefined) {
+		result.bridgeUrl = parseStoredBridgeUrl(raw.bridgeUrl);
 	}
 	return result;
 }
