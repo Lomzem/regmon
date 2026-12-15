@@ -11,6 +11,27 @@ permissions:
   contents: read
 
 jobs:
+  fast-ci:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.5'
+      - name: Cache Bun packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bun-
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Run fast CI
+        run: bun run ci:fast
+
   build:
     runs-on: ubuntu-latest
     steps:
@@ -19,17 +40,27 @@ jobs:
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.0'
+          bun-version: '1.4.5'
+      - name: Cache Bun packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bun-
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-playwright-
       - name: Install dependencies
         run: bun install --frozen-lockfile
-      - name: Run unit tests
-        run: bun run --bun test:unit --run --project server
-      - name: Check types
-        run: bun run --bun check
-      - name: Build static site
-        run: bun run --bun build
-        env:
-          BASE_PATH: /regmon
+      - name: Install Playwright browsers and system dependencies
+        run: bunx playwright install --with-deps chromium firefox
+      - name: Run thorough CI and build static site
+        run: bun run ci:thorough
       - name: Upload site
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: actions/upload-pages-artifact@v4
@@ -38,7 +69,7 @@ jobs:
 
   deploy:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    needs: build
+    needs: [fast-ci, build]
     runs-on: ubuntu-latest
     permissions:
       pages: write

@@ -1,21 +1,28 @@
 # Regmon
 
-A browser tool to inspect 8-bit device registers through Web Serial. Load a SystemRDL file to decode register fields.
+Browser tool to inspect 8-bit device registers over Web Serial or a local OGP WebSocket bridge (`ogreg command fpgara`), with SystemRDL field decoding.
 
-[Open Regmon](https://Lomzem.github.io/regmon/). Use a browser with Web Serial support.
+Open [Regmon](https://Lomzem.github.io/regmon/) in a browser with Web Serial support, or connect through the local bridge.
 
-Run locally:
+## OGP WebSocket bridge
+
+Start the bridge against an openGear frame:
+
+```sh
+bun run bridge -- --host <frame-host> --slot <1-20>
+```
+
+Optional flags: `--port <1-65535>` (default `5253`), `--timeout <duration>` (default `2s`), `--no-force`, `--listen-port <port>` (default `8765`), `--token <secret>`.
+
+## Development
 
 ```sh
 bun install
 bun run dev
-```
-
-Build and preview the static site:
-
-```sh
+bun run ci:fast
+bun run ci:thorough
 bun run build
 bun run preview
 ```
 
-GitHub Actions builds and deploys the site to GitHub Pages on each push to `main`.
+GitHub Actions builds and deploys the site to GitHub Pages on pushes to `main`.
