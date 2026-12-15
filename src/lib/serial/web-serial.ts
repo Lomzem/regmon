@@ -1,4 +1,4 @@
-import { Effect, Scope } from 'effect';
+import { Effect, Either, Fiber, Scope } from 'effect';
 import {
 	SerialOpenError,
 	SerialReadError,
@@ -7,7 +7,7 @@ import {
 	SerialWriteError
 } from './errors';
 
-export const SERIAL_OPTIONS: SerialOptions = Object.freeze({
+const SERIAL_OPTIONS: SerialOptions = Object.freeze({
 	baudRate: 115_200,
 	dataBits: 8,
 	stopBits: 1,
@@ -20,6 +20,14 @@ export interface SerialConnection {
 	readonly readText: Effect.Effect<string, SerialReadError>;
 	writeText(text: string): Effect.Effect<void, SerialWriteError>;
 }
+
+interface ManagedSerialConnection extends SerialConnection {
+	release(): Effect.Effect<void>;
+}
+
+type QueuedRead =
+	| { readonly text: string; readonly error?: never }
+	| { readonly error: SerialReadError };
 
 function message(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
@@ -57,161 +65,182 @@ export function choosePort(serial: Serial): Effect.Effect<SerialPort, SerialSele
 	});
 }
 
-class BrowserSerialConnection implements SerialConnection {
-	readonly port: SerialPort;
-	private readonly writer: WritableStreamDefaultWriter<Uint8Array>;
-	private readonly decoder = new TextDecoder();
-	private readonly encoder = new TextEncoder();
-	private readonly reads: QueuedRead[] = [];
-	private readonly waiters: Array<(read: QueuedRead) => void> = [];
-	private reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
-	private readonly pumpDone: Promise<void>;
-	private closed = false;
+function createManagedSerialConnection(
+	port: SerialPort,
+	writer: WritableStreamDefaultWriter<Uint8Array>
+): ManagedSerialConnection {
+	const decoder = new TextDecoder();
+	const encoder = new TextEncoder();
+	const reads: QueuedRead[] = [];
+	const waiters: Array<(read: QueuedRead) => void> = [];
+	let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+	let closed = false;
 
-	constructor(port: SerialPort, writer: WritableStreamDefaultWriter<Uint8Array>) {
-		this.port = port;
-		this.writer = writer;
-		this.pumpDone = this.pump();
-	}
-
-	get readText(): Effect.Effect<string, SerialReadError> {
-		return Effect.async<string, SerialReadError>((resume) => {
-			const queued = this.reads.shift();
-			if (queued) {
-				resume(queued.error ? Effect.fail(queued.error) : Effect.succeed(queued.text));
-				return;
-			}
-
-			const waiter = (read: QueuedRead) =>
-				resume(read.error ? Effect.fail(read.error) : Effect.succeed(read.text));
-			this.waiters.push(waiter);
-			return Effect.sync(() => {
-				const index = this.waiters.indexOf(waiter);
-				if (index >= 0) this.waiters.splice(index, 1);
-			});
-		});
-	}
-
-	writeText(text: string): Effect.Effect<void, SerialWriteError> {
-		return Effect.tryPromise({
-			try: () => {
-				// A command starts a new frame. Discard stale noise and any partial response.
-				this.reads.length = 0;
-				return this.writer.write(this.encoder.encode(text));
-			},
-			catch: (cause) =>
-				new SerialWriteError({ message: `Serial write failed: ${message(cause)}`, cause })
-		});
-	}
-
-	private async pump(): Promise<void> {
-		while (!this.closed) {
-			try {
-				const readable = this.port.readable;
-				if (!readable) {
-					await delay(50);
-					continue;
-				}
-
-				const reader = readable.getReader();
-				this.reader = reader;
-				while (!this.closed) {
-					const { done, value } = await reader.read();
-					if (done) break;
-					const text = this.decoder.decode(value, { stream: true });
-					if (text) this.enqueue({ text });
-				}
-			} catch (cause) {
-				if (!this.closed) {
-					this.reads.length = 0;
-					this.enqueue({
-						error: new SerialReadError({
-							message: `Serial read failed: ${message(cause)}`,
-							cause
-						})
-					});
-				}
-			} finally {
-				this.releaseReader();
-			}
-
-			// Web Serial creates a fresh readable stream after non-fatal UART errors.
-			if (!this.closed) await delay(10);
-		}
-	}
-
-	private enqueue(read: QueuedRead): void {
-		const waiter = this.waiters.shift();
+	function enqueue(read: QueuedRead): void {
+		const waiter = waiters.shift();
 		if (waiter) {
 			waiter(read);
 			return;
 		}
-
-		this.reads.push(read);
-		if (this.reads.length > 256) this.reads.shift();
+		reads.push(read);
+		if (reads.length > 256) reads.shift();
 	}
 
-	private releaseReader(): void {
-		const reader = this.reader;
-		this.reader = undefined;
-		if (!reader) return;
-		try {
-			reader.releaseLock();
-		} catch {
-			// A pending read or detached device can retain the lock briefly.
-		}
+	function recordReadError(error: SerialReadError): void {
+		if (closed) return;
+		reads.length = 0;
+		enqueue({ error });
 	}
 
-	async release(): Promise<void> {
-		this.closed = true;
-		const closedError = new SerialReadError({ message: 'The serial input stream was closed' });
-		for (const waiter of this.waiters.splice(0)) waiter({ error: closedError });
-		try {
-			await this.reader?.cancel();
-		} catch {
-			// The device may already have disappeared.
-		}
-		await this.pumpDone;
-		this.releaseReader();
-		try {
-			this.writer.releaseLock();
-		} catch {
-			// A write may have been interrupted by disconnect.
-		}
-		try {
-			await this.port.close();
-		} catch {
-			// Scope cleanup is best-effort after detach.
-		}
+	function releaseReader(): Effect.Effect<void> {
+		return Effect.sync(() => {
+			const current = reader;
+			reader = undefined;
+			return current;
+		}).pipe(
+			Effect.flatMap((current) =>
+				current ? Effect.ignore(Effect.try(() => current.releaseLock())) : Effect.void
+			)
+		);
 	}
+
+	function readFromStream(
+		activeReader: ReadableStreamDefaultReader<Uint8Array>
+	): Effect.Effect<void, SerialReadError> {
+		return Effect.gen(function* () {
+			while (!closed) {
+				const chunk = yield* Effect.tryPromise({
+					try: () => activeReader.read(),
+					catch: (cause) =>
+						new SerialReadError({ message: `Serial read failed: ${message(cause)}`, cause })
+				});
+				if (chunk.done || closed) return;
+				const text = decoder.decode(chunk.value, { stream: true });
+				if (text) enqueue({ text });
+			}
+		});
+	}
+
+	function pumpOnce(): Effect.Effect<boolean> {
+		return Effect.gen(function* () {
+			const readable = port.readable;
+			if (!readable) {
+				yield* Effect.sleep('50 millis');
+				return false;
+			}
+
+			const acquired = yield* Effect.either(
+				Effect.try({
+					try: () => readable.getReader(),
+					catch: (cause) =>
+						new SerialReadError({ message: `Serial read failed: ${message(cause)}`, cause })
+				})
+			);
+			if (Either.isLeft(acquired)) {
+				recordReadError(acquired.left);
+				return true;
+			}
+
+			const nextReader = acquired.right;
+			if (closed) {
+				yield* Effect.ignore(Effect.try(() => nextReader.releaseLock()));
+				return false;
+			}
+
+			reader = nextReader;
+			const result = yield* Effect.either(readFromStream(nextReader)).pipe(
+				Effect.ensuring(releaseReader())
+			);
+			if (Either.isLeft(result)) recordReadError(result.left);
+			return true;
+		});
+	}
+
+	const pumpFiber: Fiber.RuntimeFiber<void, never> = Effect.runFork(
+		Effect.gen(function* () {
+			while (!closed) {
+				const shouldRetryAfterDelay = yield* pumpOnce();
+				// Web Serial creates a fresh readable stream after non-fatal UART errors.
+				if (!closed && shouldRetryAfterDelay) yield* Effect.sleep('10 millis');
+			}
+		})
+	);
+
+	return {
+		port,
+		get readText(): Effect.Effect<string, SerialReadError> {
+			return Effect.async<string, SerialReadError>((resume) => {
+				const queued = reads.shift();
+				if (queued) {
+					resume(queued.error ? Effect.fail(queued.error) : Effect.succeed(queued.text));
+					return;
+				}
+
+				const waiter = (read: QueuedRead) =>
+					resume(read.error ? Effect.fail(read.error) : Effect.succeed(read.text));
+				waiters.push(waiter);
+				return Effect.sync(() => {
+					const index = waiters.indexOf(waiter);
+					if (index >= 0) waiters.splice(index, 1);
+				});
+			});
+		},
+		writeText(text: string): Effect.Effect<void, SerialWriteError> {
+			return Effect.tryPromise({
+				try: () => {
+					reads.length = 0;
+					return writer.write(encoder.encode(text));
+				},
+				catch: (cause) =>
+					new SerialWriteError({ message: `Serial write failed: ${message(cause)}`, cause })
+			});
+		},
+		release(): Effect.Effect<void> {
+			return Effect.gen(function* () {
+				closed = true;
+				const closedError = new SerialReadError({ message: 'The serial input stream was closed' });
+				for (const waiter of waiters.splice(0)) waiter({ error: closedError });
+
+				const activeReader = reader;
+				if (activeReader) {
+					// The device may already have disappeared.
+					yield* Effect.ignore(Effect.tryPromise(() => activeReader.cancel()));
+				}
+
+				yield* Fiber.interrupt(pumpFiber);
+				yield* releaseReader();
+				yield* Effect.ignore(Effect.try(() => writer.releaseLock()));
+				// Scope cleanup is best-effort after detach.
+				yield* Effect.ignore(Effect.tryPromise(() => port.close()));
+			});
+		}
+	};
 }
 
-type QueuedRead =
-	{ readonly text: string; readonly error?: never } | { readonly error: SerialReadError };
+function openPortConnection(
+	port: SerialPort
+): Effect.Effect<ManagedSerialConnection, SerialOpenError> {
+	return Effect.gen(function* () {
+		yield* Effect.tryPromise({
+			try: () => port.open(SERIAL_OPTIONS),
+			catch: (cause) =>
+				new SerialOpenError({ message: `Could not open serial port: ${message(cause)}`, cause })
+		});
 
-function delay(milliseconds: number): Promise<void> {
-	return new Promise((resolve) => setTimeout(resolve, milliseconds));
+		return yield* Effect.try({
+			try: () => {
+				if (!port.readable || !port.writable) throw new Error('Port streams are unavailable');
+				return createManagedSerialConnection(port, port.writable.getWriter());
+			},
+			catch: (cause) =>
+				new SerialOpenError({ message: `Could not open serial port: ${message(cause)}`, cause })
+		}).pipe(Effect.tapError(() => Effect.ignore(Effect.tryPromise(() => port.close()))));
+	});
 }
 
 /** Opens a Web Serial port and guarantees reader, writer and port cleanup with its Scope. */
 export function openSerialPort(
 	port: SerialPort
 ): Effect.Effect<SerialConnection, SerialOpenError, Scope.Scope> {
-	return Effect.acquireRelease(
-		Effect.tryPromise({
-			try: async () => {
-				await port.open(SERIAL_OPTIONS);
-				try {
-					if (!port.readable || !port.writable) throw new Error('Port streams are unavailable');
-					return new BrowserSerialConnection(port, port.writable.getWriter());
-				} catch (error) {
-					await port.close().catch(() => undefined);
-					throw error;
-				}
-			},
-			catch: (cause) =>
-				new SerialOpenError({ message: `Could not open serial port: ${message(cause)}`, cause })
-		}),
-		(connection) => Effect.promise(() => (connection as BrowserSerialConnection).release())
-	);
+	return Effect.acquireRelease(openPortConnection(port), (connection) => connection.release());
 }

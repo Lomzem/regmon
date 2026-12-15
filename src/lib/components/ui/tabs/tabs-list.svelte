@@ -1,38 +1,36 @@
 <script lang="ts" module>
-	import { tv, type VariantProps } from "tailwind-variants";
+	import { tv, type VariantProps } from 'tailwind-variants';
 
 	export const tabsListVariants = tv({
-		base: "rounded-lg p-[3px] group-data-horizontal/tabs:h-9 data-[variant=line]:rounded-none group/tabs-list text-muted-foreground inline-flex w-fit items-center justify-center group-data-[orientation=vertical]/tabs:h-fit group-data-[orientation=vertical]/tabs:flex-col",
+		base: 'group/tabs-list inline-flex w-fit items-center text-muted-foreground',
 		variants: {
 			variant: {
-				default: "cn-tabs-list-variant-default bg-muted",
-				line: "cn-tabs-list-variant-line gap-1 bg-transparent",
-			},
+				default: 'h-9 gap-1 rounded-md bg-muted p-1',
+				line: 'w-full gap-1 border-b border-border bg-transparent p-0'
+			}
 		},
 		defaultVariants: {
-			variant: "default",
-		},
+			variant: 'default'
+		}
 	});
 
-	export type TabsListVariant = VariantProps<typeof tabsListVariants>["variant"];
+	export type TabsListVariant = VariantProps<typeof tabsListVariants>['variant'];
 </script>
 
 <script lang="ts">
-	import { Tabs as TabsPrimitive } from "bits-ui";
-	import { cn } from "$lib/utils.js";
+	import { TabsList as TabsListPrimitive } from '@ui-sdk/svelte/tabs';
+	import type { ComponentProps } from 'svelte';
+	import { cn } from '$lib/utils.js';
 
-	let {
-		ref = $bindable(null),
-		variant = "default",
-		class: className,
-		...restProps
-	}: TabsPrimitive.ListProps & {
+	type TabsListProps = ComponentProps<typeof TabsListPrimitive> & {
 		variant?: TabsListVariant;
-	} = $props();
+		class?: string;
+	};
+
+	let { class: className, variant = 'default', ...restProps }: TabsListProps = $props();
 </script>
 
-<TabsPrimitive.List
-	bind:ref
+<TabsListPrimitive
 	data-slot="tabs-list"
 	data-variant={variant}
 	class={cn(tabsListVariants({ variant }), className)}

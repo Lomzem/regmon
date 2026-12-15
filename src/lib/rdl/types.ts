@@ -6,7 +6,7 @@ export type SourceLocation = {
 };
 
 export type RdlWarning = SourceLocation & {
-	readonly code: 'unsupported' | 'out-of-range' | 'invalid-value';
+	readonly code: 'unsupported' | 'out-of-range' | 'invalid-value' | 'duplicate';
 	readonly message: string;
 };
 

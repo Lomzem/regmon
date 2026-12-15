@@ -5,7 +5,7 @@
 	import X from '@lucide/svelte/icons/x';
 	import RawUartLog from '$lib/components/monitor/RawUartLog.svelte';
 	import { Badge } from '$lib/components/ui/badge';
-	import { Button } from '$lib/components/ui/button';
+	import { Button, buttonVariants } from '$lib/components/ui/button';
 	import { Card, CardContent } from '$lib/components/ui/card';
 	import {
 		Command,
@@ -17,15 +17,19 @@
 	import { Popover, PopoverContent, PopoverTrigger } from '$lib/components/ui/popover';
 	import { Tabs, TabsContent, TabsList, TabsTrigger } from '$lib/components/ui/tabs';
 	import { getMonitorContext } from '$lib/monitor/context';
+	import { formatHexByte } from '$lib/registers/types';
+	import { cn } from '$lib/utils.js';
 
 	const monitor = getMonitorContext();
+	const addresses = Array.from({ length: 256 }, (_, address) => address);
+	const nibbles = Array.from({ length: 16 }, (_, nibble) => nibble.toString(16).toUpperCase());
+
 	let view = $derived(monitor.view);
 	let watchSearchOpen = $state(false);
 	let watchSearch = $state('');
-	let watchSelection = $state('');
-	let activeTab = $state('all');
-	const addresses = Array.from({ length: 256 }, (_, address) => address);
-	const nibbles = Array.from({ length: 16 }, (_, nibble) => nibble.toString(16).toUpperCase());
+	let watchSelection = $state<string | null>(null);
+	let activeTab = $state<string | null>('all');
+
 	let watchOptions = $derived(
 		addresses.map((address) => {
 			const register = view.registerMap?.registers.find(
@@ -35,15 +39,17 @@
 				.flatMap((field) => [field.name, field.displayName, field.description])
 				.filter(Boolean)
 				.join(' ');
+			const hexAddress = formatHexByte(address);
 			return {
 				address,
 				label: register?.displayName ?? register?.name ?? 'Unmapped register',
 				fields: register?.fields.map((field) => field.displayName ?? field.name).join(', ') ?? '',
 				search:
-					`0x${hex(address)} ${hex(address)} ${address} ${register?.name ?? ''} ${register?.displayName ?? ''} ${register?.description ?? ''} ${fields ?? ''}`.toLowerCase()
+					`0x${hexAddress} ${hexAddress} ${address} ${register?.name ?? ''} ${register?.displayName ?? ''} ${register?.description ?? ''} ${fields ?? ''}`.toLowerCase()
 			};
 		})
 	);
+
 	let watchFuse = $derived(
 		new Fuse(watchOptions, {
 			keys: ['search'],
@@ -51,16 +57,13 @@
 			ignoreLocation: true
 		})
 	);
+
 	let visibleWatchOptions = $derived.by(() => {
 		const needle = watchSearch.trim().toLowerCase();
 		return needle
 			? watchFuse.search(needle, { limit: 32 }).map((result) => result.item)
 			: watchOptions.slice(0, 32);
 	});
-
-	function hex(value: number): string {
-		return value.toString(16).padStart(2, '0').toUpperCase();
-	}
 
 	function inspectAddress(address: number): void {
 		monitor.dispatch({ type: 'select-address', address });
@@ -79,72 +82,81 @@
 			addresses: [...view.watchlist, address]
 		});
 		watchSearch = '';
-		watchSelection = '';
+		watchSelection = null;
 		watchSearchOpen = false;
+	}
+
+	function handleWatchAction(value: string): void {
+		const address = Number(value);
+		if (!Number.isInteger(address)) return;
+		addToWatchlist(address);
 	}
 </script>
 
-<Card class="py-0">
-	<CardContent class="p-4">
+<Card>
+	<CardContent>
 		<Tabs bind:value={activeTab}>
-			<TabsList variant="line" class="mb-2">
+			<TabsList variant="line">
 				<TabsTrigger value="all">All registers</TabsTrigger>
-				<TabsTrigger value="watchlist"
-					>Watchlist <Badge variant="secondary">{view.watchlist.length}</Badge></TabsTrigger
-				>
-				<TabsTrigger value="uart">Raw UART Log</TabsTrigger>
+				<TabsTrigger value="watchlist">
+					Watchlist
+					<Badge variant="secondary" class="font-mono tabular-nums">{view.watchlist.length}</Badge>
+				</TabsTrigger>
+				<TabsTrigger value="uart">Raw UART log</TabsTrigger>
 			</TabsList>
 
 			<TabsContent value="all">
 				{#if !view.snapshot}
 					<div
-						class="flex min-h-52 flex-col items-center justify-center rounded-lg border border-dashed bg-muted/40 px-6 py-8 text-center"
+						class="flex min-h-56 flex-col items-center justify-center rounded-md border border-dashed border-border bg-muted/30 px-6 py-10 text-center"
 					>
-						<Binoculars class="mb-3 size-8 text-muted-foreground" />
-						<p class="font-medium">No register snapshot</p>
-						<p class="mt-1 max-w-md text-sm text-muted-foreground">
-							Select an authorized device and connect to request the first 256-byte dump.
+						<Binoculars class="mb-3 size-7 text-muted-foreground" />
+						<p class="font-medium text-foreground">No register snapshot</p>
+						<p class="mt-1 max-w-md text-xs text-muted-foreground">
+							Select an authorized device and connect to request the 256-byte register dump.
 						</p>
 					</div>
 				{:else}
 					<div class="overflow-x-auto pb-2" role="region" aria-label="256-byte register grid">
-						<div class="grid w-max grid-cols-[2rem_repeat(16,2.5rem)] gap-1 font-mono">
+						<div class="grid w-max grid-cols-registers gap-1 font-mono tabular-nums">
 							<div aria-hidden="true"></div>
 							{#each nibbles as nibble (nibble)}
-								<div class="flex h-7 items-center justify-center text-[10px] text-muted-foreground">
+								<div class="flex h-7 items-center justify-center text-xs text-muted-foreground">
 									{nibble}
 								</div>
 							{/each}
 							{#each addresses as address (address)}
 								{#if address % 16 === 0}
-									<div
-										class="flex h-9 items-center justify-center text-[10px] text-muted-foreground"
-									>
-										{hex(address).slice(0, 1)}x
+									<div class="flex h-9 items-center justify-center text-xs text-muted-foreground">
+										{formatHexByte(address).slice(0, 1)}x
 									</div>
 								{/if}
 								{@const value = view.snapshot[address]}
 								{@const changed =
 									view.previousSnapshot !== null && view.previousSnapshot[address] !== value}
 								{@const watched = view.watchlist.includes(address)}
+								{@const selected = view.selectedAddress === address}
 								<button
 									type="button"
 									class={[
-										'relative flex h-9 w-10 items-center justify-center rounded border font-mono text-xs transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
-										view.selectedAddress === address
-											? 'border-primary bg-primary/20 text-primary'
-											: 'border-border bg-card text-muted-foreground hover:border-muted-foreground',
-										value !== 0 && 'bg-accent text-accent-foreground',
-										changed && 'animate-pulse border-primary bg-primary/20 text-primary'
+										'relative flex h-9 w-10 items-center justify-center rounded-sm border font-mono text-xs tabular-nums transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
+										selected
+											? 'border-primary bg-primary/20 font-semibold text-primary'
+											: value !== 0
+												? 'border-border bg-accent text-accent-foreground hover:border-primary/60'
+												: 'border-border bg-background text-muted-foreground hover:border-muted-foreground hover:text-foreground',
+										changed && 'border-primary bg-primary/25 font-semibold text-primary'
 									]}
 									onclick={() => inspectAddress(address)}
-									aria-label={`Register 0x${hex(address)}, value 0x${hex(value)}${changed ? ', changed' : ''}${watched ? ', watched' : ''}`}
+									aria-label={`Register 0x${formatHexByte(address)}, value 0x${formatHexByte(value)}${changed ? ', changed' : ''}${watched ? ', watched' : ''}`}
 								>
-									{hex(value)}
-									{#if watched}<span
-											class="absolute top-0.5 right-0.5 size-1 rounded-full bg-primary"
+									{formatHexByte(value)}
+									{#if watched}
+										<span
+											class="absolute top-1 right-1 size-1.5 rounded-full bg-primary"
 											aria-hidden="true"
-										></span>{/if}
+										></span>
+									{/if}
 								</button>
 							{/each}
 						</div>
@@ -154,56 +166,58 @@
 
 			<TabsContent value="watchlist" class="space-y-4">
 				<Popover bind:open={watchSearchOpen}>
-					<PopoverTrigger>
-						{#snippet child({ props })}
-							<Button
-								{...props}
-								class="w-full justify-between font-normal text-muted-foreground"
-								variant="outline"
-								role="combobox"
-								aria-expanded={watchSearchOpen}
-							>
-								Find a register, field, or address
-								<ChevronsUpDown class="opacity-50" />
-							</Button>
-						{/snippet}
+					<PopoverTrigger
+						class={cn(
+							buttonVariants({ variant: 'outline' }),
+							'w-full justify-between font-normal text-muted-foreground'
+						)}
+						aria-label="Add register to watchlist"
+					>
+						<span>Find a register, field, or address</span>
+						<ChevronsUpDown class="size-4 opacity-60" />
 					</PopoverTrigger>
-					<PopoverContent class="w-[var(--bits-popover-anchor-width)] p-0" align="start">
-						<Command bind:value={watchSelection} shouldFilter={false} disablePointerSelection>
-							<CommandInput bind:value={watchSearch} placeholder="Search registers and fields" />
-							<CommandList class="max-h-72">
-								<CommandEmpty>No matching register.</CommandEmpty>
+					<PopoverContent class="w-anchor p-0" align="start">
+						<Command
+							bind:value={watchSelection}
+							bind:query={watchSearch}
+							filter={false}
+							autoHighlight
+							onAction={handleWatchAction}
+						>
+							<CommandInput
+								placeholder="Search registers and fields"
+								aria-label="Search registers and fields"
+							/>
+							<CommandList>
 								{#each visibleWatchOptions as option (option.address)}
-									<CommandItem
-										value={option.search}
-										onpointerenter={() => (watchSelection = option.search)}
-										onclick={() => addToWatchlist(option.address)}
-										onSelect={() => addToWatchlist(option.address)}
-									>
-										<span class="w-10 shrink-0 font-mono text-xs text-primary"
-											>0x{hex(option.address)}</span
-										>
+									<CommandItem value={String(option.address)}>
+										<span class="w-11 shrink-0 font-mono text-xs text-primary tabular-nums">
+											0x{formatHexByte(option.address)}
+										</span>
 										<span class="min-w-0">
-											<span class="block truncate">{option.label}</span>
-											{#if option.fields}<span class="block truncate text-xs text-muted-foreground"
-													>{option.fields}</span
-												>{/if}
+											<span class="block truncate text-sm text-foreground">{option.label}</span>
+											{#if option.fields}
+												<span class="block truncate text-xs text-muted-foreground">
+													{option.fields}
+												</span>
+											{/if}
 										</span>
 									</CommandItem>
 								{/each}
 							</CommandList>
+							<CommandEmpty>No matching register.</CommandEmpty>
 						</Command>
 					</PopoverContent>
 				</Popover>
 
 				{#if view.watchlist.length === 0}
 					<div
-						class="rounded-lg border border-dashed p-8 text-center text-sm text-muted-foreground"
+						class="rounded-md border border-dashed border-border p-8 text-center text-sm text-muted-foreground"
 					>
-						No watched addresses.
+						No watched addresses. Search above or open a register to pin it here.
 					</div>
 				{:else}
-					<div class="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
+					<div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
 						{#each view.watchlist as address (address)}
 							{@const register = view.registerMap?.registers.find(
 								(candidate) => candidate.address === address
@@ -212,25 +226,29 @@
 							<div class="group relative">
 								<button
 									type="button"
-									class="flex w-full items-center justify-between rounded-lg border bg-muted/50 p-3 pr-10 text-left transition-colors hover:border-accent-foreground/40 hover:bg-accent hover:text-accent-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+									class="flex w-full items-center justify-between rounded-md border border-border bg-muted/40 p-3 pr-10 text-left transition-colors hover:border-primary/50 hover:bg-muted/70 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
 									onclick={() => inspectAddress(address)}
-									aria-label={`Inspect register 0x${hex(address)}`}
+									aria-label={`Inspect register 0x${formatHexByte(address)}`}
 								>
 									<span class="min-w-0">
-										<span class="block font-mono text-xs text-primary">0x{hex(address)}</span>
-										<span class="block truncate text-xs text-muted-foreground"
-											>{register?.displayName ?? register?.name ?? 'Unmapped register'}</span
-										>
+										<span class="block font-mono text-xs text-primary tabular-nums">
+											0x{formatHexByte(address)}
+										</span>
+										<span class="block truncate text-xs text-muted-foreground">
+											{register?.displayName ?? register?.name ?? 'Unmapped register'}
+										</span>
 									</span>
-									<span class="font-mono text-lg">{hex(value)}</span>
+									<span class="font-mono text-lg font-medium text-foreground tabular-nums">
+										{formatHexByte(value)}
+									</span>
 								</button>
 								<Button
-									class="absolute top-1.5 right-1.5 opacity-0 group-hover:opacity-100 focus:opacity-100"
+									class="absolute top-1.5 right-1.5 opacity-70 transition-opacity group-hover:opacity-100 focus-visible:opacity-100"
 									variant="ghost"
 									size="icon-xs"
 									onclick={() => removeFromWatchlist(address)}
-									aria-label={`Remove register 0x${hex(address)} from watchlist`}
-									title="Remove from Watchlist"
+									aria-label={`Remove register 0x${formatHexByte(address)} from watchlist`}
+									title="Remove from watchlist"
 								>
 									<X />
 								</Button>

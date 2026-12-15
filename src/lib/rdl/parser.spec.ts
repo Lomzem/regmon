@@ -1,6 +1,6 @@
 import { Effect, Either } from 'effect';
 import { describe, expect, it } from 'vitest';
-import { decodeRegister, decodeRegisterMap } from './decode';
+import { decodeRegisterMap } from './decode';
 import { parseSystemRdl } from './parser';
 
 const fixture = `
@@ -78,12 +78,91 @@ describe('parseSystemRdl', () => {
 	});
 
 	it('returns a located tagged error for malformed input', () => {
-		const result = Effect.runSync(Effect.either(parseSystemRdl('addrmap map { reg {')));
+		const result = Effect.runSync(Effect.either(parseSystemRdl('addrmap map {\n  reg {')));
 
 		expect(Either.isLeft(result)).toBe(true);
 		if (Either.isLeft(result)) {
-			expect(result.left).toMatchObject({ _tag: 'RdlError', line: 1 });
+			expect(result.left).toMatchObject({
+				_tag: 'RdlError',
+				line: 2,
+				column: 8
+			});
+			expect(result.left.message).toContain("Expected '}'");
 		}
+	});
+
+	it('rejects a stray top-level closing brace with a located error', () => {
+		const result = Effect.runSync(Effect.either(parseSystemRdl('addrmap map {}; }')));
+
+		expect(Either.isLeft(result)).toBe(true);
+		if (Either.isLeft(result)) {
+			expect(result.left).toMatchObject({
+				_tag: 'RdlError',
+				line: 1,
+				column: 17
+			});
+			expect(result.left.message).toContain("Unexpected '}'");
+		}
+	});
+
+	it.each(['0x10GG', '12junk', '0b102', "8'b102", "8'q12"])(
+		'rejects malformed numeric literal %s with a located error',
+		(literal) => {
+			const source = `addrmap map {\n  reg { field {} F[0]; } R @ ${literal};\n};`;
+			const result = Effect.runSync(Effect.either(parseSystemRdl(source)));
+
+			expect(Either.isLeft(result)).toBe(true);
+			if (Either.isLeft(result)) {
+				expect(result.left).toMatchObject({
+					_tag: 'RdlError',
+					line: 2,
+					column: 30
+				});
+				expect(result.left.message).toContain(`Invalid number '${literal}'`);
+			}
+		}
+	);
+
+	it('omits out-of-range bitfields so decoding never wraps modulo 32', () => {
+		const source = `addrmap map {
+  reg {
+    field {} LOW[1:0];
+    field {} WRAP[32];
+  } CTRL @ 0x10;
+};`;
+		const map = Effect.runSync(parseSystemRdl(source));
+
+		expect(map.warnings).toEqual([
+			expect.objectContaining({ code: 'out-of-range', line: 4, column: 5 })
+		]);
+		expect(map.registers[0].fields.map((field) => field.name)).toEqual(['LOW']);
+		const decoded = decodeRegisterMap(map, 0x10, 0x01);
+		expect(decoded?.fields.map((field) => [field.field.name, field.value])).toEqual([['LOW', 1]]);
+	});
+
+	it('warns on duplicate registers, duplicate fields, non-8-bit regwidth, and unresolved references', () => {
+		const source = `addrmap map {
+  reg {
+    regwidth = 16;
+    field { encode = missing_e; reset = missing_e.NONE; } DUP[0];
+    field {} DUP[1];
+  } FIRST @ 0x10;
+  reg {
+    field {} OTHER[7:0];
+  } SECOND @ 0x10;
+};`;
+		const map = Effect.runSync(parseSystemRdl(source));
+
+		expect(map.registers.map((register) => register.name)).toEqual(['FIRST']);
+		expect(map.registers[0].fields.map((field) => field.name)).toEqual(['DUP']);
+		expect(map.registers[0].fields[0].lowBit).toBe(0);
+		expect(map.warnings).toEqual([
+			expect.objectContaining({ code: 'duplicate', line: 5, column: 14 }),
+			expect.objectContaining({ code: 'unsupported', line: 3, column: 5 }),
+			expect.objectContaining({ code: 'duplicate', line: 9, column: 14 }),
+			expect.objectContaining({ code: 'invalid-value', line: 4, column: 13 }),
+			expect.objectContaining({ code: 'invalid-value', line: 4, column: 33 })
+		]);
 	});
 
 	it('supports register-local defaults, nested enums, scoped resets, and hexadecimal addresses', () => {
@@ -135,7 +214,7 @@ addrmap scoped_map {
 });
 
 describe('register decoding', () => {
-	it('extracts fields and resolves enum labels from a byte', () => {
+	it('extracts fields, shifts middle bit ranges, clips bytes, and resolves enum labels', () => {
 		const map = Effect.runSync(parseSystemRdl(fixture));
 		const decoded = decodeRegisterMap(map, 0x10, 0x81);
 
@@ -144,7 +223,12 @@ describe('register decoding', () => {
 			[1, 'ON'],
 			[1, undefined]
 		]);
-		expect(decodeRegister(map.registers[0], 0x181).value).toBe(0x81);
+		expect(decodeRegisterMap(map, 0x10, 0x181)?.value).toBe(0x81);
 		expect(decodeRegisterMap(map, 0xff, 0)).toBeUndefined();
+
+		const middleMap = Effect.runSync(
+			parseSystemRdl('addrmap mid { reg { field {} MID[5:2]; } R @ 0x04; };')
+		);
+		expect(decodeRegisterMap(middleMap, 0x04, 0b11_1010_11)?.fields[0].value).toBe(0b1010);
 	});
 });

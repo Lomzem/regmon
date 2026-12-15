@@ -19,23 +19,6 @@ export class RegisterDumpAssembler {
 		return snapshots;
 	}
 
-	finish(): RegisterSnapshot[] {
-		const snapshots: RegisterSnapshot[] = [];
-		if (this.buffer.length > 0) {
-			this.consumeLine(
-				this.buffer.endsWith('\r') ? this.buffer.slice(0, -1) : this.buffer,
-				snapshots
-			);
-		}
-		this.buffer = '';
-		return snapshots;
-	}
-
-	reset(): void {
-		this.buffer = '';
-		this.rows.clear();
-	}
-
 	private consumeLine(line: string, snapshots: RegisterSnapshot[]): void {
 		const match = ROW_PATTERN.exec(line);
 		if (!match) return;
@@ -55,8 +38,4 @@ export class RegisterDumpAssembler {
 		snapshots.push(snapshot);
 		this.rows.clear();
 	}
-}
-
-export function createRegisterDumpAssembler(): RegisterDumpAssembler {
-	return new RegisterDumpAssembler();
 }

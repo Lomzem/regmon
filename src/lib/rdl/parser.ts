@@ -18,16 +18,23 @@ type Token = SourceLocation & {
 };
 
 type PropertyValue = string | number;
-type Properties = Record<string, PropertyValue>;
+
+type PropertyEntry = {
+	readonly value: PropertyValue;
+	readonly token: Token;
+};
+
+type Properties = Record<string, PropertyEntry>;
 
 type PendingField = Omit<RegisterField, 'reset' | 'encode'> & {
-	readonly resetValue?: PropertyValue;
-	readonly encodeName?: string;
+	readonly nameToken: Token;
+	readonly resetEntry?: PropertyEntry;
+	readonly encodeEntry?: PropertyEntry;
 	readonly enumScope: ReadonlyMap<string, RdlEnum>;
 };
 
 type PendingRegister = Omit<Register, 'reset' | 'fields'> & {
-	readonly resetValue?: PropertyValue;
+	readonly resetEntry?: PropertyEntry;
 	readonly fields: readonly PendingField[];
 };
 
@@ -39,6 +46,18 @@ class ParseFailure extends Error {
 	) {
 		super(message);
 	}
+}
+
+const BASE_DIGITS: Readonly<Record<string, { readonly radix: number; readonly pattern: RegExp }>> =
+	{
+		h: { radix: 16, pattern: /^[0-9a-fA-F]+$/ },
+		b: { radix: 2, pattern: /^[01]+$/ },
+		o: { radix: 8, pattern: /^[0-7]+$/ },
+		d: { radix: 10, pattern: /^[0-9]+$/ }
+	};
+
+function isWhitespace(character: string): boolean {
+	return character === ' ' || character === '\t' || character === '\r' || character === '\n';
 }
 
 function isIdentifierStart(character: string): boolean {
@@ -57,133 +76,155 @@ function isNumberPart(character: string): boolean {
 	return isIdentifierPart(character) || character === "'";
 }
 
-function tokenize(source: string): Token[] {
-	const tokens: Token[] = [];
-	let offset = 0;
-	let line = 1;
-	let column = 1;
+function decodeEscape(escaped: string): string {
+	if (escaped === 'n') return '\n';
+	if (escaped === 'r') return '\r';
+	if (escaped === 't') return '\t';
+	return escaped;
+}
 
-	const advance = (): string => {
-		const character = source[offset++] ?? '';
-		if (character === '\n') {
-			line += 1;
-			column = 1;
-		} else {
-			column += 1;
+class Tokenizer {
+	private offset = 0;
+	private line = 1;
+	private column = 1;
+
+	constructor(private readonly source: string) {}
+
+	tokenize(): Token[] {
+		const tokens: Token[] = [];
+		while (this.offset < this.source.length) {
+			const token = this.nextToken();
+			if (token) tokens.push(token);
 		}
-		return character;
-	};
-
-	while (offset < source.length) {
-		const character = source[offset];
-		if (character === ' ' || character === '\t' || character === '\r' || character === '\n') {
-			advance();
-			continue;
-		}
-
-		if (character === '/' && source[offset + 1] === '/') {
-			while (offset < source.length && advance() !== '\n') {
-				// Consume the comment.
-			}
-			continue;
-		}
-
-		if (character === '/' && source[offset + 1] === '*') {
-			const startLine = line;
-			const startColumn = column;
-			advance();
-			advance();
-			while (offset < source.length && !(source[offset] === '*' && source[offset + 1] === '/')) {
-				advance();
-			}
-			if (offset >= source.length) {
-				throw new ParseFailure('Unterminated block comment', startLine, startColumn);
-			}
-			advance();
-			advance();
-			continue;
-		}
-
-		const startLine = line;
-		const startColumn = column;
-		if (character === '"') {
-			advance();
-			let value = '';
-			let closed = false;
-			while (offset < source.length) {
-				const next = advance();
-				if (next === '"') {
-					closed = true;
-					break;
-				}
-				if (next === '\\') {
-					const escaped = advance();
-					if (escaped === 'n') value += '\n';
-					else if (escaped === 'r') value += '\r';
-					else if (escaped === 't') value += '\t';
-					else value += escaped;
-				} else {
-					value += next;
-				}
-			}
-			if (!closed) throw new ParseFailure('Unterminated string', startLine, startColumn);
-			tokens.push({ kind: 'string', text: value, line: startLine, column: startColumn });
-			continue;
-		}
-
-		if (isIdentifierStart(character)) {
-			let text = '';
-			while (offset < source.length && isIdentifierPart(source[offset])) text += advance();
-			tokens.push({ kind: 'identifier', text, line: startLine, column: startColumn });
-			continue;
-		}
-
-		if (character >= '0' && character <= '9') {
-			let text = '';
-			while (offset < source.length && isNumberPart(source[offset])) text += advance();
-			tokens.push({ kind: 'number', text, line: startLine, column: startColumn });
-			continue;
-		}
-
-		if ('{}[]:;=@,.'.includes(character)) {
-			tokens.push({ kind: 'symbol', text: advance(), line: startLine, column: startColumn });
-			continue;
-		}
-
-		throw new ParseFailure(`Unexpected character ${JSON.stringify(character)}`, line, column);
+		tokens.push({ kind: 'eof', text: '', line: this.line, column: this.column });
+		return tokens;
 	}
 
-	tokens.push({ kind: 'eof', text: '', line, column });
-	return tokens;
+	private advance(): string {
+		const character = this.source[this.offset++] ?? '';
+		if (character === '\n') {
+			this.line += 1;
+			this.column = 1;
+		} else {
+			this.column += 1;
+		}
+		return character;
+	}
+
+	private nextToken(): Token | undefined {
+		const character = this.source[this.offset];
+		if (isWhitespace(character)) {
+			this.advance();
+			return undefined;
+		}
+		if (character === '/' && this.source[this.offset + 1] === '/') {
+			this.skipLineComment();
+			return undefined;
+		}
+		if (character === '/' && this.source[this.offset + 1] === '*') {
+			this.skipBlockComment();
+			return undefined;
+		}
+		if (character === '"') return this.readString();
+		if (isIdentifierStart(character)) return this.readWhile('identifier', isIdentifierPart);
+		if (character >= '0' && character <= '9') return this.readWhile('number', isNumberPart);
+		if ('{}[]:;=@,.'.includes(character)) {
+			const startLine = this.line;
+			const startColumn = this.column;
+			return { kind: 'symbol', text: this.advance(), line: startLine, column: startColumn };
+		}
+		throw new ParseFailure(
+			`Unexpected character ${JSON.stringify(character)}`,
+			this.line,
+			this.column
+		);
+	}
+
+	private skipLineComment(): void {
+		while (this.offset < this.source.length && this.advance() !== '\n') {
+			continue;
+		}
+	}
+
+	private skipBlockComment(): void {
+		const startLine = this.line;
+		const startColumn = this.column;
+		this.advance();
+		this.advance();
+		while (
+			this.offset < this.source.length &&
+			!(this.source[this.offset] === '*' && this.source[this.offset + 1] === '/')
+		) {
+			this.advance();
+		}
+		if (this.offset >= this.source.length) {
+			throw new ParseFailure('Unterminated block comment', startLine, startColumn);
+		}
+		this.advance();
+		this.advance();
+	}
+
+	private readString(): Token {
+		const startLine = this.line;
+		const startColumn = this.column;
+		this.advance();
+		let value = '';
+		while (this.offset < this.source.length) {
+			const next = this.advance();
+			if (next === '"') {
+				return { kind: 'string', text: value, line: startLine, column: startColumn };
+			}
+			value += next === '\\' ? decodeEscape(this.advance()) : next;
+		}
+		throw new ParseFailure('Unterminated string', startLine, startColumn);
+	}
+
+	private readWhile(kind: 'identifier' | 'number', predicate: (ch: string) => boolean): Token {
+		const startLine = this.line;
+		const startColumn = this.column;
+		let text = '';
+		while (this.offset < this.source.length && predicate(this.source[this.offset])) {
+			text += this.advance();
+		}
+		return { kind, text, line: startLine, column: startColumn };
+	}
+}
+
+function parseVerilogNumber(text: string): number | undefined {
+	const match = /^([0-9]+)'[sS]?([hHbBdDoO])([0-9a-fA-F]+)$/.exec(text);
+	if (!match) return undefined;
+	const width = Number.parseInt(match[1], 10);
+	const spec = BASE_DIGITS[match[2].toLowerCase()];
+	if (width <= 0 || !spec || !spec.pattern.test(match[3])) return undefined;
+	return Number.parseInt(match[3], spec.radix);
+}
+
+function parsePrefixedNumber(text: string): number | undefined {
+	if (/^0[xX][0-9a-fA-F]+$/.test(text)) return Number.parseInt(text.slice(2), 16);
+	if (/^0[bB][01]+$/.test(text)) return Number.parseInt(text.slice(2), 2);
+	if (/^[0-9]+$/.test(text)) return Number.parseInt(text, 10);
+	return undefined;
 }
 
 function numericValue(token: Token): number {
 	const text = token.text.split('_').join('');
-	const apostrophe = text.indexOf("'");
-	let value: number;
-	if (apostrophe >= 0) {
-		let encoded = text.slice(apostrophe + 1);
-		if (encoded[0]?.toLowerCase() === 's') encoded = encoded.slice(1);
-		const baseCode = encoded[0]?.toLowerCase();
-		const base = baseCode === 'h' ? 16 : baseCode === 'b' ? 2 : baseCode === 'o' ? 8 : 10;
-		value = Number.parseInt(encoded.slice(1), base);
-	} else if (text.startsWith('0x') || text.startsWith('0X')) {
-		value = Number.parseInt(text.slice(2), 16);
-	} else if (text.startsWith('0b') || text.startsWith('0B')) {
-		value = Number.parseInt(text.slice(2), 2);
-	} else {
-		value = Number.parseInt(text, 10);
-	}
-	if (!Number.isSafeInteger(value)) {
+	const value = text.includes("'") ? parseVerilogNumber(text) : parsePrefixedNumber(text);
+	if (value === undefined || !Number.isSafeInteger(value)) {
 		throw new ParseFailure(`Invalid number '${token.text}'`, token.line, token.column);
 	}
 	return value;
+}
+
+function propertyText(properties: Properties, name: string): string | undefined {
+	const value = properties[name]?.value;
+	return typeof value === 'string' ? value : undefined;
 }
 
 class Parser {
 	private index = 0;
 	private readonly warnings: RdlWarning[] = [];
 	private readonly enums = new Map<string, RdlEnum>();
+	private readonly seenAddresses = new Set<number>();
 	private readonly pendingRegisters: PendingRegister[] = [];
 	private mapName = '';
 	private mapProperties: Properties = {};
@@ -193,45 +234,64 @@ class Parser {
 
 	parse(): RegisterMap {
 		while (!this.at('eof')) {
-			if (this.atText('property')) this.skipPropertyDeclaration();
-			else if (this.atText('enum')) this.parseEnum();
-			else if (this.atText('addrmap')) this.parseAddressMap();
-			else this.skipUnsupported('top-level construct');
+			const startIndex = this.index;
+			this.parseTopLevelItem();
+			if (this.index === startIndex) {
+				this.fail(this.current(), `Unexpected token '${this.current().text}'`);
+			}
 		}
 		if (!this.mapName) this.fail(this.current(), 'Expected an addrmap declaration');
 
 		const registers = this.pendingRegisters
-			.filter((register) => register.address >= 0 && register.address <= 0xff)
-			.map((register): Register => ({
-				name: register.name,
-				displayName: register.displayName,
-				description: register.description,
-				address: register.address,
-				width: register.width,
-				softwareAccess: register.softwareAccess,
-				reset: this.resolveReset(register.resetValue, undefined, this.enums),
-				fields: register.fields.map((field): RegisterField => ({
-					name: field.name,
-					displayName: field.displayName,
-					description: field.description,
-					lowBit: field.lowBit,
-					highBit: field.highBit,
-					width: field.width,
-					mask: field.mask,
-					softwareAccess: field.softwareAccess,
-					reset: this.resolveReset(field.resetValue, field.encodeName, field.enumScope),
-					encode: field.encodeName ? field.enumScope.get(field.encodeName) : undefined
-				}))
-			}))
+			.map((register) => this.finalizeRegister(register))
 			.sort((left, right) => left.address - right.address);
 
 		return {
 			name: this.mapName,
-			displayName: this.stringProperty(this.mapProperties, 'name'),
-			description: this.stringProperty(this.mapProperties, 'desc'),
+			displayName: propertyText(this.mapProperties, 'name'),
+			description: propertyText(this.mapProperties, 'desc'),
 			addressWidth: 8,
 			registers,
 			warnings: this.warnings
+		};
+	}
+
+	private parseTopLevelItem(): void {
+		if (this.atText('}')) this.fail(this.current(), "Unexpected '}'");
+		if (this.atText('property')) this.skipPropertyDeclaration();
+		else if (this.atText('enum')) this.parseEnum();
+		else if (this.atText('addrmap')) this.parseAddressMap();
+		else this.skipUnsupported('top-level construct');
+	}
+
+	private finalizeRegister(register: PendingRegister): Register {
+		return {
+			name: register.name,
+			displayName: register.displayName,
+			description: register.description,
+			address: register.address,
+			width: register.width,
+			softwareAccess: register.softwareAccess,
+			reset: this.resolveReset(register.resetEntry, undefined, this.enums),
+			fields: register.fields.map((field) => this.finalizeField(field))
+		};
+	}
+
+	private finalizeField(field: PendingField): RegisterField {
+		const encode = this.resolveEncode(field.encodeEntry, field.enumScope);
+		const encodeName =
+			typeof field.encodeEntry?.value === 'string' ? field.encodeEntry.value : undefined;
+		return {
+			name: field.name,
+			displayName: field.displayName,
+			description: field.description,
+			lowBit: field.lowBit,
+			highBit: field.highBit,
+			width: field.width,
+			mask: field.mask,
+			softwareAccess: field.softwareAccess,
+			reset: this.resolveReset(field.resetEntry, encodeName, field.enumScope),
+			encode
 		};
 	}
 
@@ -245,16 +305,21 @@ class Parser {
 		this.mapName = this.expectKind('identifier', 'Expected addrmap name').text;
 		this.expectText('{');
 		while (!this.atText('}') && !this.at('eof')) {
-			if (this.atText('default')) this.parseDefault(this.defaults);
-			else if (this.atText('enum')) this.parseEnum();
-			else if (this.atText('reg')) this.parseRegister();
-			else if (this.atText('property')) this.skipPropertyDeclaration();
-			else if (this.isPropertyAssignment()) Object.assign(this.mapProperties, this.parseProperty());
-			else this.skipUnsupported('addrmap construct');
+			this.parseAddressMapItem();
 		}
 		this.expectText('}');
 		if (this.current().kind === 'identifier') this.take();
 		this.takeIf(';');
+		this.checkRegWidth(this.mapProperties);
+	}
+
+	private parseAddressMapItem(): void {
+		if (this.atText('default')) this.parseDefault(this.defaults);
+		else if (this.atText('enum')) this.parseEnum();
+		else if (this.atText('reg')) this.parseRegister();
+		else if (this.atText('property')) this.skipPropertyDeclaration();
+		else if (this.isPropertyAssignment()) this.assignProperty(this.mapProperties);
+		else this.skipUnsupported('addrmap construct');
 	}
 
 	private parseDefault(defaults: Properties, allowHardware = false): void {
@@ -268,13 +333,16 @@ class Parser {
 			this.warning(token, 'unsupported', `Component default '${component}' is not supported`);
 			return;
 		}
-		if (name === 'sw' || name === 'reset') defaults[name] = value;
-		else if (name === 'hw' && allowHardware) return;
-		else if (name === 'regwidth' && value !== 8) {
-			this.warning(token, 'unsupported', 'Only an 8-bit regwidth is supported');
-		} else if (name !== 'regwidth') {
-			this.warning(token, 'unsupported', `Default property '${name}' is not supported`);
+		if (name === 'sw' || name === 'reset') {
+			defaults[name] = { value, token };
+			return;
 		}
+		if (name === 'hw' && allowHardware) return;
+		if (name === 'regwidth') {
+			if (value !== 8) this.warning(token, 'unsupported', 'Only an 8-bit regwidth is supported');
+			return;
+		}
+		this.warning(token, 'unsupported', `Default property '${name}' is not supported`);
 	}
 
 	private parseRegister(): void {
@@ -284,14 +352,12 @@ class Parser {
 		const localDefaults: Properties = { ...this.defaults };
 		const localEnums = new Map(this.enums);
 		const fields: PendingField[] = [];
+		const seenFieldNames = new Set<string>();
 		while (!this.atText('}') && !this.at('eof')) {
-			if (this.atText('default')) this.parseDefault(localDefaults, true);
-			else if (this.atText('enum')) this.parseEnum(localEnums);
-			else if (this.atText('field')) fields.push(this.parseField(localDefaults, localEnums));
-			else if (this.isPropertyAssignment()) Object.assign(properties, this.parseProperty());
-			else this.skipUnsupported('register construct');
+			this.parseRegisterItem(properties, localDefaults, localEnums, fields, seenFieldNames);
 		}
 		this.expectText('}');
+		this.checkRegWidth(properties);
 		const name = this.expectKind('identifier', 'Expected register instance name').text;
 		if (!this.takeIf('@')) {
 			this.warning(declaration, 'unsupported', `Register '${name}' has no explicit address`);
@@ -302,66 +368,119 @@ class Parser {
 		const addressToken = this.expectKind('number', 'Expected register address');
 		const address = numericValue(addressToken);
 		this.expectText(';');
-		if (address > 0xff) {
+		if (address < 0 || address > 0xff) {
 			this.warning(
 				addressToken,
 				'out-of-range',
 				`Register '${name}' is outside address range 0x00..0xFF`
 			);
+			return;
 		}
+		if (this.seenAddresses.has(address)) {
+			const hex = address.toString(16).padStart(2, '0').toUpperCase();
+			this.warning(addressToken, 'duplicate', `Duplicate register address 0x${hex} for '${name}'`);
+			return;
+		}
+		this.seenAddresses.add(address);
 		this.pendingRegisters.push({
 			name,
-			displayName: this.stringProperty(properties, 'name'),
-			description: this.stringProperty(properties, 'desc'),
+			displayName: propertyText(properties, 'name'),
+			description: propertyText(properties, 'desc'),
 			address,
 			width: 8,
-			softwareAccess: this.propertyText(properties, 'sw') ?? this.propertyText(localDefaults, 'sw'),
-			resetValue: properties.reset,
+			softwareAccess: propertyText(properties, 'sw') ?? propertyText(localDefaults, 'sw'),
+			resetEntry: properties.reset,
 			fields
 		});
 	}
 
-	private parseField(defaults: Properties, enumScope: ReadonlyMap<string, RdlEnum>): PendingField {
+	private parseRegisterItem(
+		properties: Properties,
+		localDefaults: Properties,
+		localEnums: Map<string, RdlEnum>,
+		fields: PendingField[],
+		seenFieldNames: Set<string>
+	): void {
+		if (this.atText('default')) {
+			this.parseDefault(localDefaults, true);
+			return;
+		}
+		if (this.atText('enum')) {
+			this.parseEnum(localEnums);
+			return;
+		}
+		if (this.atText('field')) {
+			this.appendField(this.parseField(localDefaults, localEnums), fields, seenFieldNames);
+			return;
+		}
+		if (this.isPropertyAssignment()) {
+			this.assignProperty(properties);
+			return;
+		}
+		this.skipUnsupported('register construct');
+	}
+
+	private appendField(
+		field: PendingField | undefined,
+		fields: PendingField[],
+		seenFieldNames: Set<string>
+	): void {
+		if (!field) return;
+		if (seenFieldNames.has(field.name)) {
+			this.warning(field.nameToken, 'duplicate', `Duplicate field '${field.name}'`);
+			return;
+		}
+		seenFieldNames.add(field.name);
+		fields.push(field);
+	}
+
+	private parseField(
+		defaults: Properties,
+		enumScope: ReadonlyMap<string, RdlEnum>
+	): PendingField | undefined {
 		const declaration = this.take();
-		const properties: Properties = {};
-		if (this.takeIf('{')) {
-			while (!this.atText('}') && !this.at('eof')) {
-				if (this.isPropertyAssignment()) Object.assign(properties, this.parseProperty());
-				else this.skipUnsupported('field construct');
-			}
-			this.expectText('}');
-		}
-		const name = this.expectKind('identifier', 'Expected field instance name').text;
-		let lowBit = 0;
-		let highBit = 0;
-		if (this.takeIf('[')) {
-			highBit = numericValue(this.expectKind('number', 'Expected field bit'));
-			if (this.takeIf(':')) lowBit = numericValue(this.expectKind('number', 'Expected low bit'));
-			else lowBit = highBit;
-			this.expectText(']');
-		} else {
-			this.warning(declaration, 'unsupported', `Field '${name}' has no explicit bit range`);
-		}
+		const properties = this.parseOptionalPropertyBlock('field construct');
+		const nameToken = this.expectKind('identifier', 'Expected field instance name');
+		const name = nameToken.text;
+		const { lowBit, highBit } = this.parseBitRange(declaration, name);
 		this.expectText(';');
-		if (lowBit > highBit) [lowBit, highBit] = [highBit, lowBit];
-		if (highBit > 7) {
+		if (lowBit < 0 || highBit > 7) {
 			this.warning(declaration, 'out-of-range', `Field '${name}' extends beyond an 8-bit register`);
+			return undefined;
 		}
 		const width = highBit - lowBit + 1;
-		const mask = highBit < 32 ? ((2 ** width - 1) << lowBit) >>> 0 : 0xffffffff;
+		const mask = ((1 << width) - 1) << lowBit;
 		return {
 			name,
-			displayName: this.stringProperty(properties, 'name'),
-			description: this.stringProperty(properties, 'desc'),
+			nameToken,
+			displayName: propertyText(properties, 'name'),
+			description: propertyText(properties, 'desc'),
 			lowBit,
 			highBit,
 			width,
 			mask,
-			softwareAccess: this.propertyText(properties, 'sw') ?? this.propertyText(defaults, 'sw'),
-			resetValue: properties.reset ?? defaults.reset,
-			encodeName: this.propertyText(properties, 'encode'),
+			softwareAccess: propertyText(properties, 'sw') ?? propertyText(defaults, 'sw'),
+			resetEntry: properties.reset ?? defaults.reset,
+			encodeEntry: properties.encode,
 			enumScope
 		};
+	}
+
+	private parseBitRange(
+		declaration: Token,
+		name: string
+	): { readonly lowBit: number; readonly highBit: number } {
+		if (!this.takeIf('[')) {
+			this.warning(declaration, 'unsupported', `Field '${name}' has no explicit bit range`);
+			return { lowBit: 0, highBit: 0 };
+		}
+		let highBit = numericValue(this.expectKind('number', 'Expected field bit'));
+		let lowBit = this.takeIf(':')
+			? numericValue(this.expectKind('number', 'Expected low bit'))
+			: highBit;
+		this.expectText(']');
+		if (lowBit > highBit) [lowBit, highBit] = [highBit, lowBit];
+		return { lowBit, highBit };
 	}
 
 	private parseEnum(target = this.enums): void {
@@ -370,36 +489,51 @@ class Parser {
 		this.expectText('{');
 		const values: EnumValue[] = [];
 		while (!this.atText('}') && !this.at('eof')) {
-			const member = this.expectKind('identifier', 'Expected enum member');
-			this.expectText('=');
-			const value = numericValue(this.expectKind('number', 'Expected enum value'));
-			const properties: Properties = {};
-			if (this.takeIf('{')) {
-				while (!this.atText('}') && !this.at('eof')) {
-					if (this.isPropertyAssignment()) Object.assign(properties, this.parseProperty());
-					else this.skipUnsupported('enum member construct');
-				}
-				this.expectText('}');
-			}
-			this.expectText(';');
-			values.push({
-				name: member.text,
-				value,
-				displayName: this.stringProperty(properties, 'name'),
-				description: this.stringProperty(properties, 'desc')
-			});
+			values.push(this.parseEnumMember());
 		}
 		this.expectText('}');
 		this.takeIf(';');
 		target.set(name, { name, values });
 	}
 
-	private parseProperty(): Properties {
-		const name = this.take().text;
+	private parseEnumMember(): EnumValue {
+		const member = this.expectKind('identifier', 'Expected enum member');
+		this.expectText('=');
+		const value = numericValue(this.expectKind('number', 'Expected enum value'));
+		const properties = this.parseOptionalPropertyBlock('enum member construct');
+		this.expectText(';');
+		return {
+			name: member.text,
+			value,
+			displayName: propertyText(properties, 'name'),
+			description: propertyText(properties, 'desc')
+		};
+	}
+
+	private parseOptionalPropertyBlock(label: string): Properties {
+		const properties: Properties = {};
+		if (!this.takeIf('{')) return properties;
+		while (!this.atText('}') && !this.at('eof')) {
+			if (this.isPropertyAssignment()) this.assignProperty(properties);
+			else this.skipUnsupported(label);
+		}
+		this.expectText('}');
+		return properties;
+	}
+
+	private assignProperty(target: Properties): void {
+		const token = this.take();
 		this.expectText('=');
 		const value = this.parseValue();
 		this.expectText(';');
-		return { [name]: value };
+		target[token.text] = { value, token };
+	}
+
+	private checkRegWidth(properties: Properties): void {
+		const entry = properties.regwidth;
+		if (entry && entry.value !== 8) {
+			this.warning(entry.token, 'unsupported', 'Only an 8-bit regwidth is supported');
+		}
 	}
 
 	private parseValue(): PropertyValue {
@@ -408,35 +542,59 @@ class Parser {
 			this.take();
 			return numericValue(token);
 		}
-		if (token.kind === 'string') {
-			this.take();
-			let value = token.text;
-			while (this.current().kind === 'string') value += this.take().text;
-			return value;
-		}
-		if (token.kind === 'identifier') {
-			let value = this.take().text;
-			while (this.atText('.') || this.atText(':')) {
-				if (this.takeIf(':')) this.expectText(':');
-				else this.take();
-				value += `.${this.expectKind('identifier', 'Expected reference name').text}`;
-			}
-			return value;
-		}
+		if (token.kind === 'string') return this.parseStringValue();
+		if (token.kind === 'identifier') return this.parseReferenceValue();
 		this.fail(token, 'Expected property value');
 	}
 
+	private parseStringValue(): string {
+		let value = this.take().text;
+		while (this.current().kind === 'string') value += this.take().text;
+		return value;
+	}
+
+	private parseReferenceValue(): string {
+		let value = this.take().text;
+		while (this.atText('.') || this.atText(':')) {
+			if (this.takeIf(':')) this.expectText(':');
+			else this.take();
+			value += `.${this.expectKind('identifier', 'Expected reference name').text}`;
+		}
+		return value;
+	}
+
+	private resolveEncode(
+		entry: PropertyEntry | undefined,
+		enumScope: ReadonlyMap<string, RdlEnum>
+	): RdlEnum | undefined {
+		if (!entry) return undefined;
+		if (typeof entry.value !== 'string') {
+			this.warning(entry.token, 'invalid-value', 'Enum encode property must name an enum');
+			return undefined;
+		}
+		const resolved = enumScope.get(entry.value);
+		if (!resolved) {
+			this.warning(entry.token, 'invalid-value', `Unresolved enum '${entry.value}'`);
+		}
+		return resolved;
+	}
+
 	private resolveReset(
-		value: PropertyValue | undefined,
+		entry: PropertyEntry | undefined,
 		enumName: string | undefined,
 		enumScope: ReadonlyMap<string, RdlEnum>
 	): number | undefined {
-		if (typeof value === 'number' || value === undefined) return value;
-		const pieces = value.split('.');
+		if (!entry) return undefined;
+		if (typeof entry.value === 'number') return entry.value;
+		const pieces = entry.value.split('.');
 		const memberName = pieces[pieces.length - 1];
 		const targetEnum =
 			pieces.length > 1 ? enumScope.get(pieces[pieces.length - 2]) : enumScope.get(enumName ?? '');
-		return targetEnum?.values.find((member) => member.name === memberName)?.value;
+		const resolved = targetEnum?.values.find((member) => member.name === memberName)?.value;
+		if (resolved === undefined) {
+			this.warning(entry.token, 'invalid-value', `Unresolved reset value '${entry.value}'`);
+		}
+		return resolved;
 	}
 
 	private skipPropertyDeclaration(): void {
@@ -454,18 +612,21 @@ class Parser {
 		let depth = 0;
 		while (!this.at('eof')) {
 			const token = this.take();
-			if (token.text === '{') depth += 1;
-			else if (token.text === '}') {
-				if (depth === 0) {
-					this.index -= 1;
-					return;
-				}
-				depth -= 1;
-				if (depth === 0) {
-					this.takeIf(';');
-					return;
-				}
-			} else if (token.text === ';' && depth === 0) return;
+			if (token.text === '{') {
+				depth += 1;
+				continue;
+			}
+			if (token.text === ';' && depth === 0) return;
+			if (token.text !== '}') continue;
+			if (depth === 0) {
+				this.index -= 1;
+				return;
+			}
+			depth -= 1;
+			if (depth === 0) {
+				this.takeIf(';');
+				return;
+			}
 		}
 	}
 
@@ -475,15 +636,6 @@ class Parser {
 
 	private isPropertyAssignment(): boolean {
 		return this.current().kind === 'identifier' && this.tokens[this.index + 1]?.text === '=';
-	}
-
-	private propertyText(properties: Properties, name: string): string | undefined {
-		const value = properties[name];
-		return typeof value === 'string' ? value : undefined;
-	}
-
-	private stringProperty(properties: Properties, name: string): string | undefined {
-		return this.propertyText(properties, name);
 	}
 
 	private warning(token: Token, code: RdlWarning['code'], message: string): void {
@@ -531,7 +683,7 @@ class Parser {
 
 export function parseSystemRdl(source: string): Effect.Effect<RegisterMap, RdlError> {
 	return Effect.try({
-		try: () => new Parser(tokenize(source)).parse(),
+		try: () => new Parser(new Tokenizer(source).tokenize()).parse(),
 		catch: (error) => {
 			if (error instanceof ParseFailure) {
 				return new RdlError({ message: error.message, line: error.line, column: error.column });

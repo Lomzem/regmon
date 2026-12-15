@@ -1,17 +1,17 @@
 <script lang="ts">
-	import { Dialog as DialogPrimitive } from "bits-ui";
-	import { cn } from "$lib/utils.js";
+	import { DialogDescription as DialogDescriptionPrimitive } from '@ui-sdk/svelte/dialog';
+	import type { ComponentProps } from 'svelte';
+	import { cn } from '$lib/utils.js';
 
-	let {
-		ref = $bindable(null),
-		class: className,
-		...restProps
-	}: DialogPrimitive.DescriptionProps = $props();
+	type DialogDescriptionProps = ComponentProps<typeof DialogDescriptionPrimitive> & {
+		class?: string;
+	};
+
+	let { class: className, ...restProps }: DialogDescriptionProps = $props();
 </script>
 
-<DialogPrimitive.Description
-	bind:ref
+<DialogDescriptionPrimitive
 	data-slot="dialog-description"
-	class={cn("text-muted-foreground *:[a]:hover:text-foreground text-sm *:[a]:underline *:[a]:underline-offset-3", className)}
+	class={cn('text-sm text-muted-foreground', className)}
 	{...restProps}
 />

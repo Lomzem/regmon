@@ -1,0 +1,13 @@
+{
+	"$schema": "./node_modules/oxfmt/configuration_schema.json",
+	"svelte": true,
+	"useTabs": true,
+	"singleQuote": true,
+	"trailingComma": "none",
+	"printWidth": 100,
+	"sortTailwindcss": {
+		"stylesheet": "./src/routes/layout.css",
+		"functions": ["cn", "clsx", "cva", "tv"]
+	},
+	"ignorePatterns": [".svelte-kit/**", "build/**", "dist/**", "coverage/**", "examples/**"]
+}

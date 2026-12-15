@@ -1,7 +1,10 @@
 <script lang="ts">
-	import { Popover as PopoverPrimitive } from "bits-ui";
+	import { Popover as PopoverPrimitive } from '@ui-sdk/svelte/popover';
+	import type { ComponentProps } from 'svelte';
 
-	let { open = $bindable(false), ...restProps }: PopoverPrimitive.RootProps = $props();
+	type PopoverProps = ComponentProps<typeof PopoverPrimitive>;
+
+	let { open = $bindable(), ...restProps }: PopoverProps = $props();
 </script>
 
-<PopoverPrimitive.Root bind:open {...restProps} />
+<PopoverPrimitive bind:open {...restProps} />

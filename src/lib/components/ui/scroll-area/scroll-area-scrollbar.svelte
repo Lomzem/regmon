@@ -1,30 +1,31 @@
 <script lang="ts">
-	import { ScrollArea as ScrollAreaPrimitive } from "bits-ui";
-	import { cn, type WithoutChild } from "$lib/utils.js";
+	import {
+		ScrollAreaScrollbar as ScrollAreaScrollbarPrimitive,
+		ScrollAreaThumb
+	} from '@ui-sdk/svelte/scroll-area';
+	import type { ComponentProps } from 'svelte';
+	import { cn } from '$lib/utils.js';
 
-	let {
-		ref = $bindable(null),
-		class: className,
-		orientation = "vertical",
-		children,
-		...restProps
-	}: WithoutChild<ScrollAreaPrimitive.ScrollbarProps> = $props();
+	type ScrollbarProps = ComponentProps<typeof ScrollAreaScrollbarPrimitive> & {
+		class?: string;
+	};
+
+	let { class: className, orientation = 'vertical', ...restProps }: ScrollbarProps = $props();
 </script>
 
-<ScrollAreaPrimitive.Scrollbar
-	bind:ref
+<ScrollAreaScrollbarPrimitive
 	data-slot="scroll-area-scrollbar"
-	data-orientation={orientation}
 	{orientation}
 	class={cn(
-		"data-horizontal:h-2.5 data-horizontal:flex-col data-horizontal:border-t data-horizontal:border-t-transparent data-vertical:h-full data-vertical:w-2.5 data-vertical:border-l data-vertical:border-l-transparent flex touch-none p-px transition-colors select-none",
+		'invisible flex touch-none p-0.5 transition-opacity select-none data-visible:visible',
+		orientation === 'vertical' && 'w-2.5 flex-col',
+		orientation === 'horizontal' && 'h-2.5 flex-row',
 		className
 	)}
 	{...restProps}
 >
-	{@render children?.()}
-	<ScrollAreaPrimitive.Thumb
+	<ScrollAreaThumb
 		data-slot="scroll-area-thumb"
-		class="rounded-full relative flex-1 bg-border"
+		class="relative flex-1 rounded-full bg-border transition-colors hover:bg-muted-foreground/60"
 	/>
-</ScrollAreaPrimitive.Scrollbar>
+</ScrollAreaScrollbarPrimitive>

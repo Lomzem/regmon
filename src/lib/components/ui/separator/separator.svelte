@@ -1,22 +1,26 @@
 <script lang="ts">
-	import { Separator as SeparatorPrimitive } from "bits-ui";
-	import { cn } from "$lib/utils.js";
+	import { Separator as SeparatorPrimitive } from '@ui-sdk/svelte/separator';
+	import type { ComponentProps } from 'svelte';
+	import { cn } from '$lib/utils.js';
+
+	type SeparatorProps = ComponentProps<typeof SeparatorPrimitive> & {
+		class?: string;
+	};
 
 	let {
-		ref = $bindable(null),
 		class: className,
-		"data-slot": dataSlot = "separator",
+		orientation = 'horizontal',
+		decorative = true,
 		...restProps
-	}: SeparatorPrimitive.RootProps = $props();
+	}: SeparatorProps = $props();
 </script>
 
-<SeparatorPrimitive.Root
-	bind:ref
-	data-slot={dataSlot}
+<SeparatorPrimitive
+	data-slot="separator"
+	{orientation}
+	{decorative}
 	class={cn(
-		"shrink-0 bg-border data-[orientation=horizontal]:h-px data-[orientation=horizontal]:w-full data-[orientation=vertical]:w-px",
-		// this is different in shadcn/ui but self-stretch breaks things for us
-		"data-[orientation=vertical]:h-full",
+		'shrink-0 bg-border data-horizontal:h-px data-horizontal:w-full data-vertical:h-full data-vertical:w-px',
 		className
 	)}
 	{...restProps}

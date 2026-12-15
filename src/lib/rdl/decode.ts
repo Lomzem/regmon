@@ -1,13 +1,9 @@
-import type { Register, RegisterField, RegisterMap } from './types';
+import type { EnumValue, Register, RegisterField, RegisterMap } from './types';
 
 export type DecodedField = {
 	readonly field: RegisterField;
 	readonly value: number;
-	readonly enumValue?: {
-		readonly name: string;
-		readonly displayName?: string;
-		readonly description?: string;
-	};
+	readonly enumValue?: EnumValue;
 };
 
 export type DecodedRegister = {
@@ -16,22 +12,18 @@ export type DecodedRegister = {
 	readonly fields: readonly DecodedField[];
 };
 
-export function decodeRegister(register: Register, byte: number): DecodedRegister {
+function decodeRegister(register: Register, byte: number): DecodedRegister {
 	const value = byte & 0xff;
 	return {
 		register,
 		value,
 		fields: register.fields.map((field) => {
 			const fieldValue = (value & field.mask) >>> field.lowBit;
-			const encoded = field.encode?.values.find((candidate) => candidate.value === fieldValue);
+			const enumValue = field.encode?.values.find((candidate) => candidate.value === fieldValue);
 			return {
 				field,
 				value: fieldValue,
-				enumValue: encoded && {
-					name: encoded.name,
-					displayName: encoded.displayName,
-					description: encoded.description
-				}
+				enumValue
 			};
 		})
 	};

@@ -1,7 +1,10 @@
 <script lang="ts">
-	import { Dialog as DialogPrimitive } from "bits-ui";
+	import { Dialog as DialogPrimitive } from '@ui-sdk/svelte/dialog';
+	import type { ComponentProps } from 'svelte';
 
-	let { open = $bindable(false), ...restProps }: DialogPrimitive.RootProps = $props();
+	type DialogProps = ComponentProps<typeof DialogPrimitive>;
+
+	let { open = $bindable(), ...restProps }: DialogProps = $props();
 </script>
 
-<DialogPrimitive.Root bind:open {...restProps} />
+<DialogPrimitive bind:open {...restProps} />

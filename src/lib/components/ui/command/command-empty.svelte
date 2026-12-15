@@ -1,17 +1,17 @@
 <script lang="ts">
-	import { Command as CommandPrimitive } from "bits-ui";
-	import { cn } from "$lib/utils.js";
+	import { CommandEmpty as CommandEmptyPrimitive } from '@ui-sdk/svelte/command';
+	import type { ComponentProps } from 'svelte';
+	import { cn } from '$lib/utils.js';
 
-	let {
-		ref = $bindable(null),
-		class: className,
-		...restProps
-	}: CommandPrimitive.EmptyProps = $props();
+	type CommandEmptyProps = ComponentProps<typeof CommandEmptyPrimitive> & {
+		class?: string;
+	};
+
+	let { class: className, ...restProps }: CommandEmptyProps = $props();
 </script>
 
-<CommandPrimitive.Empty
-	bind:ref
+<CommandEmptyPrimitive
 	data-slot="command-empty"
-	class={cn("py-6 text-center text-sm", className)}
+	class={cn('px-3 py-6 text-center text-sm text-muted-foreground', className)}
 	{...restProps}
 />

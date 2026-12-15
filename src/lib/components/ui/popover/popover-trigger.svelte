@@ -1,17 +1,13 @@
 <script lang="ts">
-	import { cn } from "$lib/utils.js";
-	import { Popover as PopoverPrimitive } from "bits-ui";
+	import { PopoverTrigger as PopoverTriggerPrimitive } from '@ui-sdk/svelte/popover';
+	import type { ComponentProps } from 'svelte';
+	import { cn } from '$lib/utils.js';
 
-	let {
-		ref = $bindable(null),
-		class: className,
-		...restProps
-	}: PopoverPrimitive.TriggerProps = $props();
+	type PopoverTriggerProps = ComponentProps<typeof PopoverTriggerPrimitive> & {
+		class?: string;
+	};
+
+	let { class: className, ...restProps }: PopoverTriggerProps = $props();
 </script>
 
-<PopoverPrimitive.Trigger
-	bind:ref
-	data-slot="popover-trigger"
-	class={cn("", className)}
-	{...restProps}
-/>
+<PopoverTriggerPrimitive data-slot="popover-trigger" class={cn(className)} {...restProps} />

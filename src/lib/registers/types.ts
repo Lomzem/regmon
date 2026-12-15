@@ -3,16 +3,6 @@ export const ROW_SIZE = 0x10;
 
 export type RegisterSnapshot = Uint8Array;
 
-export interface RegisterValue {
-	address: number;
-	value: number;
+export function formatHexByte(value: number): string {
+	return (value & 0xff).toString(16).padStart(2, '0').toUpperCase();
 }
-
-export interface AddressExpressionError {
-	input: string;
-	message: string;
-	position: number;
-}
-
-export type AddressExpressionResult =
-	{ ok: true; addresses: readonly number[] } | { ok: false; error: AddressExpressionError };

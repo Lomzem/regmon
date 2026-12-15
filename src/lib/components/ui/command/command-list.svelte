@@ -1,17 +1,17 @@
 <script lang="ts">
-	import { Command as CommandPrimitive } from "bits-ui";
-	import { cn } from "$lib/utils.js";
+	import { CommandList as CommandListPrimitive } from '@ui-sdk/svelte/command';
+	import type { ComponentProps } from 'svelte';
+	import { cn } from '$lib/utils.js';
 
-	let {
-		ref = $bindable(null),
-		class: className,
-		...restProps
-	}: CommandPrimitive.ListProps = $props();
+	type CommandListProps = ComponentProps<typeof CommandListPrimitive> & {
+		class?: string;
+	};
+
+	let { class: className, ...restProps }: CommandListProps = $props();
 </script>
 
-<CommandPrimitive.List
-	bind:ref
+<CommandListPrimitive
 	data-slot="command-list"
-	class={cn("no-scrollbar max-h-72 scroll-py-1 outline-none overflow-x-hidden overflow-y-auto", className)}
+	class={cn('max-h-72 overflow-x-hidden overflow-y-auto p-1 outline-none', className)}
 	{...restProps}
 />

@@ -14,16 +14,30 @@ function dump(): Uint8Array {
 	return new TextEncoder().encode(text);
 }
 
-function recoverablePort(errorMessage: string): { port: SerialPort; writes: string[] } {
+function recoverablePort(errorMessage: string): {
+	port: SerialPort;
+	writes: string[];
+	secondStreamReady: Promise<void>;
+} {
 	let controller: ReadableStreamDefaultController<Uint8Array>;
+	let streamCount = 0;
+	let resolveSecondStream!: () => void;
+	const secondStreamReady = new Promise<void>((resolve) => {
+		resolveSecondStream = resolve;
+	});
 	let readable = makeReadable();
 	let writeCount = 0;
 	const writes: string[] = [];
 
 	function makeReadable(): ReadableStream<Uint8Array> {
+		streamCount += 1;
+		const currentStream = streamCount;
 		return new ReadableStream<Uint8Array>({
 			start(nextController) {
 				controller = nextController;
+			},
+			pull() {
+				if (currentStream === 2) resolveSecondStream();
 			}
 		});
 	}
@@ -51,12 +65,12 @@ function recoverablePort(errorMessage: string): { port: SerialPort; writes: stri
 		close: async () => undefined
 	} as unknown as SerialPort;
 
-	return { port, writes };
+	return { port, writes, secondStreamReady };
 }
 
 describe.each(['Framing error', 'Buffer overrun'])('recoverable serial error: %s', (message) => {
 	it('reacquires the readable stream and frames the next command response', async () => {
-		const { port, writes } = recoverablePort(message);
+		const { port, writes, secondStreamReady } = recoverablePort(message);
 
 		await Effect.runPromise(
 			Effect.scoped(
@@ -66,9 +80,12 @@ describe.each(['Framing error', 'Buffer overrun'])('recoverable serial error: %s
 						requestRegisterSnapshot(connection, { timeoutMs: 500 })
 					);
 					expect(Either.isLeft(first)).toBe(true);
-					if (Either.isLeft(first)) expect(first.left.message).toContain(message);
+					if (Either.isLeft(first)) {
+						expect(first.left._tag).toBe('SerialReadError');
+						expect(first.left.message).toContain(message);
+					}
 
-					yield* Effect.sleep('30 millis');
+					yield* Effect.promise(() => secondStreamReady);
 					const snapshot = yield* requestRegisterSnapshot(connection, { timeoutMs: 500 });
 					expect(snapshot).toEqual(Uint8Array.from({ length: 256 }, (_, index) => index));
 				})
@@ -106,10 +123,124 @@ it('removes a timed-out read before framing the next response', async () => {
 				const connection = yield* openSerialPort(port);
 				const first = yield* Effect.either(requestRegisterSnapshot(connection, { timeoutMs: 10 }));
 				expect(Either.isLeft(first)).toBe(true);
+				if (Either.isLeft(first)) {
+					expect(first.left).toMatchObject({
+						_tag: 'ResponseTimeoutError',
+						timeoutMs: 10
+					});
+				}
 
 				const snapshot = yield* requestRegisterSnapshot(connection, { timeoutMs: 500 });
 				expect(snapshot).toEqual(Uint8Array.from({ length: 256 }, (_, index) => index));
 			})
 		)
 	);
+});
+
+describe('openSerialPort acquisition and cleanup', () => {
+	it('opens with 115200 8N1 options, releases stream locks, and closes the port on scope exit', async () => {
+		let openedWith: SerialOptions | undefined;
+		let closeCount = 0;
+		let resolvePulled!: () => void;
+		const pulled = new Promise<void>((resolve) => {
+			resolvePulled = resolve;
+		});
+
+		const readable = new ReadableStream<Uint8Array>({
+			pull() {
+				resolvePulled();
+			}
+		});
+		const writable = new WritableStream<Uint8Array>();
+		const port = {
+			readable,
+			writable,
+			open: async (options: SerialOptions) => {
+				openedWith = options;
+			},
+			close: async () => {
+				closeCount += 1;
+			}
+		} as unknown as SerialPort;
+
+		await Effect.runPromise(
+			Effect.scoped(
+				Effect.gen(function* () {
+					yield* openSerialPort(port);
+					yield* Effect.promise(() => pulled);
+					expect(readable.locked).toBe(true);
+					expect(writable.locked).toBe(true);
+				})
+			)
+		);
+
+		expect(openedWith).toEqual({
+			baudRate: 115_200,
+			dataBits: 8,
+			stopBits: 1,
+			parity: 'none',
+			flowControl: 'none'
+		});
+		expect(readable.locked).toBe(false);
+		expect(writable.locked).toBe(false);
+		expect(closeCount).toBe(1);
+	});
+
+	it('continues cleanup and closes the port when reader.cancel rejects', async () => {
+		let closeCount = 0;
+		let resolvePulled!: () => void;
+		const pulled = new Promise<void>((resolve) => {
+			resolvePulled = resolve;
+		});
+
+		const readable = new ReadableStream<Uint8Array>({
+			pull() {
+				resolvePulled();
+			},
+			cancel() {
+				return Promise.reject(new Error('device detached'));
+			}
+		});
+		const writable = new WritableStream<Uint8Array>();
+		const port = {
+			readable,
+			writable,
+			open: async () => undefined,
+			close: async () => {
+				closeCount += 1;
+			}
+		} as unknown as SerialPort;
+
+		await Effect.runPromise(
+			Effect.scoped(
+				Effect.gen(function* () {
+					yield* openSerialPort(port);
+					yield* Effect.promise(() => pulled);
+				})
+			)
+		);
+
+		expect(writable.locked).toBe(false);
+		expect(closeCount).toBe(1);
+	});
+
+	it('closes the port and fails with SerialOpenError when streams are unavailable', async () => {
+		let closeCount = 0;
+		const port = {
+			readable: null,
+			writable: null,
+			open: async () => undefined,
+			close: async () => {
+				closeCount += 1;
+			}
+		} as unknown as SerialPort;
+
+		const result = await Effect.runPromise(Effect.scoped(Effect.either(openSerialPort(port))));
+
+		expect(Either.isLeft(result)).toBe(true);
+		if (Either.isLeft(result)) {
+			expect(result.left._tag).toBe('SerialOpenError');
+		}
+		expect(closeCount).toBe(1);
+	});
 });
