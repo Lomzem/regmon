@@ -47,6 +47,30 @@ describe('monitor persistence', () => {
 		expect(Effect.runSync(loadSettings(storage))).toEqual(settings);
 	});
 
+	it('strips bridge token query params and credentials on save and load', () => {
+		const storage = memoryStorage();
+		const settings: MonitorSettings = {
+			intervalMs: 1_000,
+			watchlist: [],
+			rdlSource: '',
+			rdlFileName: '',
+			transportMode: 'bridge',
+			bridgeUrl: 'ws://user:pass@127.0.0.1:8765/?token=top-secret&mode=debug'
+		};
+
+		Effect.runSync(saveSettings(storage, settings));
+		const rawSaved = storage.getItem('regmon.monitor.v1') ?? '';
+		expect(rawSaved).not.toContain('top-secret');
+		expect(rawSaved).not.toContain('user:pass');
+		expect(Effect.runSync(loadSettings(storage)).bridgeUrl).toBe('ws://127.0.0.1:8765/?mode=debug');
+
+		storage.setItem(
+			'regmon.monitor.v1',
+			JSON.stringify({ ...settings, bridgeUrl: 'ws://127.0.0.1:8765?token=legacy-secret' })
+		);
+		expect(Effect.runSync(loadSettings(storage)).bridgeUrl).toBe('ws://127.0.0.1:8765');
+	});
+
 	it('returns an empty partial object when storage has no saved entry', () => {
 		const storage = memoryStorage();
 		expect(Effect.runSync(loadSettings(storage))).toEqual({});

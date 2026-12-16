@@ -1,5 +1,5 @@
 import { Data, Effect, Either } from 'effect';
-import { parseBridgeUrl } from '$lib/bridge/protocol';
+import { parseBridgeUrl, redactBridgeUrl } from '$lib/bridge/protocol';
 
 const STORAGE_KEY = 'regmon.monitor.v1';
 
@@ -69,7 +69,7 @@ function parseStoredBridgeUrl(value: unknown): string {
 	if (typeof value !== 'string') throw new Error('Invalid bridgeUrl');
 	const parsed = Effect.runSync(Effect.either(parseBridgeUrl(value)));
 	if (Either.isLeft(parsed)) throw new Error(parsed.left.message);
-	return parsed.right;
+	return redactBridgeUrl(parsed.right);
 }
 
 function parseStoredSettings(raw: unknown): Partial<MonitorSettings> {
@@ -122,8 +122,12 @@ export function saveSettings(
 	storage: Storage,
 	settings: MonitorSettings
 ): Effect.Effect<void, PersistenceError> {
+	const sanitized: MonitorSettings = {
+		...settings,
+		bridgeUrl: redactBridgeUrl(settings.bridgeUrl)
+	};
 	return Effect.try({
-		try: () => storage.setItem(STORAGE_KEY, JSON.stringify(settings)),
+		try: () => storage.setItem(STORAGE_KEY, JSON.stringify(sanitized)),
 		catch: (cause) => new PersistenceError({ message: 'Could not save monitor settings', cause })
 	});
 }

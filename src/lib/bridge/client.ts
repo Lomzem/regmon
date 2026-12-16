@@ -1,4 +1,4 @@
-import { Duration, Effect, Either, type Scope } from 'effect';
+import { Deferred, Duration, Effect, Either, Exit, type Scope } from 'effect';
 import {
 	ResponseTimeoutError,
 	TransportError,
@@ -12,6 +12,7 @@ import {
 	BRIDGE_PROTOCOL_VERSION,
 	parseBridgeUrl,
 	parseServerMessage,
+	redactBridgeUrl,
 	type BridgeClientMessage,
 	type BridgeServerMessage,
 	type BridgeTarget
@@ -23,6 +24,7 @@ export const DEFAULT_BRIDGE_REQUEST_TIMEOUT_MS = 15_000;
 export interface BridgeConnection extends SnapshotTransport {
 	readonly url: string;
 	readonly target: BridgeTarget | null;
+	readonly closed: Effect.Effect<void, TransportError>;
 }
 
 export interface BridgeTransportOptions {
@@ -62,6 +64,7 @@ function connectSocket(
 	url: string,
 	connectTimeoutMs: number
 ): Effect.Effect<ConnectedSocket, TransportError> {
+	const safeUrl = redactBridgeUrl(url);
 	return Effect.async<ConnectedSocket, TransportError>((resume) => {
 		const created = Effect.runSync(
 			Effect.either(
@@ -69,7 +72,7 @@ function connectSocket(
 					try: () => new WebSocket(url),
 					catch: (cause) =>
 						new TransportError({
-							message: `Could not open bridge WebSocket at ${url}`,
+							message: `Could not open bridge WebSocket at ${safeUrl}`,
 							cause
 						})
 				})
@@ -82,6 +85,12 @@ function connectSocket(
 
 		const socket = created.right;
 		let settled = false;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+
+		const clearHandshakeTimer = () => {
+			if (timer !== undefined) clearTimeout(timer);
+			timer = undefined;
+		};
 
 		const detach = () => {
 			socket.removeEventListener('message', onMessage);
@@ -92,6 +101,7 @@ function connectSocket(
 		const failHandshake = (message: string, cause?: unknown) => {
 			if (settled) return;
 			settled = true;
+			clearHandshakeTimer();
 			detach();
 			closeSocketSafely(socket);
 			resume(Effect.fail(new TransportError({ message, cause })));
@@ -107,6 +117,7 @@ function connectSocket(
 			const frame = decoded.right;
 			if (frame.type === 'ready') {
 				settled = true;
+				clearHandshakeTimer();
 				detach();
 				resume(Effect.succeed({ socket, target: frame.target }));
 				return;
@@ -119,7 +130,7 @@ function connectSocket(
 		};
 
 		const onError = (event: Event) => {
-			failHandshake(`Failed to connect to bridge at ${url}`, event);
+			failHandshake(`Failed to connect to bridge at ${safeUrl}`, event);
 		};
 
 		const onClose = (event: CloseEvent) => {
@@ -130,35 +141,34 @@ function connectSocket(
 		socket.addEventListener('message', onMessage);
 		socket.addEventListener('error', onError);
 		socket.addEventListener('close', onClose);
+		timer = setTimeout(() => {
+			failHandshake(`Bridge handshake timed out after ${connectTimeoutMs} ms`);
+		}, connectTimeoutMs);
 
 		return Effect.sync(() => {
+			clearHandshakeTimer();
 			if (settled) return;
 			settled = true;
 			detach();
 			closeSocketSafely(socket);
 		});
-	}).pipe(
-		Effect.timeoutFail({
-			duration: Duration.millis(connectTimeoutMs),
-			onTimeout: () =>
-				new TransportError({
-					message: `Bridge handshake timed out after ${connectTimeoutMs} ms`
-				})
-		})
-	);
+	});
 }
 
-class BridgeSession {
+class BridgeSession implements BridgeConnection {
 	private pending: PendingSnapshot | null = null;
-	private closed = false;
+	private isClosed = false;
 	private nextRequestId = 0;
+	readonly closed: Effect.Effect<void, TransportError>;
 
 	constructor(
 		readonly url: string,
 		readonly target: BridgeTarget,
 		private readonly socket: WebSocket,
-		private readonly defaultRequestTimeoutMs: number
+		private readonly defaultRequestTimeoutMs: number,
+		private readonly closedDeferred: Deferred.Deferred<void, TransportError>
 	) {
+		this.closed = Deferred.await(closedDeferred);
 		this.socket.addEventListener('message', this.handleMessage);
 		this.socket.addEventListener('error', this.handleError);
 		this.socket.addEventListener('close', this.handleClose);
@@ -169,7 +179,7 @@ class BridgeSession {
 	): Effect.Effect<RegisterSnapshot, MonitorTransportError> => {
 		const timeoutMs = options.timeoutMs ?? this.defaultRequestTimeoutMs;
 		return Effect.async<RegisterSnapshot, TransportError>((resume) => {
-			if (this.closed || this.socket.readyState !== WebSocket.OPEN) {
+			if (this.isClosed || this.socket.readyState !== WebSocket.OPEN) {
 				resume(Effect.fail(new TransportError({ message: 'Bridge connection is closed' })));
 				return;
 			}
@@ -214,7 +224,9 @@ class BridgeSession {
 			}
 
 			return Effect.sync(() => {
-				if (this.pending === pending) this.pending = null;
+				if (this.pending !== pending) return;
+				this.pending = null;
+				this.sendCancel(id);
 			});
 		}).pipe(
 			Effect.timeoutFail({
@@ -229,13 +241,24 @@ class BridgeSession {
 	};
 
 	close(): void {
-		if (this.closed) return;
-		this.closed = true;
+		if (this.isClosed) return;
+		this.isClosed = true;
 		this.socket.removeEventListener('message', this.handleMessage);
 		this.socket.removeEventListener('error', this.handleError);
 		this.socket.removeEventListener('close', this.handleClose);
 		this.failPending(new TransportError({ message: 'Bridge connection closed' }));
+		Deferred.unsafeDone(this.closedDeferred, Exit.void);
 		closeSocketSafely(this.socket);
+	}
+
+	private sendCancel(id: string): void {
+		if (this.socket.readyState !== WebSocket.OPEN) return;
+		const frame: BridgeClientMessage = {
+			version: BRIDGE_PROTOCOL_VERSION,
+			type: 'cancel',
+			id
+		};
+		Effect.runSync(Effect.ignore(Effect.try(() => this.socket.send(JSON.stringify(frame)))));
 	}
 
 	private readonly handleMessage = (event: MessageEvent): void => {
@@ -295,11 +318,14 @@ class BridgeSession {
 	};
 
 	private readonly handleClose = (event: CloseEvent): void => {
-		this.closed = true;
+		if (this.isClosed) return;
+		this.isClosed = true;
 		const detail = event.reason ? `: ${event.reason}` : '';
-		this.failPending(
-			new TransportError({ message: `Bridge connection closed (${event.code})${detail}` })
-		);
+		const closeError = new TransportError({
+			message: `Bridge connection closed (${event.code})${detail}`
+		});
+		this.failPending(closeError);
+		Deferred.unsafeDone(this.closedDeferred, Exit.fail(closeError));
 	};
 
 	private failPending(error: TransportError): void {
@@ -319,17 +345,20 @@ export function openBridgeTransport(
 		options.defaultRequestTimeoutMs ?? DEFAULT_BRIDGE_REQUEST_TIMEOUT_MS;
 
 	return Effect.acquireRelease(
-		parseBridgeUrl(url).pipe(
-			Effect.mapError((error) => new TransportError({ message: error.message, cause: error })),
-			Effect.flatMap((validUrl) =>
-				connectSocket(validUrl, connectTimeoutMs).pipe(
-					Effect.map(
-						({ socket, target }) =>
-							new BridgeSession(validUrl, target, socket, defaultRequestTimeoutMs)
-					)
-				)
-			)
-		),
+		Effect.gen(function* () {
+			const validUrl = yield* parseBridgeUrl(url).pipe(
+				Effect.mapError((error) => new TransportError({ message: error.message, cause: error }))
+			);
+			const closedDeferred = yield* Deferred.make<void, TransportError>();
+			const { socket, target } = yield* connectSocket(validUrl, connectTimeoutMs);
+			return new BridgeSession(
+				redactBridgeUrl(validUrl),
+				target,
+				socket,
+				defaultRequestTimeoutMs,
+				closedDeferred
+			);
+		}),
 		(session) => Effect.sync(() => session.close())
 	);
 }

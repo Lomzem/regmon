@@ -48,12 +48,12 @@ class ParseFailure extends Error {
 	}
 }
 
-const BASE_DIGITS: Readonly<Record<string, { readonly radix: number; readonly pattern: RegExp }>> =
+const BASE_DIGITS: Readonly<Record<string, { readonly prefix: string; readonly pattern: RegExp }>> =
 	{
-		h: { radix: 16, pattern: /^[0-9a-fA-F]+$/ },
-		b: { radix: 2, pattern: /^[01]+$/ },
-		o: { radix: 8, pattern: /^[0-7]+$/ },
-		d: { radix: 10, pattern: /^[0-9]+$/ }
+		h: { prefix: '0x', pattern: /^[0-9a-fA-F]+$/ },
+		b: { prefix: '0b', pattern: /^[01]+$/ },
+		o: { prefix: '0o', pattern: /^[0-7]+$/ },
+		d: { prefix: '', pattern: /^[0-9]+$/ }
 	};
 
 function isWhitespace(character: string): boolean {
@@ -190,13 +190,20 @@ class Tokenizer {
 	}
 }
 
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+
 function parseVerilogNumber(text: string): number | undefined {
 	const match = /^([0-9]+)'[sS]?([hHbBdDoO])([0-9a-fA-F]+)$/.exec(text);
 	if (!match) return undefined;
 	const width = Number.parseInt(match[1], 10);
 	const spec = BASE_DIGITS[match[2].toLowerCase()];
-	if (width <= 0 || !spec || !spec.pattern.test(match[3])) return undefined;
-	return Number.parseInt(match[3], spec.radix);
+	if (width <= 0 || !Number.isSafeInteger(width) || !spec || !spec.pattern.test(match[3])) {
+		return undefined;
+	}
+	const value = BigInt(`${spec.prefix}${match[3]}`);
+	if (value > MAX_SAFE_BIGINT) return undefined;
+	if (width < 53 && value >= 1n << BigInt(width)) return undefined;
+	return Number(value);
 }
 
 function parsePrefixedNumber(text: string): number | undefined {

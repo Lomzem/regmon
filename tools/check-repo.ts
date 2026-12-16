@@ -5,11 +5,15 @@ const FORBIDDEN_LOCKFILES = ['package-lock.json', 'yarn.lock', 'pnpm-lock.yaml']
 const FORBIDDEN_DIRS = ['src-tauri', '.husky', '.opencode', '.vscode'] as const;
 const REQUIRED_FIXTURES = ['examples/example_uart.txt', 'examples/fpgara_output.txt'] as const;
 
-const NPM_COMMAND_RE = /\b(?:npm|npx)\s+/;
+const NON_BUN_COMMAND_RE = /\b(?:npm|npx|yarn|pnpm)\s+/;
 const RAW_HEX_COLOR_RE =
 	/#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})(?![0-9a-fA-F])/;
-const ARBITRARY_UTILITY_RE =
-	/^-?(?:p|px|py|pt|pr|pb|pl|ps|pe|m|mx|my|mt|mr|mb|ml|ms|me|gap|gap-x|gap-y|space-x|space-y|w|min-w|max-w|h|min-h|max-h|size|text|bg|border|border-t|border-r|border-b|border-l|ring|outline|fill|stroke|top|right|bottom|left|inset|inset-x|inset-y|rounded|leading|tracking|translate-x|translate-y)-\[[^\]]+\]!?$/;
+const ARBITRARY_VALUE_RE = /-\[[^\]]+\]|^\[[^\]]+\]$/;
+
+interface ClassAttributeMatch {
+	readonly line: number;
+	readonly fragments: readonly string[];
+}
 
 function checkForbiddenPaths(rootDir: string, entries: readonly string[], kind: string): string[] {
 	const errors: string[] = [];
@@ -39,24 +43,24 @@ function collectWorkflowFiles(rootDir: string): string[] {
 		.map((name) => join('.github', 'workflows', name));
 }
 
-function findNpmInvocations(relativePath: string, content: string): string[] {
+function findNonBunInvocations(relativePath: string, content: string): string[] {
 	const errors: string[] = [];
 	const lines = content.split('\n');
 	for (let index = 0; index < lines.length; index += 1) {
-		if (NPM_COMMAND_RE.test(lines[index])) {
-			errors.push(`Forbidden npm/npx invocation in ${relativePath}:${index + 1}`);
+		if (NON_BUN_COMMAND_RE.test(lines[index])) {
+			errors.push(`Forbidden non-Bun command invocation in ${relativePath}:${index + 1}`);
 		}
 	}
 	return errors;
 }
 
-function checkNoNpmInvocations(rootDir: string): string[] {
+function checkNoNonBunInvocations(rootDir: string): string[] {
 	const targets = ['package.json', 'lefthook.yml', ...collectWorkflowFiles(rootDir)];
 	const errors: string[] = [];
 	for (const target of targets) {
 		const fullPath = join(rootDir, target);
 		if (!existsSync(fullPath)) continue;
-		errors.push(...findNpmInvocations(target, readFileSync(fullPath, 'utf8')));
+		errors.push(...findNonBunInvocations(target, readFileSync(fullPath, 'utf8')));
 	}
 	return errors;
 }
@@ -101,14 +105,137 @@ function stripTailwindVariants(token: string): string {
 	return lastColon === -1 ? token : token.slice(lastColon + 1);
 }
 
-function extractStringLiterals(expression: string): string[] {
-	const strings: string[] = [];
-	const literalRe = /'([^']*)'|"([^"]*)"|`([^`]*)`/g;
-	for (const match of expression.matchAll(literalRe)) {
-		const value = match[1] ?? match[2] ?? match[3] ?? '';
-		if (value.length > 0) strings.push(value);
+function readQuotedLiteral(
+	source: string,
+	start: number,
+	quote: string
+): { readonly value: string; readonly end: number } {
+	let value = '';
+	let index = start + 1;
+	while (index < source.length) {
+		const ch = source[index];
+		if (ch === '\\' && index + 1 < source.length) {
+			value += source[index + 1];
+			index += 2;
+			continue;
+		}
+		if (ch === quote) return { value, end: index };
+		value += ch;
+		index += 1;
 	}
-	return strings;
+	return { value, end: source.length - 1 };
+}
+
+function skipTemplateLiteral(source: string, start: number): number {
+	let index = start + 1;
+	while (index < source.length) {
+		const ch = source[index];
+		if (ch === '\\') {
+			index += 2;
+			continue;
+		}
+		if (ch === '$' && source[index + 1] === '{') {
+			index = findBalancedBraceEnd(source, index + 1) + 1;
+			continue;
+		}
+		if (ch === '`') return index;
+		index += 1;
+	}
+	return source.length - 1;
+}
+
+function pushNonEmpty(target: string[], value: string): void {
+	if (value.length > 0) target.push(value);
+}
+
+function findBalancedBraceEnd(source: string, openIndex: number): number {
+	let depth = 0;
+	let index = openIndex;
+	while (index < source.length) {
+		const ch = source[index];
+		if (ch === "'" || ch === '"') {
+			index = readQuotedLiteral(source, index, ch).end + 1;
+			continue;
+		}
+		if (ch === '`') {
+			index = skipTemplateLiteral(source, index) + 1;
+			continue;
+		}
+		if (ch === '{') depth += 1;
+		if (ch === '}') depth -= 1;
+		if (ch === '}' && depth === 0) return index;
+		index += 1;
+	}
+	return source.length - 1;
+}
+
+function extractTemplateFragments(source: string, start: number, fragments: string[]): number {
+	let chunk = '';
+	let index = start + 1;
+	while (index < source.length) {
+		const ch = source[index];
+		if (ch === '\\' && index + 1 < source.length) {
+			chunk += source[index + 1];
+			index += 2;
+			continue;
+		}
+		if (ch === '$' && source[index + 1] === '{') {
+			pushNonEmpty(fragments, chunk);
+			chunk = '';
+			const closeBrace = findBalancedBraceEnd(source, index + 1);
+			extractExpressionStrings(source.slice(index + 2, closeBrace), fragments);
+			index = closeBrace + 1;
+			continue;
+		}
+		if (ch === '`') {
+			pushNonEmpty(fragments, chunk);
+			return index;
+		}
+		chunk += ch;
+		index += 1;
+	}
+	pushNonEmpty(fragments, chunk);
+	return source.length - 1;
+}
+
+function extractExpressionStrings(expression: string, fragments: string[]): void {
+	let index = 0;
+	while (index < expression.length) {
+		const ch = expression[index];
+		if (ch === "'" || ch === '"') {
+			const parsed = readQuotedLiteral(expression, index, ch);
+			pushNonEmpty(fragments, parsed.value);
+			index = parsed.end + 1;
+			continue;
+		}
+		if (ch === '`') {
+			index = extractTemplateFragments(expression, index, fragments) + 1;
+			continue;
+		}
+		index += 1;
+	}
+}
+
+function extractClassExpressions(markup: string): ClassAttributeMatch[] {
+	const matches: ClassAttributeMatch[] = [];
+	const attrRe = /\bclass\s*=\s*/g;
+	for (const match of markup.matchAll(attrRe)) {
+		const valueStart = match.index + match[0].length;
+		const opener = markup[valueStart];
+		const line = lineNumberAt(markup, match.index);
+		if (opener === '"' || opener === "'") {
+			const parsed = readQuotedLiteral(markup, valueStart, opener);
+			matches.push({ line, fragments: [parsed.value] });
+			continue;
+		}
+		if (opener === '{') {
+			const closeIndex = findBalancedBraceEnd(markup, valueStart);
+			const fragments: string[] = [];
+			extractExpressionStrings(markup.slice(valueStart + 1, closeIndex), fragments);
+			matches.push({ line, fragments });
+		}
+	}
+	return matches;
 }
 
 function checkClassTokens(relativePath: string, line: number, classText: string): string[] {
@@ -118,7 +245,7 @@ function checkClassTokens(relativePath: string, line: number, classText: string)
 		const utility = stripTailwindVariants(token);
 		if (RAW_HEX_COLOR_RE.test(utility)) {
 			errors.push(`Raw hex color in Svelte markup ${relativePath}:${line}: ${token}`);
-		} else if (ARBITRARY_UTILITY_RE.test(utility)) {
+		} else if (ARBITRARY_VALUE_RE.test(utility)) {
 			errors.push(`Arbitrary Tailwind value in Svelte markup ${relativePath}:${line}: ${token}`);
 		}
 	}
@@ -129,13 +256,9 @@ function scanSvelteMarkup(rootDir: string, filePath: string): string[] {
 	const relativePath = relative(rootDir, filePath);
 	const markup = stripScriptAndStyle(readFileSync(filePath, 'utf8'));
 	const errors: string[] = [];
-	const attrRe = /\bclass\s*=\s*(?:"([^"]*)"|\{([^{}]*)\})/g;
-	for (const match of markup.matchAll(attrRe)) {
-		const line = lineNumberAt(markup, match.index);
-		const classFragments =
-			match[1] !== undefined ? [match[1]] : extractStringLiterals(match[2] ?? '');
-		for (const fragment of classFragments) {
-			errors.push(...checkClassTokens(relativePath, line, fragment));
+	for (const entry of extractClassExpressions(markup)) {
+		for (const fragment of entry.fragments) {
+			errors.push(...checkClassTokens(relativePath, entry.line, fragment));
 		}
 	}
 	return errors;
@@ -155,7 +278,7 @@ function main(): void {
 	const errors = [
 		...checkForbiddenPaths(rootDir, FORBIDDEN_LOCKFILES, 'lockfile'),
 		...checkForbiddenPaths(rootDir, FORBIDDEN_DIRS, 'legacy directory'),
-		...checkNoNpmInvocations(rootDir),
+		...checkNoNonBunInvocations(rootDir),
 		...checkRequiredFiles(rootDir, REQUIRED_FIXTURES),
 		...checkSvelteMarkup(rootDir)
 	];

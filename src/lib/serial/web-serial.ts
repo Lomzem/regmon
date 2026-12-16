@@ -75,6 +75,7 @@ function createManagedSerialConnection(
 	const waiters: Array<(read: QueuedRead) => void> = [];
 	let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 	let closed = false;
+	let writeInFlight = false;
 
 	function enqueue(read: QueuedRead): void {
 		const waiter = waiters.shift();
@@ -186,13 +187,28 @@ function createManagedSerialConnection(
 			});
 		},
 		writeText(text: string): Effect.Effect<void, SerialWriteError> {
-			return Effect.tryPromise({
-				try: () => {
-					reads.length = 0;
-					return writer.write(encoder.encode(text));
-				},
-				catch: (cause) =>
-					new SerialWriteError({ message: `Serial write failed: ${message(cause)}`, cause })
+			return Effect.suspend(() => {
+				if (closed || writeInFlight) {
+					return Effect.fail(
+						new SerialWriteError({
+							message: closed
+								? 'Serial connection is closed'
+								: 'Previous serial write is still pending'
+						})
+					);
+				}
+				writeInFlight = true;
+				reads.length = 0;
+				return Effect.tryPromise({
+					try: () =>
+						Promise.resolve()
+							.then(() => writer.write(encoder.encode(text)))
+							.finally(() => {
+								writeInFlight = false;
+							}),
+					catch: (cause) =>
+						new SerialWriteError({ message: `Serial write failed: ${message(cause)}`, cause })
+				});
 			});
 		},
 		release(): Effect.Effect<void> {
@@ -203,12 +219,14 @@ function createManagedSerialConnection(
 
 				const activeReader = reader;
 				if (activeReader) {
-					// The device may already have disappeared.
 					yield* Effect.ignore(Effect.tryPromise(() => activeReader.cancel()));
 				}
 
 				yield* Fiber.interrupt(pumpFiber);
 				yield* releaseReader();
+				yield* Effect.ignore(
+					Effect.tryPromise(() => writer.abort()).pipe(Effect.timeout('100 millis'))
+				);
 				yield* Effect.ignore(Effect.try(() => writer.releaseLock()));
 				yield* Effect.ignore(Effect.tryPromise(() => port.close()));
 			});

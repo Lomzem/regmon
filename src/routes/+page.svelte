@@ -4,6 +4,7 @@
 	import RegisterWorkspace from '$lib/components/monitor/RegisterWorkspace.svelte';
 	import { setMonitorContext } from '$lib/monitor/context';
 	import { BrowserMonitor } from '$lib/monitor/monitor.svelte';
+	import { cn } from '$lib/utils.js';
 	import { onDestroy } from 'svelte';
 
 	const monitor = new BrowserMonitor();
@@ -78,9 +79,11 @@
 					<span class="font-mono tabular-nums">Snapshot {lastUpdated}</span>
 				{/if}
 				<span
+					role="status"
+					aria-live="polite"
 					class="inline-flex items-center gap-2 rounded-sm border border-border bg-card px-2.5 py-1 font-mono text-xs text-foreground"
 				>
-					<span class={['size-2 rounded-full', statusDotClass]} aria-hidden="true"></span>
+					<span class={cn('size-2 rounded-full', statusDotClass)} aria-hidden="true"></span>
 					{statusLabel}
 				</span>
 			</div>

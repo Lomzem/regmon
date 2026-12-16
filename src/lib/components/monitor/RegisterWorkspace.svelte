@@ -102,7 +102,7 @@
 					Watchlist
 					<Badge variant="secondary" class="font-mono tabular-nums">{view.watchlist.length}</Badge>
 				</TabsTrigger>
-				<TabsTrigger value="uart">Raw UART log</TabsTrigger>
+				<TabsTrigger value="uart">Raw log</TabsTrigger>
 			</TabsList>
 
 			<TabsContent value="all">
@@ -138,15 +138,16 @@
 								{@const selected = view.selectedAddress === address}
 								<button
 									type="button"
-									class={[
+									class={cn(
 										'relative flex h-9 w-10 items-center justify-center rounded-sm border font-mono text-xs tabular-nums transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
-										selected
-											? 'border-primary bg-primary/20 font-semibold text-primary'
-											: value !== 0
-												? 'border-border bg-accent text-accent-foreground hover:border-primary/60'
-												: 'border-border bg-background text-muted-foreground hover:border-muted-foreground hover:text-foreground',
-										changed && 'border-primary bg-primary/25 font-semibold text-primary'
-									]}
+										changed
+											? 'border-primary bg-primary/25 font-semibold text-primary'
+											: selected
+												? 'border-primary bg-primary/20 font-semibold text-primary'
+												: value !== 0
+													? 'border-border bg-accent text-accent-foreground hover:border-primary/60'
+													: 'border-border bg-background text-muted-foreground hover:border-muted-foreground hover:text-foreground'
+									)}
 									onclick={() => inspectAddress(address)}
 									aria-label={`Register 0x${formatHexByte(address)}, value 0x${formatHexByte(value)}${changed ? ', changed' : ''}${watched ? ', watched' : ''}`}
 								>
@@ -222,7 +223,7 @@
 							{@const register = view.registerMap?.registers.find(
 								(candidate) => candidate.address === address
 							)}
-							{@const value = view.snapshot?.[address] ?? 0}
+							{@const value = view.snapshot ? view.snapshot[address] : null}
 							<div class="group relative">
 								<button
 									type="button"
@@ -238,8 +239,13 @@
 											{register?.displayName ?? register?.name ?? 'Unmapped register'}
 										</span>
 									</span>
-									<span class="font-mono text-lg font-medium text-foreground tabular-nums">
-										{formatHexByte(value)}
+									<span
+										class={cn(
+											'font-mono text-lg font-medium tabular-nums',
+											value === null ? 'text-muted-foreground' : 'text-foreground'
+										)}
+									>
+										{value === null ? '--' : formatHexByte(value)}
 									</span>
 								</button>
 								<Button

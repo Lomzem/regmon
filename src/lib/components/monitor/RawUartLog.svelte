@@ -17,10 +17,13 @@
 	let copied = $state(false);
 	let copyError = $state<string | null>(null);
 	let copyResetTimer: ReturnType<typeof setTimeout> | undefined;
+	let destroyed = false;
 
 	function resetCopyTimer(): void {
+		if (destroyed) return;
 		if (copyResetTimer) clearTimeout(copyResetTimer);
 		copyResetTimer = setTimeout(() => {
+			if (destroyed) return;
 			copied = false;
 			copyError = null;
 		}, 2_000);
@@ -43,6 +46,7 @@
 		});
 
 		void Effect.runPromiseExit(write).then((exit) => {
+			if (destroyed) return;
 			if (exit._tag === 'Success') {
 				copied = true;
 				resetCopyTimer();
@@ -56,6 +60,7 @@
 	}
 
 	onDestroy(() => {
+		destroyed = true;
 		if (copyResetTimer) clearTimeout(copyResetTimer);
 	});
 </script>
@@ -89,4 +94,4 @@
 </div>
 <pre
 	class="max-h-96 min-h-52 overflow-auto rounded-md border border-border bg-muted/40 p-3 font-mono text-xs leading-5 whitespace-pre-wrap text-foreground tabular-nums">{view.rawLog ||
-		'No UART text received.'}</pre>
+		'No raw output received.'}</pre>

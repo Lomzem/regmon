@@ -243,4 +243,61 @@ describe('openSerialPort acquisition and cleanup', () => {
 		}
 		expect(closeCount).toBe(1);
 	});
+
+	it('rejects new writes while a prior write is stalled and aborts the writer on teardown', async () => {
+		let writeStarts = 0;
+		let abortCount = 0;
+		let closeCount = 0;
+
+		const readable = new ReadableStream<Uint8Array>({});
+		const writable = new WritableStream<Uint8Array>({
+			write(_chunk, controller) {
+				writeStarts += 1;
+				return new Promise<void>((_resolve, reject) => {
+					controller.signal.addEventListener('abort', () => reject(new Error('writer aborted')), {
+						once: true
+					});
+				});
+			},
+			abort() {
+				abortCount += 1;
+			}
+		});
+		const port = {
+			readable,
+			writable,
+			open: async () => undefined,
+			close: async () => {
+				closeCount += 1;
+			}
+		} as unknown as SerialPort;
+
+		await Effect.runPromise(
+			Effect.scoped(
+				Effect.gen(function* () {
+					const connection = yield* openSerialPort(port);
+					const first = yield* Effect.either(
+						requestRegisterSnapshot(connection, { timeoutMs: 25 })
+					);
+					expect(Either.isLeft(first)).toBe(true);
+					if (Either.isLeft(first)) {
+						expect(first.left._tag).toBe('ResponseTimeoutError');
+					}
+
+					const second = yield* Effect.either(connection.writeText('r 1 1\r\n'));
+					expect(Either.isLeft(second)).toBe(true);
+					if (Either.isLeft(second)) {
+						expect(second.left._tag).toBe('SerialWriteError');
+						expect(second.left.message).toContain('still pending');
+					}
+					expect(writeStarts).toBe(1);
+				})
+			)
+		);
+
+		expect(writeStarts).toBe(1);
+		expect(abortCount).toBe(1);
+		expect(writable.locked).toBe(false);
+		expect(closeCount).toBe(1);
+	});
 });

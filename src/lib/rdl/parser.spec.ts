@@ -105,7 +105,7 @@ describe('parseSystemRdl', () => {
 		}
 	});
 
-	it.each(['0x10GG', '12junk', '0b102', "8'b102", "8'q12"])(
+	it.each(['0x10GG', '12junk', '0b102', "8'b102", "8'q12", "1'b11", "1'hFF", "4'd16", "0'b0"])(
 		'rejects malformed numeric literal %s with a located error',
 		(literal) => {
 			const source = `addrmap map {\n  reg { field {} F[0]; } R @ ${literal};\n};`;

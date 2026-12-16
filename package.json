@@ -13,7 +13,7 @@
 		"format:check": "oxfmt --check .",
 		"lint": "oxlint",
 		"check:repo": "bun tools/check-repo.ts",
-		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
+		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json && tsc --noEmit -p scripts/tsconfig.json && tsc --noEmit -p tools/tsconfig.json",
 		"check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
 		"test:unit": "vitest",
 		"test:server": "vitest --run --project server",

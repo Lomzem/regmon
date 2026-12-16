@@ -1,7 +1,13 @@
 import { Cause, Data, Effect, Either, Exit, Fiber, type Scope } from 'effect';
 import mockOutput from '../../../examples/example_uart.txt?raw';
 import { DEFAULT_BRIDGE_REQUEST_TIMEOUT_MS, openBridgeTransport } from '$lib/bridge/client';
-import { DEFAULT_BRIDGE_URL, parseBridgeUrl, type BridgeTarget } from '$lib/bridge/protocol';
+import {
+	DEFAULT_BRIDGE_URL,
+	parseBridgeUrl,
+	redactBridgeUrl,
+	withBridgeToken,
+	type BridgeTarget
+} from '$lib/bridge/protocol';
 import { parseSystemRdl } from '$lib/rdl/parser';
 import type { RdlError, RdlWarning, RegisterMap } from '$lib/rdl/types';
 import { RegisterDumpAssembler } from '$lib/registers/dump';
@@ -69,6 +75,7 @@ export interface MonitorView {
 	readonly transportMode: TransportMode;
 	readonly serialSupported: boolean;
 	readonly bridgeUrl: string;
+	readonly bridgeToken: string;
 	readonly bridgeTarget: BridgeTarget | null;
 	readonly ports: readonly PortOption[];
 	readonly selectedPort: SerialPort | null;
@@ -92,6 +99,7 @@ export interface MonitorView {
 export type MonitorAction =
 	| { readonly type: 'set-transport-mode'; readonly mode: TransportMode }
 	| { readonly type: 'set-bridge-url'; readonly url: string }
+	| { readonly type: 'set-bridge-token'; readonly token: string }
 	| { readonly type: 'refresh-ports' }
 	| { readonly type: 'choose-port' }
 	| { readonly type: 'select-port'; readonly port: SerialPort | null }
@@ -111,6 +119,7 @@ interface ActiveTransport {
 	readonly transport: SnapshotTransport;
 	readonly serialConnection?: SerialConnection;
 	readonly bridgeTarget: BridgeTarget | null;
+	readonly waitUntilClosed?: Effect.Effect<void, MonitorErrorView>;
 }
 
 const initialView: MonitorView = {
@@ -118,6 +127,7 @@ const initialView: MonitorView = {
 	transportMode: 'serial',
 	serialSupported: false,
 	bridgeUrl: DEFAULT_BRIDGE_URL,
+	bridgeToken: '',
 	bridgeTarget: null,
 	ports: [],
 	selectedPort: null,
@@ -232,6 +242,9 @@ export class BrowserMonitor {
 			case 'set-bridge-url':
 				this.setBridgeUrl(action.url);
 				break;
+			case 'set-bridge-token':
+				this.setBridgeToken(action.token);
+				break;
 			case 'refresh-ports':
 				this.refreshPorts();
 				break;
@@ -327,9 +340,14 @@ export class BrowserMonitor {
 		this.patch({ bridgeUrl: url });
 		const parsed = Effect.runSync(Effect.either(parseBridgeUrl(url)));
 		if (Either.isRight(parsed)) {
-			this.persistedBridgeUrl = parsed.right;
+			this.persistedBridgeUrl = redactBridgeUrl(parsed.right);
 			this.persist();
 		}
+	}
+
+	private setBridgeToken(token: string): void {
+		if (this._view.transportMode === 'bridge' && this.isSessionActive()) return;
+		this.patch({ bridgeToken: token });
 	}
 
 	private setPaused(paused: boolean): void {
@@ -444,12 +462,13 @@ export class BrowserMonitor {
 	private connect(port: SerialPort | null): void {
 		if (this._view.status !== 'disconnected' || this.disconnecting) return;
 		if (this._view.transportMode === 'bridge') {
-			const bridgeUrl = this._view.bridgeUrl;
+			const bridgeUrl = withBridgeToken(this._view.bridgeUrl, this._view.bridgeToken);
 			this.startConnection(
 				openBridgeTransport(bridgeUrl).pipe(
 					Effect.map((connection) => ({
 						transport: connection,
-						bridgeTarget: connection.target
+						bridgeTarget: connection.target,
+						waitUntilClosed: connection.closed
 					}))
 				)
 			);
@@ -472,7 +491,16 @@ export class BrowserMonitor {
 		acquire: Effect.Effect<ActiveTransport, MonitorErrorView, Scope.Scope>
 	): void {
 		const generation = ++this.generation;
-		this.patch({ status: 'connecting', bridgeTarget: null, error: null });
+		this.rawLog.clear();
+		this.patch({
+			status: 'connecting',
+			bridgeTarget: null,
+			snapshot: null,
+			previousSnapshot: null,
+			snapshotAt: null,
+			rawLog: '',
+			error: null
+		});
 
 		const program = Effect.scoped(
 			Effect.gen(this, function* () {
@@ -482,7 +510,7 @@ export class BrowserMonitor {
 				this.transport = active.transport;
 				this.patch({ status: 'connected', bridgeTarget: active.bridgeTarget });
 				this.schedulePoll(0);
-				return yield* Effect.never;
+				return yield* active.waitUntilClosed ?? Effect.never;
 			})
 		).pipe(
 			Effect.catchAllCause((cause) =>
@@ -558,10 +586,13 @@ export class BrowserMonitor {
 			this._view.transportMode === 'bridge'
 				? DEFAULT_BRIDGE_REQUEST_TIMEOUT_MS
 				: DEFAULT_RESPONSE_TIMEOUT_MS;
-		this.patch({ polling: true, error: null });
+		this.patch({ polling: true });
 		const request = transport.requestSnapshot({
 			timeoutMs,
-			onRawText: (text) => this.patch({ rawLog: this.rawLog.append(text) })
+			onRawText: (text) => {
+				if (this.closed || transport !== this.transport) return;
+				this.patch({ rawLog: this.rawLog.append(text) });
+			}
 		});
 		void Effect.runPromiseExit(request).then((exit) => {
 			if (this.closed || transport !== this.transport) return;
@@ -576,7 +607,8 @@ export class BrowserMonitor {
 				previousSnapshot: this._view.snapshot,
 				snapshot: exit.value.slice(),
 				snapshotAt: Date.now(),
-				polling: false
+				polling: false,
+				error: null
 			});
 			return false;
 		}
@@ -603,6 +635,14 @@ export class BrowserMonitor {
 	private applyRdlSource(source: string, fileName: string, shouldPersist: boolean): void {
 		const result = Effect.runSync(Effect.either(parseSystemRdl(source)));
 		if (Either.isLeft(result)) {
+			if (!shouldPersist) {
+				this.patch({
+					rdlSource: source,
+					rdlFileName: fileName,
+					rdlError: result.left
+				});
+				return;
+			}
 			this.patch({ rdlError: result.left });
 			return;
 		}

@@ -1,4 +1,4 @@
-import { Data, Effect } from 'effect';
+import { Data, Effect, Either } from 'effect';
 
 export const BRIDGE_PROTOCOL_VERSION = 1 as const;
 export const DEFAULT_BRIDGE_URL = 'ws://127.0.0.1:8765';
@@ -20,7 +20,13 @@ export interface BridgeSnapshotRequest {
 	readonly id: string;
 }
 
-export type BridgeClientMessage = BridgeSnapshotRequest;
+export interface BridgeCancelRequest {
+	readonly version: typeof BRIDGE_PROTOCOL_VERSION;
+	readonly type: 'cancel';
+	readonly id: string;
+}
+
+export type BridgeClientMessage = BridgeSnapshotRequest | BridgeCancelRequest;
 
 export interface BridgeReadyMessage {
 	readonly version: typeof BRIDGE_PROTOCOL_VERSION;
@@ -147,6 +153,43 @@ function decodeServerRecord(record: Record<string, unknown>): BridgeServerMessag
 	}
 }
 
+function formatCleanBridgeUrl(parsed: URL): string {
+	if (parsed.pathname === '/' && parsed.search === '' && parsed.hash === '') {
+		return `${parsed.protocol}//${parsed.host}`;
+	}
+	return parsed.toString();
+}
+
+function parseValidatedBridgeUrl(raw: string): URL | undefined {
+	const trimmed = raw.trim();
+	if (trimmed.length === 0) return undefined;
+	const parsed = Effect.runSync(Effect.either(Effect.try(() => new URL(trimmed))));
+	if (Either.isLeft(parsed)) return undefined;
+	const url = parsed.right;
+	if ((url.protocol !== 'ws:' && url.protocol !== 'wss:') || url.hostname.length === 0) {
+		return undefined;
+	}
+	return url;
+}
+
+export function redactBridgeUrl(raw: string): string {
+	const parsed = parseValidatedBridgeUrl(raw);
+	if (!parsed) return '<invalid bridge URL>';
+	parsed.username = '';
+	parsed.password = '';
+	parsed.searchParams.delete('token');
+	return formatCleanBridgeUrl(parsed);
+}
+
+export function withBridgeToken(baseUrl: string, token: string): string {
+	const trimmedToken = token.trim();
+	if (trimmedToken.length === 0) return baseUrl;
+	const parsed = parseValidatedBridgeUrl(baseUrl);
+	if (!parsed || parsed.searchParams.has('token')) return baseUrl;
+	parsed.searchParams.set('token', trimmedToken);
+	return parsed.toString();
+}
+
 export function parseBridgeUrl(raw: string): Effect.Effect<string, BridgeProtocolError> {
 	return Effect.try({
 		try: () => {
@@ -177,14 +220,14 @@ export function parseClientMessage(
 	return Effect.try({
 		try: () => {
 			const record = parseJsonRecord(raw);
-			if (record.type !== 'snapshot') {
-				throw new Error(`Unknown bridge client message type: ${String(record.type)}`);
+			if (record.type === 'snapshot' || record.type === 'cancel') {
+				return {
+					version: BRIDGE_PROTOCOL_VERSION,
+					type: record.type,
+					id: readNonEmptyString(record.id, 'id')
+				};
 			}
-			return {
-				version: BRIDGE_PROTOCOL_VERSION,
-				type: 'snapshot',
-				id: readNonEmptyString(record.id, 'id')
-			};
+			throw new Error(`Unknown bridge client message type: ${String(record.type)}`);
 		},
 		catch: (cause) =>
 			new BridgeProtocolError({

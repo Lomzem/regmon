@@ -16,8 +16,10 @@
 	import { ScrollArea } from '$lib/components/ui/scroll-area';
 	import { Separator } from '$lib/components/ui/separator';
 	import { getMonitorContext } from '$lib/monitor/context';
+	import type { MonitorErrorView } from '$lib/monitor/monitor.svelte';
 	import { decodeRegisterMap } from '$lib/rdl/decode';
 	import { formatHexByte } from '$lib/registers/types';
+	import { cn } from '$lib/utils.js';
 
 	const monitor = getMonitorContext();
 	const baseOptions = [
@@ -30,15 +32,26 @@
 
 	let view = $derived(monitor.view);
 	let address = $derived(view.selectedAddress);
-	let value = $derived(address === null ? 0 : (view.snapshot?.[address] ?? 0));
+	let value = $derived(address === null || !view.snapshot ? null : view.snapshot[address]);
 	let watched = $derived(address !== null && view.watchlist.includes(address));
 	let base = $state<ValueBase>('hex');
 	let rdlFileInput = $state<HTMLInputElement | null>(null);
+	let mappedRegister = $derived(
+		address === null
+			? undefined
+			: view.registerMap?.registers.find((candidate) => candidate.address === address)
+	);
 	let decoded = $derived(
-		address === null || !view.registerMap
+		address === null || value === null || !view.registerMap
 			? undefined
 			: decodeRegisterMap(view.registerMap, address, value)
 	);
+
+	function formatRdlErrorTitle(error: MonitorErrorView): string {
+		if (error._tag === 'RdlError') return 'SystemRDL parse error';
+		if (error._tag === 'RdlFileReadError') return 'SystemRDL file read error';
+		return 'SystemRDL error';
+	}
 
 	function formatValue(rawValue: number, bitWidth: number): string {
 		if (base === 'decimal') return String(rawValue);
@@ -79,7 +92,7 @@
 		if (!open) monitor.dispatch({ type: 'select-address', address: null });
 	}}
 >
-	<DialogContent class="overflow-hidden sm:max-w-3xl">
+	<DialogContent class="sm:max-w-3xl">
 		<DialogHeader
 			class="border-b border-border pb-4 sm:grid sm:grid-cols-dialog-header sm:items-center sm:gap-x-4 sm:pr-10"
 		>
@@ -89,7 +102,7 @@
 					Register {address === null ? '--' : `0x${formatHexByte(address)}`}
 				</DialogTitle>
 				<DialogDescription>
-					{decoded?.register.displayName ?? decoded?.register.name ?? 'Raw 8-bit register'}
+					{mappedRegister?.displayName ?? mappedRegister?.name ?? 'Raw 8-bit register'}
 				</DialogDescription>
 			</div>
 			<Button
@@ -107,7 +120,7 @@
 			{#if view.rdlError}
 				<Alert variant="destructive">
 					<AlertTriangle />
-					<AlertTitle>SystemRDL error ({view.rdlError._tag})</AlertTitle>
+					<AlertTitle>{formatRdlErrorTitle(view.rdlError)}</AlertTitle>
 					<AlertDescription class="font-mono text-xs tabular-nums">
 						{view.rdlError._tag === 'RdlError'
 							? `${view.rdlError.message} at ${view.rdlError.line}:${view.rdlError.column}`
@@ -116,7 +129,23 @@
 				</Alert>
 			{/if}
 
-			{#if decoded}
+			{#if value === null}
+				<div class="space-y-3 rounded-md border border-dashed border-border p-4">
+					<p class="text-sm text-muted-foreground">
+						No snapshot received yet. Connect to read live register values.
+					</p>
+					{#if mappedRegister}
+						<div class="space-y-1 border-t border-border pt-3 text-xs text-muted-foreground">
+							<p class="font-mono text-foreground">
+								{mappedRegister.displayName ?? mappedRegister.name} ({mappedRegister.width}-bit)
+							</p>
+							{#if mappedRegister.description}
+								<p>{mappedRegister.description}</p>
+							{/if}
+						</div>
+					{/if}
+				</div>
+			{:else if decoded}
 				<section class="space-y-3">
 					<div class="flex items-center justify-between gap-2">
 						<h3 class="text-sm font-semibold text-foreground">Decoded fields</h3>
@@ -179,6 +208,8 @@
 						class="sr-only"
 						type="file"
 						accept=".rdl,.systemrdl,text/plain"
+						tabindex={-1}
+						aria-hidden="true"
 						onchange={loadRdlFile}
 					/>
 					<Button variant="outline" size="sm" onclick={() => rdlFileInput?.click()}>
@@ -192,8 +223,13 @@
 			<div
 				class="flex flex-wrap items-center justify-between gap-3 rounded-md border border-border bg-muted/40 p-3"
 			>
-				<p class="font-mono text-xl font-medium text-primary tabular-nums">
-					{formatValue(value, 8)}
+				<p
+					class={cn(
+						'font-mono text-xl font-medium tabular-nums',
+						value === null ? 'text-muted-foreground' : 'text-primary'
+					)}
+				>
+					{value === null ? '--' : formatValue(value, 8)}
 				</p>
 				<ButtonGroup aria-label="Register value base">
 					{#each baseOptions as option (option.value)}

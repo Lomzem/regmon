@@ -25,6 +25,19 @@
 
 	const monitor = getMonitorContext();
 	const intervals = [250, 500, 1000, 2000, 5000] as const;
+	const errorTitles: Record<MonitorErrorView['_tag'], string> = {
+		SerialUnsupportedError: 'Web Serial unsupported',
+		SerialSelectionError: 'Serial port selection failed',
+		SerialOpenError: 'Serial connection failed',
+		SerialReadError: 'Serial read error',
+		SerialWriteError: 'Serial write error',
+		ResponseTimeoutError: 'Register response timed out',
+		TransportError: 'Bridge transport error',
+		PersistenceError: 'Browser storage error',
+		RdlError: 'SystemRDL parse error',
+		RdlFileReadError: 'SystemRDL file read error',
+		UnexpectedMonitorError: 'Unexpected monitor error'
+	};
 
 	let view = $derived(monitor.view);
 	let selectedIndex = $derived(
@@ -72,6 +85,11 @@
 	function updateBridgeUrl(event: Event): void {
 		const input = event.currentTarget as HTMLInputElement;
 		monitor.dispatch({ type: 'set-bridge-url', url: input.value });
+	}
+
+	function updateBridgeToken(event: Event): void {
+		const input = event.currentTarget as HTMLInputElement;
+		monitor.dispatch({ type: 'set-bridge-token', token: input.value });
 	}
 
 	function selectInterval(value: string | null): void {
@@ -149,7 +167,7 @@
 						<Plus /> Add device
 					</Button>
 				{:else}
-					<div class="w-full sm:w-72">
+					<div class="w-full sm:w-64">
 						<Input
 							type="url"
 							class="font-mono text-xs"
@@ -162,6 +180,18 @@
 						/>
 					</div>
 
+					<div class="w-full sm:w-44">
+						<Input
+							type="password"
+							class="font-mono text-xs"
+							aria-label="Bridge token"
+							placeholder="Token (optional)"
+							value={view.bridgeToken}
+							disabled={transportLocked}
+							oninput={updateBridgeToken}
+						/>
+					</div>
+
 					<Popover>
 						<PopoverTrigger
 							class={cn(buttonVariants({ variant: 'outline' }))}
@@ -169,7 +199,7 @@
 						>
 							<Terminal /> Bridge setup
 						</PopoverTrigger>
-						<PopoverContent class="w-96 space-y-2.5" align="start">
+						<PopoverContent class="w-80 space-y-2.5 sm:w-96" align="start">
 							<p class="text-sm font-medium text-foreground">Run local OGP bridge</p>
 							<p class="text-xs text-muted-foreground">
 								Start the Bun bridge on this machine to stream <code class="font-mono">ogreg</code>
@@ -178,8 +208,8 @@
 							<pre
 								class="overflow-x-auto rounded-md border border-border bg-muted/50 p-2.5 font-mono text-xs text-foreground">bun run bridge -- --host &lt;frame-host&gt; --slot &lt;1-20&gt;</pre>
 							<p class="text-xs text-muted-foreground">
-								Add <code class="font-mono">--token &lt;secret&gt;</code> and append
-								<code class="font-mono">?token=&lt;secret&gt;</code> to the URL when desired.
+								Add <code class="font-mono">--token &lt;secret&gt;</code> and enter it in the token field.
+								Tokens stay in memory only and are never saved to browser storage.
 							</p>
 						</PopoverContent>
 					</Popover>
@@ -243,17 +273,21 @@
 				class="sr-only"
 				type="file"
 				accept=".rdl,.systemrdl,text/plain"
+				tabindex={-1}
+				aria-hidden="true"
 				onchange={loadFile}
 			/>
 			<Button variant="outline" size="sm" onclick={() => fileInput?.click()}>
 				<Upload /> Load RDL
 			</Button>
 
-			{#if view.rdlFileName}
+			{#if view.registerMap}
 				<div
 					class="flex h-8 max-w-full min-w-0 items-center overflow-hidden rounded-md border border-border bg-muted/40"
 				>
-					<span class="truncate px-2.5 font-mono text-xs text-foreground">{view.rdlFileName}</span>
+					<span class="truncate px-2.5 font-mono text-xs text-foreground">
+						{view.rdlFileName || view.registerMap.name}
+					</span>
 					{#if view.rdlWarnings.length > 0}
 						<Badge variant="warning" class="mr-2 font-mono tabular-nums">
 							{view.rdlWarnings.length}
@@ -295,7 +329,7 @@
 		{#if view.error}
 			<Alert variant="destructive">
 				<AlertTriangle />
-				<AlertTitle>{view.error._tag}</AlertTitle>
+				<AlertTitle>{errorTitles[view.error._tag]}</AlertTitle>
 				<AlertDescription>{formatErrorDetail(view.error)}</AlertDescription>
 			</Alert>
 		{/if}
@@ -303,7 +337,7 @@
 		{#if view.rdlError}
 			<Alert variant="destructive">
 				<AlertTriangle />
-				<AlertTitle>SystemRDL error ({view.rdlError._tag})</AlertTitle>
+				<AlertTitle>{errorTitles[view.rdlError._tag]}</AlertTitle>
 				<AlertDescription class="font-mono text-xs tabular-nums">
 					{formatErrorDetail(view.rdlError)}
 				</AlertDescription>

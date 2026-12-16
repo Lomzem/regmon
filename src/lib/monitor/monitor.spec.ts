@@ -1,5 +1,105 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BrowserMonitor } from './monitor.svelte';
+
+const ROOT_DIR = resolve(process.cwd());
+const BRIDGE_SCRIPT = join(ROOT_DIR, 'scripts', 'ogreg-bridge.ts');
+const FPGARA_FIXTURE = join(ROOT_DIR, 'examples', 'fpgara_output.txt');
+
+interface NodeWebSocketInit {
+	readonly headers?: Record<string, string>;
+}
+
+type NodeWebSocketConstructor = new (url: string | URL, init?: NodeWebSocketInit) => WebSocket;
+const NativeWebSocket = globalThis.WebSocket as unknown as NodeWebSocketConstructor;
+
+interface RunningBridge {
+	readonly url: string;
+	readonly child: ChildProcess;
+	readonly stop: () => Promise<void>;
+}
+
+const activeBridges: RunningBridge[] = [];
+const tempDirs: string[] = [];
+
+function stubWebSocketOrigin(origin: string): void {
+	class OriginWebSocket extends (NativeWebSocket as unknown as typeof WebSocket) {
+		constructor(url: string | URL) {
+			const init = { headers: { origin } } as unknown as string[];
+			super(url, init);
+		}
+	}
+	vi.stubGlobal('WebSocket', OriginWebSocket);
+}
+
+function startTestBridge(extraArgs: readonly string[]): Promise<RunningBridge> {
+	return new Promise((resolveReady, rejectReady) => {
+		const child = spawn('bun', [BRIDGE_SCRIPT, ...extraArgs], {
+			cwd: ROOT_DIR,
+			stdio: ['ignore', 'pipe', 'pipe']
+		});
+		let stdoutBuffer = '';
+		let stderrBuffer = '';
+		let settled = false;
+
+		const timer = setTimeout(() => {
+			if (settled) return;
+			settled = true;
+			child.kill();
+			rejectReady(new Error(`Bridge did not start in time: ${stderrBuffer}`));
+		}, 5_000);
+
+		const stop = async () => {
+			if (child.exitCode !== null || child.signalCode !== null) return;
+			const exited = new Promise<void>((resolveExit) => {
+				child.once('exit', () => resolveExit());
+			});
+			child.kill('SIGTERM');
+			await exited;
+		};
+
+		child.stdout.setEncoding('utf8');
+		child.stderr.setEncoding('utf8');
+		child.stderr.on('data', (chunk: string) => {
+			stderrBuffer += chunk;
+		});
+		child.stdout.on('data', (chunk: string) => {
+			stdoutBuffer += chunk;
+			const match = /^READY\s+(ws:\/\/127\.0\.0\.1:\d+)/m.exec(stdoutBuffer);
+			if (!match || settled) return;
+			settled = true;
+			clearTimeout(timer);
+			const handle: RunningBridge = { url: match[1], child, stop };
+			activeBridges.push(handle);
+			resolveReady(handle);
+		});
+		child.once('exit', (code) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			rejectReady(new Error(`Bridge exited early (${String(code)}): ${stderrBuffer}`));
+		});
+	});
+}
+
+function createFpgaraStub(): string {
+	const dir = mkdtempSync(join(tmpdir(), 'regmon-monitor-bridge-'));
+	tempDirs.push(dir);
+	const stubPath = join(dir, 'ogreg-stub');
+	writeFileSync(
+		stubPath,
+		`#!/usr/bin/env bun
+import { readFileSync } from 'node:fs';
+process.stdout.write(readFileSync(${JSON.stringify(FPGARA_FIXTURE)}, 'utf8'));
+`,
+		'utf8'
+	);
+	chmodSync(stubPath, 0o755);
+	return stubPath;
+}
 
 function makeDump(base: number): Uint8Array {
 	const text = Array.from({ length: 16 }, (_, row) => {
@@ -134,8 +234,16 @@ function stubBrowser(storage: Storage, serial?: Serial): void {
 	vi.stubGlobal('navigator', serial ? { serial } : {});
 }
 
-afterEach(() => {
+afterEach(async () => {
 	vi.unstubAllGlobals();
+	while (activeBridges.length > 0) {
+		const bridge = activeBridges.pop();
+		if (bridge) await bridge.stop();
+	}
+	while (tempDirs.length > 0) {
+		const dir = tempDirs.pop();
+		if (dir) rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 describe('BrowserMonitor', () => {
@@ -307,6 +415,115 @@ describe('BrowserMonitor', () => {
 
 		expect(monitor.view.previousSnapshot?.[0]).toBe(0x20);
 		expect(controlled.writeCount()).toBe(2);
+
+		monitor.close();
+	});
+
+	it('connects over OGP Bridge with an in-memory token, populates snapshot, and reacts to unexpected server close', async () => {
+		const stub = createFpgaraStub();
+		const bridge = await startTestBridge([
+			'--host',
+			'10.0.0.5',
+			'--slot',
+			'4',
+			'--listen-port',
+			'0',
+			'--token',
+			'mem-secret',
+			'--ogreg-bin',
+			stub
+		]);
+
+		const storage = createMemoryStorage();
+		stubBrowser(storage);
+		stubWebSocketOrigin('http://localhost:5173');
+
+		const monitor = new BrowserMonitor();
+		monitor.dispatch({ type: 'set-paused', paused: true });
+		monitor.dispatch({ type: 'set-bridge-url', url: bridge.url });
+		monitor.dispatch({ type: 'set-bridge-token', token: 'mem-secret' });
+
+		const savedBeforeConnect = storage.getItem('regmon.monitor.v1') ?? '';
+		expect(savedBeforeConnect).not.toContain('mem-secret');
+
+		monitor.dispatch({ type: 'connect' });
+		await waitFor(() => monitor.view.status === 'connected');
+		expect(monitor.view.bridgeTarget).toEqual({ host: '10.0.0.5', port: 5253, slot: 4 });
+
+		monitor.dispatch({ type: 'refresh' });
+		await waitFor(() => monitor.view.snapshot?.[0x00] === 0x2e && !monitor.view.polling);
+		expect(monitor.view.snapshot?.[0x07]).toBe(0x43);
+		expect(monitor.view.rawLog).toContain('00: 2e 00 07 00');
+
+		await bridge.stop();
+		await waitFor(() => monitor.view.status === 'disconnected');
+		expect(monitor.view.bridgeTarget).toBeNull();
+		expect(monitor.view.error?._tag).toBe('TransportError');
+
+		monitor.close();
+	});
+
+	it('clears stale snapshot, previousSnapshot, and rawLog when starting a new connection', async () => {
+		const storage = createMemoryStorage();
+		const controlled = createControlledPort();
+		stubBrowser(storage, createFakeSerial([controlled.port]));
+
+		const monitor = new BrowserMonitor();
+		monitor.dispatch({ type: 'set-paused', paused: true });
+		await waitFor(() => monitor.view.selectedPort === controlled.port);
+
+		monitor.dispatch({ type: 'connect' });
+		await waitFor(() => monitor.view.status === 'connected');
+		monitor.dispatch({ type: 'refresh' });
+		await controlled.waitForWrite(1);
+		controlled.emitDump(0x30);
+		await waitFor(() => monitor.view.snapshot?.[0] === 0x30 && !monitor.view.polling);
+		expect(monitor.view.rawLog.length).toBeGreaterThan(0);
+
+		monitor.dispatch({ type: 'disconnect' });
+		await waitFor(() => monitor.view.status === 'disconnected');
+
+		monitor.dispatch({ type: 'connect' });
+		await waitFor(() => monitor.view.status === 'connected');
+		expect(monitor.view.snapshot).toBeNull();
+		expect(monitor.view.previousSnapshot).toBeNull();
+		expect(monitor.view.snapshotAt).toBeNull();
+		expect(monitor.view.rawLog).toBe('');
+
+		monitor.close();
+	});
+
+	it('strips query tokens from bridgeUrl before saving and preserves failed RDL source on restore', () => {
+		const storage = createMemoryStorage();
+		storage.setItem(
+			'regmon.monitor.v1',
+			JSON.stringify({
+				intervalMs: 1_000,
+				watchlist: [],
+				rdlSource: 'addrmap broken {',
+				rdlFileName: 'saved-broken.rdl',
+				transportMode: 'bridge',
+				bridgeUrl: 'ws://127.0.0.1:8765?token=old-secret'
+			})
+		);
+		stubBrowser(storage);
+
+		const monitor = new BrowserMonitor();
+		expect(monitor.view.bridgeUrl).toBe('ws://127.0.0.1:8765');
+		expect(monitor.view.rdlError?._tag).toBe('RdlError');
+		expect(monitor.view.registerMap).toBeNull();
+		expect(monitor.view.rdlSource).toBe('addrmap broken {');
+		expect(monitor.view.rdlFileName).toBe('saved-broken.rdl');
+
+		monitor.dispatch({ type: 'set-bridge-url', url: 'ws://127.0.0.1:9200?token=pasted-secret' });
+		monitor.dispatch({ type: 'set-interval', intervalMs: 500 });
+
+		const persisted = storage.getItem('regmon.monitor.v1') ?? '';
+		expect(persisted).not.toContain('pasted-secret');
+		expect(persisted).not.toContain('old-secret');
+		expect(persisted).toContain('ws://127.0.0.1:9200');
+		expect(persisted).toContain('addrmap broken {');
+		expect(persisted).toContain('saved-broken.rdl');
 
 		monitor.close();
 	});

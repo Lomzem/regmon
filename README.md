@@ -12,7 +12,7 @@ Start the bridge against an openGear frame:
 bun run bridge -- --host <frame-host> --slot <1-20>
 ```
 
-Optional flags: `--port <1-65535>` (default `5253`), `--timeout <duration>` (default `2s`), `--no-force`, `--listen-port <port>` (default `8765`), `--token <secret>`.
+Optional flags: `--port <1-65535>` (default `5253`), `--timeout <duration>` (default `2s`), `--no-force`, `--listen-port <port>` (default `8765`), `--token <secret>`, `--allow-origin <origin>` (repeatable), `--ogreg-bin <path>` (default `ogreg`), `--deadline-ms <ms>` (default `10000`).
 
 ## Development
 
