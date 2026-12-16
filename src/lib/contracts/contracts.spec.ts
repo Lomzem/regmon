@@ -167,6 +167,27 @@ describe('register-dump contract', () => {
 		expect(snapshots).toHaveLength(1);
 		expect(snapshots[0][0xff]).toBe(0x00);
 	});
+
+	it('parses bare CR line endings and CRLF split across chunk boundaries', () => {
+		const crDump = `${Array.from({ length: 16 }, (_, index) => dumpRow(index * 16)).join('\r')}\r`;
+		const crAssembler = new RegisterDumpAssembler();
+		const crSnapshots: Uint8Array[] = [];
+		for (let offset = 0; offset < crDump.length; offset += 13) {
+			crSnapshots.push(...crAssembler.push(crDump.slice(offset, offset + 13)));
+		}
+		expect(crSnapshots).toHaveLength(1);
+		expect(Array.from(crSnapshots[0])).toEqual(Array.from({ length: 256 }, (_, index) => index));
+
+		const crlfAssembler = new RegisterDumpAssembler();
+		const crlfSnapshots: Uint8Array[] = [];
+		for (let row = 0; row < 16; row += 1) {
+			crlfSnapshots.push(...crlfAssembler.push(`${dumpRow(row * 16, row * 16 + 2)}\r`));
+			crlfSnapshots.push(...crlfAssembler.push('\n'));
+		}
+		expect(crlfSnapshots).toHaveLength(1);
+		expect(crlfSnapshots[0][0x00]).toBe(0x02);
+		expect(crlfSnapshots[0][0xff]).toBe(0x01);
+	});
 });
 
 describe('bridge-wire v2 contract', () => {
@@ -322,7 +343,8 @@ describe('bridge-wire v2 contract', () => {
 					id: 'req-2',
 					code: 'incomplete',
 					message: 'incomplete dump',
-					detail: '10/16'
+					detail: '10/16',
+					raw: '00: 00 01\n'
 				})
 			)
 		);
@@ -332,7 +354,8 @@ describe('bridge-wire v2 contract', () => {
 			id: 'req-2',
 			code: 'incomplete',
 			message: 'incomplete dump',
-			detail: '10/16'
+			detail: '10/16',
+			raw: '00: 00 01\n'
 		});
 	});
 

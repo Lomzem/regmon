@@ -16,6 +16,7 @@ export const DEFAULT_BRIDGE_REQUEST_TIMEOUT_MS = 10_000;
 export class BridgeClientError extends Data.TaggedError('BridgeClientError')<{
 	readonly code: SessionErrorCode;
 	readonly detail?: string;
+	readonly raw?: string;
 	readonly cause?: unknown;
 }> {}
 
@@ -125,7 +126,9 @@ function awaitHandshake(
 				return;
 			}
 			if (frame.type === 'error') {
-				failHandshake(new BridgeClientError({ code: frame.code, detail: frame.detail }));
+				failHandshake(
+					new BridgeClientError({ code: frame.code, detail: frame.detail, raw: frame.raw })
+				);
 				return;
 			}
 			failHandshake(new BridgeClientError({ code: 'protocol' }));
@@ -287,7 +290,9 @@ class LiveBridgeClient implements BridgeClient {
 		}
 		if (frame.type === 'error') {
 			if (frame.id !== undefined && frame.id !== pending.id) return;
-			this.failPending(new BridgeClientError({ code: frame.code, detail: frame.detail }));
+			this.failPending(
+				new BridgeClientError({ code: frame.code, detail: frame.detail, raw: frame.raw })
+			);
 		}
 	}
 

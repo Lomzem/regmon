@@ -36,9 +36,18 @@ export function parseRegisterDumpRow(line: string): ParsedRegisterRow | null {
 	return { offset, bytes };
 }
 
+function findLineBreak(chunk: string, from: number): number {
+	for (let index = from; index < chunk.length; index += 1) {
+		const code = chunk.charCodeAt(index);
+		if (code === 10 || code === 13) return index;
+	}
+	return -1;
+}
+
 export class RegisterDumpAssembler {
 	private buffer = '';
 	private overflowed = false;
+	private pendingCr = false;
 	private readonly rows = new Map<number, Uint8Array>();
 	private readonly requireStartRow0: boolean;
 
@@ -47,17 +56,18 @@ export class RegisterDumpAssembler {
 	}
 
 	push(chunk: string): RegisterSnapshot[] {
+		if (chunk.length === 0) return [];
 		const snapshots: RegisterSnapshot[] = [];
-		let cursor = 0;
+		let cursor = this.consumePendingLf(chunk);
 
 		while (cursor < chunk.length) {
-			const newlineIndex = chunk.indexOf('\n', cursor);
-			if (newlineIndex === -1) {
+			const breakIndex = findLineBreak(chunk, cursor);
+			if (breakIndex === -1) {
 				this.appendPending(chunk.slice(cursor));
 				break;
 			}
-			this.finishLine(chunk.slice(cursor, newlineIndex), snapshots);
-			cursor = newlineIndex + 1;
+			this.finishLine(chunk.slice(cursor, breakIndex), snapshots);
+			cursor = this.advancePastLineBreak(chunk, breakIndex);
 		}
 
 		return snapshots;
@@ -79,7 +89,23 @@ export class RegisterDumpAssembler {
 	reset(): void {
 		this.buffer = '';
 		this.overflowed = false;
+		this.pendingCr = false;
 		this.rows.clear();
+	}
+
+	private consumePendingLf(chunk: string): number {
+		if (!this.pendingCr) return 0;
+		this.pendingCr = false;
+		return chunk.charCodeAt(0) === 10 ? 1 : 0;
+	}
+
+	private advancePastLineBreak(chunk: string, breakIndex: number): number {
+		if (chunk.charCodeAt(breakIndex) !== 13) return breakIndex + 1;
+		if (breakIndex + 1 >= chunk.length) {
+			this.pendingCr = true;
+			return breakIndex + 1;
+		}
+		return chunk.charCodeAt(breakIndex + 1) === 10 ? breakIndex + 2 : breakIndex + 1;
 	}
 
 	private appendPending(segment: string): void {
@@ -102,9 +128,8 @@ export class RegisterDumpAssembler {
 			this.buffer = '';
 			return;
 		}
-		const rawLine = this.buffer.length === 0 ? segment : this.buffer + segment;
+		const line = this.buffer.length === 0 ? segment : this.buffer + segment;
 		this.buffer = '';
-		const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
 		this.consumeLine(line, snapshots);
 	}
 

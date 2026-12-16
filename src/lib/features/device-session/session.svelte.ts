@@ -82,6 +82,7 @@ function isSelectionCancelCause(cause: Cause.Cause<SerialFailure>): boolean {
 
 function classifyPollCause(cause: Cause.Cause<RequestFailure>): {
 	readonly error: SessionError | null;
+	readonly raw?: string;
 	readonly recoverable: boolean;
 } {
 	if (Cause.isInterruptedOnly(cause)) return { error: null, recoverable: false };
@@ -89,7 +90,11 @@ function classifyPollCause(cause: Cause.Cause<RequestFailure>): {
 	if (failure._tag !== 'Some') return { error: { code: 'ws-error' }, recoverable: false };
 	const value = failure.value;
 	if (value._tag === 'BridgeClientError') {
-		return { error: { code: value.code, detail: value.detail }, recoverable: false };
+		return {
+			error: { code: value.code, detail: value.detail },
+			raw: value.raw,
+			recoverable: false
+		};
 	}
 	return { error: classifySerialError(value), recoverable: isRecoverableSerialError(value) };
 }
@@ -576,8 +581,11 @@ export class DeviceSession {
 			return;
 		}
 
-		const { error, recoverable } = classifyPollCause(exit.cause);
+		const { error, raw, recoverable } = classifyPollCause(exit.cause);
 		if (!error) return;
+		if (transport.kind === 'bridge' && raw && raw.length > 0) {
+			this.log.append(raw);
+		}
 		if (error.code === 'port-lost') {
 			this.dropTransportWithError(error);
 			return;

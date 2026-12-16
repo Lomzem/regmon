@@ -27,6 +27,8 @@ export class OgpError extends Data.TaggedError('OgpError')<{
 	readonly code: BridgeErrorCode;
 	readonly message: string;
 	readonly detail?: string;
+	readonly raw?: string;
+	readonly frames?: number;
 }> {}
 
 export interface OgpMessage {
@@ -41,6 +43,7 @@ export interface OgpSessionConfig {
 	readonly slot: number;
 	readonly force: boolean;
 	readonly timeoutMs: number;
+	readonly debug?: boolean;
 }
 
 export interface OgpSnapshotResult {
@@ -280,6 +283,7 @@ interface QueuedSnapshot {
 	timer: ReturnType<typeof setTimeout> | null;
 	acknowledged: boolean;
 	completedBytes: RegisterSnapshot | null;
+	printFrameCount: number;
 	raw: string;
 	rawBytes: number;
 	settled: boolean;
@@ -314,6 +318,19 @@ function formatIncompleteMessage(assembler: RegisterDumpAssembler, prefix: strin
 	return `${prefix} (${received}/16 rows; missing ${missing.join(', ')})`;
 }
 
+function withRequestDiagnostics(error: OgpError, request: QueuedSnapshot): OgpError {
+	const raw = error.raw ?? (request.raw.length > 0 ? request.raw : undefined);
+	const frames = error.frames ?? request.printFrameCount;
+	if (raw === error.raw && frames === error.frames) return error;
+	return new OgpError({
+		code: error.code,
+		message: error.message,
+		...(error.detail !== undefined ? { detail: error.detail } : {}),
+		...(raw !== undefined ? { raw } : {}),
+		frames
+	});
+}
+
 export class OgpSession {
 	private readonly config: OgpSessionConfig;
 	private readonly commandFrame: Uint8Array;
@@ -342,6 +359,7 @@ export class OgpSession {
 			timer: null,
 			acknowledged: false,
 			completedBytes: null,
+			printFrameCount: 0,
 			raw: '',
 			rawBytes: 0,
 			settled: false
@@ -394,9 +412,7 @@ export class OgpSession {
 
 	private startRequest(request: QueuedSnapshot): void {
 		this.active = request;
-		request.timer = setTimeout(() => {
-			this.handleRequestTimeout(request);
-		}, this.config.timeoutMs);
+		this.resetRequestTimer(request);
 
 		if (this.conn !== null && this.conn.handshakeComplete) {
 			if (this.writeBytes(this.conn, this.commandFrame)) return;
@@ -404,6 +420,13 @@ export class OgpSession {
 		}
 
 		this.connectAndHandshake();
+	}
+
+	private resetRequestTimer(request: QueuedSnapshot): void {
+		if (request.timer !== null) clearTimeout(request.timer);
+		request.timer = setTimeout(() => {
+			this.handleRequestTimeout(request);
+		}, this.config.timeoutMs);
 	}
 
 	private handleRequestTimeout(request: QueuedSnapshot): void {
@@ -467,6 +490,7 @@ export class OgpSession {
 			return;
 		}
 		conn.socket = socket;
+		this.trace(`tcp open ${this.config.host}:${this.config.port} slot=${this.config.slot}`);
 		Effect.runSync(Effect.ignore(Effect.try(() => socket.setNoDelay(true))));
 		if (!this.writeBytes(conn, this.handshakeFrame)) {
 			this.destroyConnection();
@@ -476,13 +500,20 @@ export class OgpSession {
 
 	private handleConnectError(conn: TcpConnection, error: unknown): void {
 		if (this.conn !== conn) return;
+		const classified = classifyConnectError(error);
+		this.trace(
+			`tcp connect-error code=${classified.code} message=${JSON.stringify(classified.message)}`
+		);
 		this.destroyConnection();
-		this.failActive(classifyConnectError(error));
+		this.failActive(classified);
 	}
 
 	private handleSocketError(conn: TcpConnection, error: Error): void {
 		if (this.conn !== conn) return;
 		const hadHandshake = conn.handshakeComplete;
+		this.trace(
+			`tcp error handshake=${String(hadHandshake)} message=${JSON.stringify(error.message)}`
+		);
 		this.destroyConnection();
 		if (!this.active) return;
 		this.failActive(
@@ -493,6 +524,7 @@ export class OgpSession {
 	private handleSocketClosed(conn: TcpConnection): void {
 		if (this.conn !== conn) return;
 		const hadHandshake = conn.handshakeComplete;
+		this.trace(`tcp close handshake=${String(hadHandshake)}`);
 		this.destroyConnection();
 		if (!this.active) return;
 
@@ -532,6 +564,7 @@ export class OgpSession {
 	}
 
 	private dispatchMessage(conn: TcpConnection, message: OgpMessage): void {
+		this.traceFrame(message);
 		if (!conn.handshakeComplete) {
 			this.handleHandshakeMessage(conn, message);
 			return;
@@ -549,11 +582,15 @@ export class OgpSession {
 		if (!isAdmissionResponse(message)) return;
 		const valid = validateHandshakePayload(message.payload, false);
 		if (Either.isLeft(valid)) {
+			this.trace(
+				`handshake fail code=${valid.left.code} message=${JSON.stringify(valid.left.message)}`
+			);
 			this.destroyConnection();
 			this.failActive(valid.left);
 			return;
 		}
 		conn.handshakeComplete = true;
+		this.trace(`handshake ok slot=${this.config.slot} force=${String(this.config.force)}`);
 		if (!this.active) return;
 		if (!this.writeBytes(conn, this.commandFrame)) {
 			this.destroyConnection();
@@ -585,9 +622,14 @@ export class OgpSession {
 			this.failActive(ack.left);
 			return;
 		}
+		const firstAck = !request.acknowledged;
 		request.acknowledged = true;
 		if (request.completedBytes !== null) {
 			this.succeedActive({ bytes: request.completedBytes, raw: request.raw });
+			return;
+		}
+		if (firstAck) {
+			this.resetRequestTimer(request);
 		}
 	}
 
@@ -598,15 +640,18 @@ export class OgpSession {
 			this.failActive(text.left);
 			return;
 		}
-		const chunkBytes = Math.max(0, payload.length - 1);
+		const hasNewline = text.right.endsWith('\n');
+		const normalized = hasNewline ? text.right : `${text.right}\n`;
+		const chunkBytes = Math.max(0, payload.length - 1) + (hasNewline ? 0 : 1);
 		if (request.rawBytes + chunkBytes > OGP_MAX_RAW_BYTES) {
 			this.destroyConnection();
 			this.failActive(protocolError('printed output exceeds 65536-byte limit'));
 			return;
 		}
+		request.printFrameCount += 1;
 		request.rawBytes += chunkBytes;
-		request.raw += text.right;
-		const snapshots = request.assembler.push(text.right);
+		request.raw += normalized;
+		const snapshots = request.assembler.push(normalized);
 		if (snapshots.length > 0) {
 			request.completedBytes = snapshots[snapshots.length - 1];
 		}
@@ -672,6 +717,7 @@ export class OgpSession {
 		const request = this.active;
 		if (!request) return;
 		this.active = null;
+		this.trace(`snapshot ok frames=${request.printFrameCount} bytes=${result.raw.length}`);
 		this.settleRequest(request, Either.right(result));
 		queueMicrotask(() => this.pumpQueue());
 	}
@@ -680,8 +726,32 @@ export class OgpSession {
 		const request = this.active;
 		if (!request) return;
 		this.active = null;
-		this.settleRequest(request, Either.left(error));
+		const diagnosed = withRequestDiagnostics(error, request);
+		const detail = diagnosed.detail ? ` detail=${diagnosed.detail}` : '';
+		this.trace(
+			`snapshot error code=${diagnosed.code}${detail} frames=${diagnosed.frames ?? 0} message=${JSON.stringify(diagnosed.message)}`
+		);
+		this.settleRequest(request, Either.left(diagnosed));
 		queueMicrotask(() => this.pumpQueue());
+	}
+
+	private trace(event: string): void {
+		if (!this.config.debug) return;
+		console.error(`[bridge:debug] ${event}`);
+	}
+
+	private traceFrame(message: OgpMessage): void {
+		if (!this.config.debug) return;
+		const base = `frame src=0x${formatHexByte(message.source)} kind=0x${formatHexByte(message.kind)} len=${message.payload.length}`;
+		if (message.kind !== OGP_KIND_PRINT) {
+			this.trace(base);
+			return;
+		}
+		const decoded = decodePrintPayload(message.payload);
+		const detail = Either.isRight(decoded)
+			? ` text=${JSON.stringify(decoded.right)}`
+			: ` invalid=${JSON.stringify(decoded.left.message)}`;
+		this.trace(`${base}${detail}`);
 	}
 
 	private pumpQueue(): void {

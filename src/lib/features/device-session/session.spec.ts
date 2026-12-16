@@ -434,6 +434,54 @@ describe('DeviceSession bridge lifecycle', () => {
 		expect(session.status).toEqual({ kind: 'idle' });
 		expect(elapsedMs).toBeLessThan(150);
 	});
+
+	it('appends partial raw output from incomplete bridge errors into LogStore', async () => {
+		const partialRaw = '00: 2e 00 07 00\n10: 93 00 00 00\n';
+		const server = await startTestWsServer(
+			(conn) => {
+				conn.sendText(
+					JSON.stringify({
+						v: BRIDGE_PROTOCOL_VERSION,
+						type: 'ready',
+						target: { host: '192.0.2.10', port: 5253, slot: 4 }
+					})
+				);
+			},
+			(text, conn) => {
+				const frame = JSON.parse(text) as { type: string; id: string };
+				if (frame.type === 'snapshot') {
+					conn.sendText(
+						JSON.stringify({
+							v: BRIDGE_PROTOCOL_VERSION,
+							type: 'error',
+							id: frame.id,
+							code: 'incomplete',
+							message: 'incomplete register dump (2/16 rows)',
+							detail: '2/16',
+							raw: partialRaw
+						})
+					);
+				}
+			}
+		);
+		activeServers.push(server);
+
+		const session = createDeviceSession({
+			initialMode: 'bridge',
+			initialBridgeWsUrl: server.url,
+			serial: null
+		});
+		activeSessions.push(session);
+		session.setPaused(true);
+
+		session.connect();
+		await waitFor(() => session.status.kind === 'error');
+		expect(session.status).toEqual({
+			kind: 'error',
+			error: { code: 'incomplete', detail: '2/16' }
+		});
+		expect(session.log.text()).toBe('00: 2e 00 07 00\n10: 93 00 00 00');
+	});
 });
 
 function makeSerialDumpBytes(seed: number): Uint8Array {

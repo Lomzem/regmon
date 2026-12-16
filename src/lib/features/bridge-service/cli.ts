@@ -19,6 +19,7 @@ export interface BridgeServerConfig {
 	readonly listenPort: number;
 	readonly timeoutMs: number;
 	readonly force: boolean;
+	readonly debug: boolean;
 	readonly allowOrigins: readonly string[];
 }
 
@@ -32,6 +33,7 @@ Options:
   --allow-origin <origin> Additional allowed Origin header (repeatable)
   --timeout <ms>          Snapshot deadline in milliseconds, 100-30000 (default: 2000)
   --no-force              Do not evict an existing frame connection when full
+  --debug                 Log OGP frames and connection diagnostics to stderr
   -h, --help              Show this help message`;
 
 interface ParsedCliState {
@@ -41,6 +43,7 @@ interface ParsedCliState {
 	listenPort: number;
 	timeoutMs: number;
 	force: boolean;
+	debug: boolean;
 	extraOrigins: string[];
 }
 
@@ -127,6 +130,11 @@ function applyCliFlag(
 		state.force = false;
 		return 0;
 	}
+	if (flag === '--debug') {
+		if (inlineValue !== undefined) throw new Error('--debug does not take a value');
+		state.debug = true;
+		return 0;
+	}
 
 	const { value, consumed } = readNextFlagValue(argv, index, flag, inlineValue);
 	switch (flag) {
@@ -172,6 +180,7 @@ export function parseBridgeCliArgs(
 				listenPort: DEFAULT_BRIDGE_LISTEN_PORT,
 				timeoutMs: DEFAULT_BRIDGE_TIMEOUT_MS,
 				force: true,
+				debug: false,
 				extraOrigins: []
 			};
 
@@ -197,6 +206,7 @@ export function parseBridgeCliArgs(
 				listenPort: state.listenPort,
 				timeoutMs: state.timeoutMs,
 				force: state.force,
+				debug: state.debug,
 				allowOrigins
 			};
 		},

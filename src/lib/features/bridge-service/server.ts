@@ -14,11 +14,15 @@ import {
 	parseBridgeCliArgs,
 	type BridgeServerConfig
 } from './cli';
-import { OgpSession } from './ogp';
+import { OgpSession, type OgpError } from './ogp';
 
 interface BridgeSocketData {
 	activeId: string | null;
 	cancelActive: (() => void) | null;
+}
+
+export interface BridgeServerOptions {
+	readonly onError?: (error: OgpError) => void;
 }
 
 export interface BridgeServerHandle {
@@ -49,7 +53,8 @@ function cancelSocketRequest(ws: Bun.ServerWebSocket<BridgeSocketData>, expected
 function handleSnapshotRequest(
 	ws: Bun.ServerWebSocket<BridgeSocketData>,
 	id: string,
-	session: OgpSession
+	session: OgpSession,
+	onError?: (error: OgpError) => void
 ): void {
 	if (ws.data.activeId !== null) {
 		sendFrame(ws, {
@@ -72,13 +77,15 @@ function handleSnapshotRequest(
 		ws.data.cancelActive = null;
 
 		if (Either.isLeft(result)) {
+			onError?.(result.left);
 			sendFrame(ws, {
 				v: BRIDGE_PROTOCOL_VERSION,
 				type: 'error',
 				id,
 				code: result.left.code,
 				message: result.left.message,
-				...(result.left.detail ? { detail: result.left.detail } : {})
+				...(result.left.detail ? { detail: result.left.detail } : {}),
+				...(result.left.raw ? { raw: result.left.raw } : {})
 			});
 			return;
 		}
@@ -93,13 +100,17 @@ function handleSnapshotRequest(
 	});
 }
 
-export function startBridgeServer(config: BridgeServerConfig): BridgeServerHandle {
+export function startBridgeServer(
+	config: BridgeServerConfig,
+	options: BridgeServerOptions = {}
+): BridgeServerHandle {
 	const session = new OgpSession({
 		host: config.host,
 		port: config.port,
 		slot: config.slot,
 		force: config.force,
-		timeoutMs: config.timeoutMs
+		timeoutMs: config.timeoutMs,
+		debug: config.debug
 	});
 	const clients = new Set<Bun.ServerWebSocket<BridgeSocketData>>();
 
@@ -142,7 +153,7 @@ export function startBridgeServer(config: BridgeServerConfig): BridgeServerHandl
 					cancelSocketRequest(ws, decoded.right.id);
 					return;
 				}
-				handleSnapshotRequest(ws, decoded.right.id, session);
+				handleSnapshotRequest(ws, decoded.right.id, session, options.onError);
 			},
 			close(ws) {
 				clients.delete(ws);
@@ -184,7 +195,13 @@ export function runBridgeCli(argv: readonly string[] = process.argv.slice(2)): v
 		process.exit(1);
 	}
 
-	const handle = startBridgeServer(parsed.right);
+	const handle = startBridgeServer(parsed.right, {
+		onError: (error) => {
+			const detail = error.detail ? ` detail=${error.detail}` : '';
+			const frames = error.frames !== undefined ? ` frames=${error.frames}` : '';
+			console.error(`[bridge] error code=${error.code}${detail}${frames} message=${error.message}`);
+		}
+	});
 	console.log(`READY ${handle.url}`);
 
 	let exiting = false;

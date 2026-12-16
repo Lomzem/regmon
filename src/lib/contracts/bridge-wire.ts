@@ -118,7 +118,8 @@ export const BridgeErrorMessageSchema = Schema.Struct({
 	id: Schema.optional(NonEmptyString),
 	code: BridgeErrorCodeSchema,
 	message: NonEmptyString,
-	detail: Schema.optional(IncompleteDetailSchema)
+	detail: Schema.optional(IncompleteDetailSchema),
+	raw: Schema.optional(Schema.String)
 });
 
 export type BridgeErrorMessage = Schema.Schema.Type<typeof BridgeErrorMessageSchema>;

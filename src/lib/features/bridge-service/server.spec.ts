@@ -30,6 +30,37 @@ const BRIDGE_SCRIPT = join(ROOT_DIR, 'scripts', 'bridge.ts');
 const FPGARA_FIXTURE_TEXT = readFileSync(join(ROOT_DIR, 'examples', 'fpgara_output.txt'), 'utf8');
 const FPGARA_EXPECTED_HEX = bytesToHex(new RegisterDumpAssembler().push(FPGARA_FIXTURE_TEXT)[0]);
 const PARTIAL_DUMP_TEXT = FPGARA_FIXTURE_TEXT.split('\n').slice(0, 12).join('\n') + '\n';
+const REAL_HARDWARE_PRINT_FRAMES = [
+	'    00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f \n----------------------------------------------------',
+	'00: 2e 00 07 00 00 40 00 43 00 00 00 00 00 00 0a 00 \n 10: 93 00 00 00 00 10 10 00 34 21 aa 9b 96 19 fc 08 ',
+	'20: ac 8a 08 39 13 3d 42 40 e8 03 05 00 e8 03 90 01 \n 30: 40 05 43 12 00 00 00 00 00 01 00 00 00 00 00 00 ',
+	'40: 00 00 00 00 00 00 00 00 11 00 00 00 20 20 04 12 \n 50: c3 0c a0 ff 00 00 30 00 e3 0c f8 50 00 00 00 00 ',
+	'60: 37 0c e3 0c f8 50 a0 00 00 00 00 00 00 00 00 00 \n 70: c0 00 30 8c 00 00 00 00 00 00 00 28 4e 01 00 e4 ',
+	'80: 90 00 00 00 23 00 00 22 04 20 01 22 04 50 0c 23 \n 90: 00 00 28 11 41 84 49 00 01 00 0f 00 00 20 20 12 ',
+	'a0: c3 25 1b 98 3a 30 75 4c 1d b8 0b 00 7d 74 40 13 \n b0: 3d 42 40 e8 03 05 00 e8 03 90 01 00 00 1b 03 34 ',
+	'c0: 21 aa 9b 96 19 fc 08 ac 8a 08 39 13 3d 42 40 e8 \n d0: 03 05 00 e8 03 90 01 00 00 00 22 04 10 01 43 08 ',
+	'e0: 00 00 23 03 40 05 c3 00 00 00 00 00 00 00 00 00 \n f0: 00 5a 02 3c 0a 00 00 00 00 00 00 00 00 00 00 00 '
+] as const;
+const REAL_HARDWARE_EXPECTED_HEX = [
+	'2e000700004000430000000000000a00',
+	'93000000001010003421aa9b9619fc08',
+	'ac8a0839133d4240e8030500e8039001',
+	'40054312000000000001000000000000',
+	'00000000000000001100000020200412',
+	'c30ca0ff00003000e30cf85000000000',
+	'370ce30cf850a0000000000000000000',
+	'c000308c00000000000000284e0100e4',
+	'90000000230000220420012204500c23',
+	'000028114184490001000f0000202012',
+	'c3251b983a30754c1db80b007d744013',
+	'3d4240e8030500e803900100001b0334',
+	'21aa9b9619fc08ac8a0839133d4240e8',
+	'030500e8039001000000220410014308',
+	'000023034005c3000000000000000000',
+	'005a023c0a0000000000000000000000'
+]
+	.join('')
+	.toUpperCase();
 
 interface NodeWebSocketInit {
 	readonly headers?: Record<string, string>;
@@ -43,6 +74,7 @@ interface RunningBridge {
 	readonly url: string;
 	readonly httpUrl: string;
 	readonly child: ChildProcess;
+	readonly stderr: () => string;
 	readonly stop: () => Promise<void>;
 }
 
@@ -249,6 +281,7 @@ function startBridgeProcess(extraArgs: readonly string[]): Promise<RunningBridge
 				url,
 				httpUrl: url.replace(/^ws:/, 'http:'),
 				child,
+				stderr: () => stderrBuffer,
 				stop
 			};
 			activeBridges.push(handle);
@@ -358,6 +391,7 @@ describe('bridge CLI and origin checks', () => {
 				'--timeout',
 				'1500',
 				'--no-force',
+				'--debug',
 				'--allow-origin',
 				'https://Lomzem.github.io',
 				'--allow-origin=https://Console.Example.com/'
@@ -371,8 +405,13 @@ describe('bridge CLI and origin checks', () => {
 			listenPort: 0,
 			timeoutMs: 1500,
 			force: false,
+			debug: true,
 			allowOrigins: ['https://lomzem.github.io', 'https://console.example.com']
 		});
+
+		const defaults = Effect.runSync(parseBridgeCliArgs(['--host', '127.0.0.1', '--slot', '3']));
+		expect(defaults.debug).toBe(false);
+		expect(defaults.force).toBe(true);
 	});
 
 	it.each([
@@ -381,6 +420,7 @@ describe('bridge CLI and origin checks', () => {
 		['missing --slot', ['--host', '127.0.0.1']],
 		['out-of-range --slot', ['--host', '127.0.0.1', '--slot', '21']],
 		['out-of-range --timeout', ['--host', '127.0.0.1', '--slot', '3', '--timeout', '50']],
+		['--debug with inline value', ['--host', '127.0.0.1', '--slot', '3', '--debug=true']],
 		['removed --token flag', ['--host', '127.0.0.1', '--slot', '3', '--token', 'secret']],
 		['removed --ogreg-bin flag', ['--host', '127.0.0.1', '--slot', '3', '--ogreg-bin', 'ogreg']],
 		[
@@ -592,31 +632,37 @@ describe('bridge-service WebSocket v2 + persistent OGP TCP', () => {
 
 		const client = await openSocket(bridge.url);
 
-		const cases: ReadonlyArray<readonly [FailureMode, string, string | undefined]> = [
-			['nack', 'nack', undefined],
-			['bad-utf8', 'protocol', undefined],
-			['raw-overflow', 'protocol', undefined],
-			['revoked', 'revoked', undefined],
-			['timeout', 'timeout', undefined],
-			['incomplete', 'incomplete', '10/16']
+		const cases: ReadonlyArray<
+			readonly [FailureMode, string, string | undefined, string | undefined]
+		> = [
+			['nack', 'nack', undefined, undefined],
+			['bad-utf8', 'protocol', undefined, undefined],
+			['raw-overflow', 'protocol', undefined, undefined],
+			['revoked', 'revoked', undefined, undefined],
+			['timeout', 'timeout', undefined, undefined],
+			['incomplete', 'incomplete', '10/16', PARTIAL_DUMP_TEXT]
 		];
 
 		let expectedConnections = 0;
-		for (const [nextMode, expectedCode, expectedDetail] of cases) {
+		for (const [nextMode, expectedCode, expectedDetail, expectedRaw] of cases) {
 			mode = nextMode;
 			expectedConnections += 1;
 			client.ws.send(
 				encodeBridgeClientMessage({ v: BRIDGE_PROTOCOL_VERSION, type: 'snapshot', id: nextMode })
 			);
 			const errFrame = await client.nextFrame();
-			expect(errFrame.type).toBe('error');
-			if (errFrame.type === 'error') {
-				expect(errFrame.id).toBe(nextMode);
-				expect(errFrame.code).toBe(expectedCode);
-				expect(errFrame.detail).toBe(expectedDetail);
-			}
+			expect(errFrame).toMatchObject({
+				type: 'error',
+				id: nextMode,
+				code: expectedCode,
+				...(expectedDetail !== undefined ? { detail: expectedDetail } : {}),
+				...(expectedRaw !== undefined ? { raw: expectedRaw } : {})
+			});
+			expect('detail' in errFrame).toBe(expectedDetail !== undefined);
 			expect(mock.connectionCount()).toBe(expectedConnections);
 		}
+		await waitFor(() => bridge.stderr().includes('[bridge] error code=incomplete detail=10/16'));
+		expect(bridge.stderr()).toContain('[bridge] error code=incomplete detail=10/16 frames=1');
 
 		mode = 'hang';
 		expectedConnections += 1;
@@ -715,5 +761,126 @@ describe('bridge-service WebSocket v2 + persistent OGP TCP', () => {
 			expect(frame.id).toBe('refused-1');
 			expect(frame.code).toBe('refused');
 		}
+	});
+
+	it('reassembles 9 real-hardware two-line OGP print frames lacking trailing newlines', async () => {
+		const mock = await createMockOgpServer((ctx) => {
+			ctx.sendRawBytes(ackFrame(ctx.slot, 0));
+			for (const chunk of REAL_HARDWARE_PRINT_FRAMES) {
+				ctx.sendRawBytes(printFrame(ctx.slot, chunk));
+			}
+		});
+
+		const bridge = await startBridgeProcess([
+			'--host',
+			'127.0.0.1',
+			'--port',
+			String(mock.port),
+			'--slot',
+			'3',
+			'--listen-port',
+			'0',
+			'--timeout',
+			'250'
+		]);
+
+		const client = await openSocket(bridge.url);
+		client.ws.send(
+			encodeBridgeClientMessage({
+				v: BRIDGE_PROTOCOL_VERSION,
+				type: 'snapshot',
+				id: 'real-hw-9-frames'
+			})
+		);
+		const frame = await client.nextFrame();
+		expect(frame).toEqual({
+			v: BRIDGE_PROTOCOL_VERSION,
+			type: 'snapshot',
+			id: 'real-hw-9-frames',
+			bytes: REAL_HARDWARE_EXPECTED_HEX,
+			raw: `${REAL_HARDWARE_PRINT_FRAMES.join('\n')}\n`
+		});
+	});
+
+	it('resets snapshot timeout when the first ACK arrives so slow pre-ACK setup does not starve dump reception', async () => {
+		const mock = await createMockOgpServer((ctx) => {
+			setTimeout(() => {
+				ctx.sendRawBytes(ackFrame(ctx.slot, 0));
+			}, 110);
+			setTimeout(() => {
+				for (const chunk of REAL_HARDWARE_PRINT_FRAMES) {
+					ctx.sendRawBytes(printFrame(ctx.slot, chunk));
+				}
+			}, 220);
+		});
+
+		const bridge = await startBridgeProcess([
+			'--host',
+			'127.0.0.1',
+			'--port',
+			String(mock.port),
+			'--slot',
+			'3',
+			'--listen-port',
+			'0',
+			'--timeout',
+			'180'
+		]);
+
+		const client = await openSocket(bridge.url);
+		client.ws.send(
+			encodeBridgeClientMessage({
+				v: BRIDGE_PROTOCOL_VERSION,
+				type: 'snapshot',
+				id: 'ack-resets-timer'
+			})
+		);
+		const frame = await client.nextFrame();
+		expect(frame.type).toBe('snapshot');
+		if (frame.type === 'snapshot') {
+			expect(frame.id).toBe('ack-resets-timer');
+			expect(frame.bytes).toBe(REAL_HARDWARE_EXPECTED_HEX);
+		}
+	});
+
+	it('emits structured OGP frame and lifecycle traces to stderr when --debug is enabled', async () => {
+		const mock = await createMockOgpServer((ctx) => {
+			ctx.sendRawBytes(ackFrame(ctx.slot, 0));
+			for (const chunk of REAL_HARDWARE_PRINT_FRAMES) {
+				ctx.sendRawBytes(printFrame(ctx.slot, chunk));
+			}
+		});
+
+		const bridge = await startBridgeProcess([
+			'--host',
+			'127.0.0.1',
+			'--port',
+			String(mock.port),
+			'--slot',
+			'3',
+			'--listen-port',
+			'0',
+			'--debug'
+		]);
+
+		const client = await openSocket(bridge.url);
+		client.ws.send(
+			encodeBridgeClientMessage({
+				v: BRIDGE_PROTOCOL_VERSION,
+				type: 'snapshot',
+				id: 'debug-trace'
+			})
+		);
+		const frame = await client.nextFrame();
+		expect(frame.type).toBe('snapshot');
+
+		await waitFor(() => bridge.stderr().includes('[bridge:debug] snapshot ok frames=9'));
+		const stderr = bridge.stderr();
+		expect(stderr).toContain('[bridge:debug] tcp open 127.0.0.1:');
+		expect(stderr).toContain('[bridge:debug] handshake ok slot=3 force=true');
+		expect(stderr).toContain('[bridge:debug] frame src=0x13 kind=0xC4 len=1');
+		expect(stderr).toContain('[bridge:debug] frame src=0x13 kind=0x00');
+		expect(stderr).toContain(JSON.stringify(REAL_HARDWARE_PRINT_FRAMES[1]));
+		expect(stderr).toContain('[bridge:debug] snapshot ok frames=9');
 	});
 });
