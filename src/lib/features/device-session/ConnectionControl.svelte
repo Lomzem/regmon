@@ -108,7 +108,7 @@
 	onsubmit={handleSubmit}
 >
 	{#if session.serialSupported}
-		<ButtonGroup aria-label="Transport" class="shrink-0">
+		<ButtonGroup aria-label="Transport" class="w-32 shrink-0">
 			<button
 				type="button"
 				data-slot="button"
@@ -117,7 +117,7 @@
 						variant: session.mode === 'network' ? 'secondary' : 'outline',
 						size: 'sm'
 					}),
-					'w-20 justify-center'
+					'w-16 justify-center px-1.5'
 				)}
 				aria-pressed={session.mode === 'network'}
 				disabled={transportLocked}
@@ -133,7 +133,7 @@
 						variant: session.mode === 'serial' ? 'secondary' : 'outline',
 						size: 'sm'
 					}),
-					'w-16 justify-center'
+					'w-16 justify-center px-1.5'
 				)}
 				aria-pressed={session.mode === 'serial'}
 				disabled={transportLocked}
@@ -181,7 +181,7 @@
 				aria-label="Host"
 				aria-invalid={hostInvalid}
 				placeholder="10.0.0.1"
-				class="h-8 w-40 shrink-0 px-2 font-mono text-xs"
+				class="h-8 w-36 shrink-0 px-2 font-mono text-xs"
 				disabled={transportLocked}
 				value={session.host}
 				oninput={(event) => session.setHost((event.currentTarget as HTMLInputElement).value)}
@@ -207,7 +207,7 @@
 					data-testid="port-toggle"
 					class={cn(
 						buttonVariants({ variant: 'outline', size: 'sm' }),
-						'w-16 shrink-0 justify-center overflow-hidden font-mono tabular-nums contain-strict',
+						'w-14 shrink-0 justify-center overflow-hidden px-1 font-mono tabular-nums contain-strict',
 						portInvalid && 'border-destructive text-destructive'
 					)}
 					disabled={transportLocked}
@@ -249,6 +249,7 @@
 	{#if session.status.kind === 'connecting'}
 		<button
 			type="button"
+			data-testid="session-action"
 			class={cn(buttonVariants({ variant: 'outline', size: 'sm' }), 'w-24 shrink-0 justify-center')}
 			onclick={() => void session.cancel()}
 		>
@@ -257,6 +258,7 @@
 	{:else if session.connected}
 		<button
 			type="button"
+			data-testid="session-action"
 			class={cn(buttonVariants({ variant: 'outline', size: 'sm' }), 'w-24 shrink-0 justify-center')}
 			onclick={() => void session.disconnect()}
 		>
@@ -265,6 +267,7 @@
 	{:else}
 		<button
 			type="submit"
+			data-testid="session-action"
 			class={cn(buttonVariants({ variant: 'default', size: 'sm' }), 'w-24 shrink-0 justify-center')}
 			disabled={!canConnect}
 		>
@@ -274,6 +277,7 @@
 
 	<button
 		type="button"
+		data-testid="session-pause"
 		class={cn(
 			buttonVariants({ variant: session.paused ? 'secondary' : 'outline', size: 'sm' }),
 			'w-20 shrink-0 justify-start px-2 contain-strict'
@@ -292,6 +296,7 @@
 
 	<button
 		type="button"
+		data-testid="session-refresh"
 		class={cn(
 			buttonVariants({ variant: 'outline', size: 'sm' }),
 			'w-20 shrink-0 justify-start px-2 contain-strict'
@@ -315,7 +320,7 @@
 	</select>
 
 	<div
-		class="flex h-8 w-32 shrink-0 items-center gap-2 overflow-hidden px-1"
+		class="flex h-8 w-28 shrink-0 items-center gap-2 overflow-hidden px-1"
 		data-testid="session-status"
 	>
 		<span class={cn('size-2 shrink-0 rounded-full', dotClass)} aria-hidden="true"></span>

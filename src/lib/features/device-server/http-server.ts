@@ -470,7 +470,12 @@ function handleStreamRequest(
 			heartbeatTimer = setInterval(() => {
 				pushBytes(SSE_PING_BYTES);
 			}, heartbeatMs);
-			unsubscribe = hub.subscribe(target, { intervalMs, includeRaw, onEvent });
+			const unsub = hub.subscribe(target, { intervalMs, includeRaw, onEvent });
+			if (closed) {
+				unsub();
+			} else {
+				unsubscribe = unsub;
+			}
 		},
 		cancel() {
 			cleanupStream();

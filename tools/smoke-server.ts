@@ -3,6 +3,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { connect } from 'node:net';
 import { join, resolve } from 'node:path';
 import { Either } from 'effect';
+import { chromium, type Browser } from 'playwright';
 import { HEADER_SNAPSHOT_SEQ } from '../src/lib/contracts/device-api';
 import { RegisterDumpAssembler } from '../src/lib/contracts/register-dump';
 import { bytesToHex, formatHexByte } from '../src/lib/contracts/register-values';
@@ -314,11 +315,16 @@ async function verifyOgpSnapshots(
 	// Multi-coworker coalescing: 5 concurrent fresh=1 requests -> 1 OGP acquisition
 	const coalesceUrl = `${serverUrl}/api/snapshot?host=127.0.0.1&port=${coalescePeer.port}&slot=5&fresh=1`;
 	const responses = await Promise.all(Array.from({ length: 5 }, () => fetch(coalesceUrl)));
+	const coalescedSeq = responses[0]?.headers.get(HEADER_SNAPSHOT_SEQ) ?? null;
+	assertCondition(
+		coalescedSeq !== null && Number.parseInt(coalescedSeq, 10) >= 1,
+		`Expected valid coalesced seq, got ${String(coalescedSeq)}`
+	);
 	for (const res of responses) {
 		assertCondition(res.status === 200, `Coalesced snapshot failed: ${res.status}`);
 		assertCondition(
-			res.headers.get(HEADER_SNAPSHOT_SEQ) === '1',
-			`Expected coalesced seq 1, got ${String(res.headers.get(HEADER_SNAPSHOT_SEQ))}`
+			res.headers.get(HEADER_SNAPSHOT_SEQ) === coalescedSeq,
+			`Expected shared coalesced seq ${String(coalescedSeq)}, got ${String(res.headers.get(HEADER_SNAPSHOT_SEQ))}`
 		);
 		const bytes = new Uint8Array(await res.arrayBuffer());
 		assertCondition(bytesToHex(bytes) === FPGARA_EXPECTED_HEX, 'Coalesced byte mismatch');
@@ -329,6 +335,107 @@ async function verifyOgpSnapshots(
 	);
 
 	return { fpgaraMs, fallbackMs, cachedRegReadMs };
+}
+
+interface ProductionHydrationMetrics {
+	readonly cls: number;
+	readonly shifts: readonly string[];
+	readonly cellCount: number;
+	readonly inspectorText: string;
+	readonly hasSerial: boolean;
+	readonly hasTransportToggle: boolean;
+}
+
+const HYDRATION_CLS_INIT_SCRIPT = `(() => {
+	window.__regmonCls = 0;
+	window.__regmonShifts = [];
+	const obs = new PerformanceObserver((list) => {
+		for (const entry of list.getEntries()) {
+			if (!entry.hadRecentInput) {
+				window.__regmonCls += entry.value;
+				window.__regmonShifts.push(entry.value.toFixed(6));
+			}
+		}
+	});
+	obs.observe({ type: 'layout-shift', buffered: true });
+})();`;
+
+async function verifyViewportHydrationCls(
+	browser: Browser,
+	serverUrl: string,
+	viewport: { readonly width: number; readonly height: number }
+): Promise<void> {
+	const context = await browser.newContext({ viewport });
+	await (async () => {
+		const page = await context.newPage();
+		const errors: string[] = [];
+		page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
+		page.on('console', (msg) => {
+			if (msg.type() === 'error') errors.push(`console.error: ${msg.text()}`);
+		});
+
+		await page.addInitScript(HYDRATION_CLS_INIT_SCRIPT);
+		await page.goto(serverUrl, { waitUntil: 'networkidle' });
+		await page.waitForSelector('[data-testid="register-grid"]');
+
+		await page.evaluate(async () => {
+			await document.fonts.ready;
+			await new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
+		});
+
+		await page.click('[data-register-address="5"]');
+		await page.evaluate(
+			() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())))
+		);
+
+		const metrics = await page.evaluate((): ProductionHydrationMetrics => {
+			const w = window as unknown as {
+				readonly __regmonCls?: number;
+				readonly __regmonShifts?: readonly string[];
+			};
+			const cells = document.querySelectorAll('[data-register-address]').length;
+			const inspector =
+				document.querySelector('[data-testid="register-inspector"]')?.textContent ?? '';
+			const hasSerial = 'serial' in navigator && Boolean(navigator.serial);
+			const hasTransportToggle = document.querySelector('[aria-label="Transport"]') !== null;
+			return {
+				cls: w.__regmonCls ?? 0,
+				shifts: w.__regmonShifts ?? [],
+				cellCount: cells,
+				inspectorText: inspector,
+				hasSerial,
+				hasTransportToggle
+			};
+		});
+
+		const label = `${viewport.width}x${viewport.height}`;
+		assertCondition(errors.length === 0, `${label} browser errors: ${errors.join('; ')}`);
+		assertCondition(
+			metrics.cellCount === 256,
+			`${label}: expected 256 register cells, got ${metrics.cellCount}`
+		);
+		assertCondition(
+			metrics.inspectorText.includes('0x05'),
+			`${label}: expected hydrated click on 0x05 to update inspector`
+		);
+		assertCondition(
+			!metrics.hasSerial || metrics.hasTransportToggle,
+			`${label}: expected Transport toggle mounted when navigator.serial is present`
+		);
+		assertCondition(
+			metrics.cls === 0,
+			`${label}: expected production hydration CLS === 0, got ${metrics.cls} (shifts=${metrics.shifts.join(',')})`
+		);
+	})().finally(() => context.close());
+}
+
+async function verifyProductionHydrationCls(serverUrl: string): Promise<void> {
+	const browser = await chromium.launch({ headless: true });
+	await (async () => {
+		await verifyViewportHydrationCls(browser, serverUrl, { width: 1024, height: 768 });
+		await verifyViewportHydrationCls(browser, serverUrl, { width: 1280, height: 720 });
+		await verifyViewportHydrationCls(browser, serverUrl, { width: 1440, height: 900 });
+	})().finally(() => browser.close());
 }
 
 async function runSmoke(): Promise<void> {
@@ -363,6 +470,7 @@ async function runSmoke(): Promise<void> {
 
 		await verifyStaticAndHealth(serverUrl, serverPort);
 		const timing = await verifyOgpSnapshots(serverUrl, fpgaraPeer, regReadPeer, coalescePeer);
+		await verifyProductionHydrationCls(serverUrl);
 
 		child.kill('SIGTERM');
 		const exitCode = await child.exited;
@@ -375,7 +483,7 @@ async function runSmoke(): Promise<void> {
 		const htmlBrKb = (indexBrBytes / 1024).toFixed(1);
 		const fpgaraList = timing.fpgaraMs.map((ms) => `${ms.toFixed(1)}ms`).join(', ');
 		console.log(
-			`smoke:server passed | server.js=${bundleKb}KB | index.html.br=${htmlBrKb}KB | slot1=[${fpgaraList}] | slot14Fallback=${timing.fallbackMs.toFixed(1)}ms | slot14Cached=${timing.cachedRegReadMs.toFixed(1)}ms`
+			`smoke:server passed | server.js=${bundleKb}KB | index.html.br=${htmlBrKb}KB | slot1=[${fpgaraList}] | slot14Fallback=${timing.fallbackMs.toFixed(1)}ms | slot14Cached=${timing.cachedRegReadMs.toFixed(1)}ms | hydrationCLS=0(1024x768,1280x720,1440x900)`
 		);
 	})().finally(cleanup);
 }

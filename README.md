@@ -24,6 +24,8 @@ http://<windows-ip>:3000/?host=10.3.45.67&slot=14
 
 Multiple coworkers viewing the same `(host, port, slot)` share a single persistent OGP TCP connection and coalesced hardware reads. Cards without `fpgara` automatically fall back to `fpgarr` register sweeps and cache the strategy per session.
 
+> **Trusted LAN Deployment**: Regmon exposes an unauthenticated `/api` proxy for lab LANs and sends OGP admission `force=1` by default so it can recover stale frame connections. Keep it on a trusted private network (never expose directly to the public internet), and set `REGMON_NO_FORCE=1` (or `--no-force`) if another controller must not be evicted when a frame's connection slots are full.
+
 ### Environment Variables
 
 | Variable                      | Default   | Description                                                          |

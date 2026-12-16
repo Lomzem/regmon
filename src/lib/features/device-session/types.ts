@@ -53,9 +53,6 @@ export interface DeviceSessionOptions {
 	readonly initialHost?: string;
 	readonly initialPort?: string;
 	readonly initialSlot?: string;
-	readonly initialUrlSearch?: string;
-	readonly deferBrowserInit?: boolean;
-	readonly apiBaseUrl?: string;
 	readonly serial?: Serial | null;
 	readonly requestTimeoutMs?: number;
 	readonly onConfigCommit?: (config: DeviceSessionConfig) => void;

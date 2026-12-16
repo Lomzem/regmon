@@ -520,10 +520,12 @@ describe('device-server HTTP API and OGP acquisition', () => {
 		const clients = await Promise.all(Array.from({ length: 5 }, () => openSseClient(streamUrl)));
 		const firstEvents = await Promise.all(clients.map((client) => client.nextEvent()));
 
+		const firstSeq = firstEvents[0]?.event.type === 'snapshot' ? firstEvents[0].event.seq : 0;
+		expect(firstSeq).toBeGreaterThanOrEqual(2);
 		for (const record of firstEvents) {
 			expect(record.event.type).toBe('snapshot');
 			if (record.event.type === 'snapshot') {
-				expect(record.event.seq).toBe(1);
+				expect(record.event.seq).toBe(firstSeq);
 				expect(decodeSnapshotBase64(record.event.data)).toEqual(bytes);
 			}
 		}
@@ -636,6 +638,159 @@ describe('device-server HTTP API and OGP acquisition', () => {
 		await waitUntil(() => peer.openSocketCount() === 0, 2000);
 		expect(peer.openSocketCount()).toBe(0);
 	});
+
+	it('uses content-addressed ETags and monotonic seq across idle eviction and byte changes', async () => {
+		const cardBytes = Uint8Array.from({ length: 256 }, (_, i) => i & 0xff);
+		const peer = await createMockOgpServer(8, (ctx) => {
+			ctx.sendRaw(printFrame(ctx.slot, formatDumpFromBytes(cardBytes)));
+			ctx.sendRaw(ackFrame(ctx.slot, 0));
+		});
+
+		const server = await startTestServer(['--no-static', '--idle-ms', '80']);
+		const url = `${server.url}/api/snapshot?host=127.0.0.1&port=${peer.port}&slot=8`;
+
+		const first = await fetch(url);
+		expect(first.status).toBe(200);
+		const etag1 = first.headers.get('etag') ?? '';
+		const seq1 = Number(first.headers.get(HEADER_SNAPSHOT_SEQ));
+		expect(etag1).toMatch(/^"s-[0-9a-f]{16}"$/);
+		expect(seq1).toBe(1);
+
+		await waitUntil(() => peer.openSocketCount() === 0, 2000);
+
+		cardBytes[0x05] = 0xfe;
+		const afterEvict = await fetch(url, { headers: { 'If-None-Match': etag1 } });
+		expect(afterEvict.status).toBe(200);
+		const etag2 = afterEvict.headers.get('etag') ?? '';
+		const seq2 = Number(afterEvict.headers.get(HEADER_SNAPSHOT_SEQ));
+		expect(etag2).not.toBe(etag1);
+		expect(seq2).toBeGreaterThan(seq1);
+		expect(new Uint8Array(await afterEvict.arrayBuffer())).toEqual(cardBytes);
+	});
+
+	it('delivers error (never stale pre-outage snapshot) to new subscribers during error state and preserves backoff under churn', async () => {
+		const cardBytes = Uint8Array.from({ length: 256 }, (_, i) => (i + 1) & 0xff);
+		let fail = false;
+		const peer = await createMockOgpServer(9, (ctx) => {
+			if (fail) {
+				ctx.sendRaw(ackFrame(ctx.slot, 1));
+				return;
+			}
+			ctx.sendRaw(printFrame(ctx.slot, formatDumpFromBytes(cardBytes)));
+			ctx.sendRaw(ackFrame(ctx.slot, 0));
+		});
+
+		const server = await startTestServer(['--no-static']);
+		const streamUrl = `${server.url}/api/stream?host=127.0.0.1&port=${peer.port}&slot=9&interval=100`;
+		const snapUrl = `${server.url}/api/snapshot?host=127.0.0.1&port=${peer.port}&slot=9`;
+
+		const primary = await openSseClient(streamUrl);
+		expect((await primary.nextEvent()).event.type).toBe('snapshot');
+
+		// Churn secondary subscribers rapidly while healthy -> primary must not starve
+		const churners: SseClient[] = [];
+		for (let i = 0; i < 4; i += 1) {
+			const c = await openSseClient(streamUrl);
+			churners.push(c);
+			await new Promise((r) => setTimeout(r, 25));
+			c.close();
+		}
+		const liveEvent = await primary.nextEvent(600);
+		expect(['tick', 'snapshot']).toContain(liveEvent.event.type);
+
+		// Enter error state
+		fail = true;
+		let sawErr = false;
+		for (let attempt = 0; attempt < 5; attempt += 1) {
+			const ev = await primary.nextEvent(1500);
+			if (ev.event.type === 'error') {
+				sawErr = true;
+				break;
+			}
+		}
+		expect(sawErr).toBe(true);
+		const commandsAtError = peer.commands.length;
+
+		// New subscriber during error state must receive error event, NOT stale pre-outage snapshot
+		const lateSub = await openSseClient(streamUrl);
+		const lateFirst = await lateSub.nextEvent(1000);
+		expect(lateFirst.event.type).toBe('error');
+
+		// Non-fresh snapshot and subscriber disconnect must NOT cancel error backoff
+		const nonFresh = await fetch(snapUrl);
+		expect(nonFresh.status).toBe(502);
+		lateSub.close();
+		await new Promise((r) => setTimeout(r, 200));
+		expect(peer.commands.length).toBe(commandsAtError);
+	});
+
+	it('unsubscribes and evicts cleanly when initial SSE enqueue throws synchronously during hub.subscribe', async () => {
+		const cardBytes = Uint8Array.from({ length: 256 }, (_, i) => i & 0xff);
+		const peer = await createMockOgpServer(10, (ctx) => {
+			ctx.sendRaw(printFrame(ctx.slot, formatDumpFromBytes(cardBytes)));
+			ctx.sendRaw(ackFrame(ctx.slot, 0));
+		});
+
+		const httpServerPath = resolve(ROOT_DIR, 'src/lib/features/device-server/http-server.ts');
+		const script = `
+			import { startDeviceServer } from ${JSON.stringify(httpServerPath)};
+			const peerPort = Number(process.env.PEER_PORT);
+			const handle = startDeviceServer({
+				host: '127.0.0.1',
+				port: 0,
+				staticDir: null,
+				timeoutMs: 2000,
+				idleTimeoutMs: 80,
+				force: true,
+				regReadConcurrency: 1,
+				sseHeartbeatMs: 15000,
+				debug: false
+			});
+			const warm = await fetch(handle.url + '/api/snapshot?host=127.0.0.1&port=' + peerPort + '&slot=10');
+			if (warm.status !== 200) throw new Error('warm failed');
+
+			const origEnqueue = ReadableStreamDefaultController.prototype.enqueue;
+			let threw = false;
+			ReadableStreamDefaultController.prototype.enqueue = function (...args) {
+				if (!threw) {
+					threw = true;
+					throw new TypeError('simulated sync enqueue failure');
+				}
+				return origEnqueue.apply(this, args);
+			};
+
+			const streamRes = await fetch(handle.url + '/api/stream?host=127.0.0.1&port=' + peerPort + '&slot=10&interval=100');
+			await streamRes.text().catch(() => '');
+			await Bun.sleep(250);
+			handle.stop();
+			process.stdout.write(JSON.stringify({ threw }));
+		`;
+
+		const result = await new Promise<{ readonly threw: boolean }>((resolveRun, rejectRun) => {
+			const child = spawn('bun', ['-e', script], {
+				cwd: ROOT_DIR,
+				env: { ...process.env, PEER_PORT: String(peer.port) },
+				stdio: ['ignore', 'pipe', 'pipe']
+			});
+			let out = '';
+			let err = '';
+			child.stdout.on('data', (chunk: Buffer) => {
+				out += chunk.toString('utf8');
+			});
+			child.stderr.on('data', (chunk: Buffer) => {
+				err += chunk.toString('utf8');
+			});
+			child.once('error', rejectRun);
+			child.once('close', (code) => {
+				if (code !== 0) rejectRun(new Error(`Bun child exited ${String(code)}: ${err}`));
+				else resolveRun(JSON.parse(out) as { readonly threw: boolean });
+			});
+		});
+
+		expect(result.threw).toBe(true);
+		await waitUntil(() => peer.openSocketCount() === 0, 1500);
+		expect(peer.openSocketCount()).toBe(0);
+	});
 });
 
 describe('device-server static asset serving', () => {
@@ -677,6 +832,27 @@ describe('device-server static asset serving', () => {
 		const gzEtag = gzRes.headers.get('etag');
 		expect(gzEtag).toBeTruthy();
 		expect(gzEtag).not.toBe(brEtag);
+
+		// RFC 9110 quality ranking: br;q=0.1, gzip;q=1 -> prefers gzip over lower-q br
+		const qRankRes = await fetch(`${server.url}/`, {
+			headers: { 'Accept-Encoding': 'br;q=0.1, gzip;q=1' }
+		});
+		expect(qRankRes.status).toBe(200);
+		expect(qRankRes.headers.get('content-encoding')).toBe('gzip');
+
+		// RFC 9110 quality ranking: identity;q=0.8 beats br;q=0.5
+		const idPrefRes = await fetch(`${server.url}/`, {
+			headers: { 'Accept-Encoding': 'br;q=0.5, identity;q=0.8' }
+		});
+		expect(idPrefRes.status).toBe(200);
+		expect(idPrefRes.headers.get('content-encoding')).toBeNull();
+
+		// RFC 9110 unacceptable encoding: identity;q=0, *;q=0 -> 406 Not Acceptable with Vary
+		const notAccRes = await fetch(`${server.url}/`, {
+			headers: { 'Accept-Encoding': 'identity;q=0, *;q=0' }
+		});
+		expect(notAccRes.status).toBe(406);
+		expect(notAccRes.headers.get('vary')).toBe('Accept-Encoding');
 
 		// identity only -> serves uncompressed with distinct ETag
 		const idRes = await fetch(`${server.url}/`, {

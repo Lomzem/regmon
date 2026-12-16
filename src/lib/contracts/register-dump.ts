@@ -48,6 +48,7 @@ export class RegisterDumpAssembler {
 	private buffer = '';
 	private overflowed = false;
 	private pendingCr = false;
+	private sawRow = false;
 	private readonly rows = new Map<number, Uint8Array>();
 	private readonly requireStartRow0: boolean;
 
@@ -77,6 +78,10 @@ export class RegisterDumpAssembler {
 		return this.rows.size;
 	}
 
+	hasParsedRow(): boolean {
+		return this.sawRow;
+	}
+
 	missingRows(): number[] {
 		const missing: number[] = [];
 		for (let row = 0; row < REGISTER_ROW_COUNT; row += 1) {
@@ -90,6 +95,7 @@ export class RegisterDumpAssembler {
 		this.buffer = '';
 		this.overflowed = false;
 		this.pendingCr = false;
+		this.sawRow = false;
 		this.rows.clear();
 	}
 
@@ -148,6 +154,7 @@ export class RegisterDumpAssembler {
 			return;
 		}
 
+		this.sawRow = true;
 		this.rows.set(parsed.offset, parsed.bytes);
 		if (this.rows.size !== REGISTER_ROW_COUNT) return;
 

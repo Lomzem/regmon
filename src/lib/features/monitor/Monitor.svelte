@@ -10,7 +10,7 @@
 	import RegisterGrid from './RegisterGrid.svelte';
 	import Watch from './Watch.svelte';
 
-	const model = createMonitorModel({ deferBrowserInit: true });
+	const model = createMonitorModel();
 	let findRef = $state<Find | null>(null);
 	let gridRef = $state<RegisterGrid | null>(null);
 

@@ -72,6 +72,7 @@ export interface MockOgpPeerHandle {
 	readonly getCommandCount: () => number;
 	readonly getLastSparseMutation: () => SparseMutationState | null;
 	readonly getLastRawLogLine0: () => string | null;
+	readonly emittedChecksums: () => ReadonlySet<number>;
 	readonly waitForCommandCount: (target: number, timeoutMs?: number) => Promise<void>;
 	readonly metrics: () => MockOgpPeerMetrics;
 	readonly resetMetrics: () => void;
@@ -216,6 +217,7 @@ export function startMockOgpPeer(
 	let lastSparseMutation: SparseMutationState | null = null;
 	let lastRawLogLine0: string | null = null;
 	let lastChecksum = 0;
+	const emittedChecksums = new Set<number>();
 	const serviceSamples: number[] = [];
 	const waiters = new Set<() => void>();
 	const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
@@ -276,6 +278,7 @@ export function startMockOgpPeer(
 		commands += 1;
 		const nextBytes = nextFpgaraBytes();
 		lastChecksum = checksumBytes(nextBytes);
+		emittedChecksums.add(lastChecksum);
 		const dumpText = formatFpgaraDump(nextBytes);
 		const row0Match = /^00:\s+.+$/m.exec(dumpText);
 		lastRawLogLine0 = row0Match ? row0Match[0].trim() : null;
@@ -392,6 +395,7 @@ export function startMockOgpPeer(
 		getCommandCount: () => commands,
 		getLastSparseMutation: () => lastSparseMutation,
 		getLastRawLogLine0: () => lastRawLogLine0,
+		emittedChecksums: () => emittedChecksums,
 		waitForCommandCount: (target, timeoutMs = 5_000) => {
 			if (commands >= target) return Promise.resolve();
 			return new Promise<void>((resolve, reject) => {

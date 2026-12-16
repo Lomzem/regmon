@@ -46,6 +46,14 @@ const MIME_TYPES: Readonly<Record<string, string>> = {
 };
 
 const IMMUTABLE_PREFIX = '/_app/immutable/';
+const QUALITY_VALUE_RE = /^(?:0(?:\.\d*)?|1(?:\.0*)?|\.\d+)$/;
+const IMPLICIT_IDENTITY_QUALITY = 0.0001;
+
+interface EncodingQualities {
+	readonly br: number;
+	readonly gzip: number;
+	readonly identity: number;
+}
 
 function stripWeakPrefix(tag: string): string {
 	const trimmed = tag.trim();
@@ -65,24 +73,26 @@ export function matchesIfNoneMatch(header: string | null, etag: string): boolean
 function parseQuality(params: readonly string[]): number {
 	for (const param of params) {
 		const trimmed = param.trim();
-		if (!trimmed.startsWith('q=')) continue;
-		const parsed = Number.parseFloat(trimmed.slice(2));
+		const eqIndex = trimmed.indexOf('=');
+		if (eqIndex === -1) continue;
+		if (trimmed.slice(0, eqIndex).trim().toLowerCase() !== 'q') continue;
+		const raw = trimmed.slice(eqIndex + 1).trim();
+		if (!QUALITY_VALUE_RE.test(raw)) return 0;
+		const parsed = Number.parseFloat(raw);
 		if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1) return 0;
 		return parsed;
 	}
 	return 1;
 }
 
-function parseAcceptedEncodings(header: string | null): {
-	readonly br: boolean;
-	readonly gzip: boolean;
-} {
+function parseAcceptedEncodings(header: string | null): EncodingQualities {
 	if (header === null || header.trim().length === 0) {
-		return { br: false, gzip: false };
+		return { br: 0, gzip: 0, identity: 1 };
 	}
 
 	let brQuality: number | null = null;
 	let gzipQuality: number | null = null;
+	let identityQuality: number | null = null;
 	let wildcardQuality: number | null = null;
 
 	for (const entry of header.split(',')) {
@@ -92,12 +102,14 @@ function parseAcceptedEncodings(header: string | null): {
 		const quality = parseQuality(params);
 		if (token === 'br') brQuality = quality;
 		else if (token === 'gzip') gzipQuality = quality;
+		else if (token === 'identity') identityQuality = quality;
 		else if (token === '*') wildcardQuality = quality;
 	}
 
 	return {
-		br: (brQuality ?? wildcardQuality ?? 0) > 0,
-		gzip: (gzipQuality ?? wildcardQuality ?? 0) > 0
+		br: brQuality ?? wildcardQuality ?? 0,
+		gzip: gzipQuality ?? wildcardQuality ?? 0,
+		identity: identityQuality ?? wildcardQuality ?? IMPLICIT_IDENTITY_QUALITY
 	};
 }
 
@@ -268,10 +280,21 @@ function selectAssetVariant(
 	asset: IndexedAsset,
 	acceptEncoding: string | null
 ): EncodedVariant | null {
-	const accepted = parseAcceptedEncodings(acceptEncoding);
-	if (accepted.br && asset.br !== null) return asset.br;
-	if (accepted.gzip && asset.gzip !== null) return asset.gzip;
-	return asset.identity;
+	const qualities = parseAcceptedEncodings(acceptEncoding);
+	const candidates: readonly (readonly [EncodedVariant | null, number])[] = [
+		[asset.br, qualities.br],
+		[asset.gzip, qualities.gzip],
+		[asset.identity, qualities.identity]
+	];
+
+	let bestVariant: EncodedVariant | null = null;
+	let bestQuality = 0;
+	for (const [variant, quality] of candidates) {
+		if (variant === null || quality <= bestQuality) continue;
+		bestVariant = variant;
+		bestQuality = quality;
+	}
+	return bestVariant;
 }
 
 function extractRawPathname(rawUrl: string): string {
@@ -314,7 +337,10 @@ export function createStaticAssetHandler(
 
 		const variant = selectAssetVariant(asset, request.headers.get('accept-encoding'));
 		if (variant === null) {
-			return new Response('Not Found', { status: 404 });
+			return new Response('Not Acceptable', {
+				status: 406,
+				headers: { Vary: 'Accept-Encoding' }
+			});
 		}
 
 		const headers = new Headers({

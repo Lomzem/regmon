@@ -13,7 +13,7 @@ import {
 	type BuildArtifactInfo
 } from './mock-servers';
 import { startMockOgpPeer, type MockOgpPeerMetrics } from './ogp';
-import { checksumBytes, summarize, type NumericSummary } from './stats';
+import { checksumBytes, mutateSingleByte, summarize, type NumericSummary } from './stats';
 
 export interface CompactNumericSummary {
 	readonly n: number;
@@ -41,11 +41,15 @@ export interface StaticTtfbResult {
 
 export interface ThroughputLevelResult {
 	readonly concurrency: number;
+	readonly blocks: number;
 	readonly durationMs: number;
 	readonly elapsedMs: number;
 	readonly requests: number;
 	readonly errors: number;
 	readonly rps: number;
+	readonly blockRps: readonly number[];
+	readonly rpsMin: number;
+	readonly rpsMax: number;
 	readonly latencyMs: CompactNumericSummary;
 	readonly serverCpuPct: number;
 	readonly clientCpuPct: number;
@@ -346,15 +350,25 @@ async function runThroughputWorker(
 	}
 }
 
-async function measureThroughputLevel(
+interface ThroughputBlockSample {
+	readonly elapsedMs: number;
+	readonly requests: number;
+	readonly errors: number;
+	readonly rps: number;
+	readonly latencies: readonly number[];
+	readonly serverCpuPct: number;
+	readonly clientCpuPct: number;
+	readonly peakRssBytes: number;
+}
+
+async function warmupThroughputLevel(
 	port: number,
-	pid: number,
 	concurrency: number,
 	expectedBytes: number,
-	durationMs = 3_000
-): Promise<ThroughputLevelResult> {
+	durationMs = 300
+): Promise<void> {
 	const agent = new http.Agent({ keepAlive: true, maxSockets: concurrency });
-	const warmupEnd = performance.now() + 500;
+	const warmupEnd = performance.now() + durationMs;
 	const warmupCounters = { requests: 0, errors: 0 };
 	const warmupLatencies: number[] = [];
 	await Promise.all(
@@ -362,7 +376,17 @@ async function measureThroughputLevel(
 			runThroughputWorker(port, agent, warmupEnd, expectedBytes, warmupLatencies, warmupCounters)
 		)
 	);
+	agent.destroy();
+}
 
+async function measureThroughputBlock(
+	port: number,
+	pid: number,
+	concurrency: number,
+	expectedBytes: number,
+	durationMs: number
+): Promise<ThroughputBlockSample> {
+	const agent = new http.Agent({ keepAlive: true, maxSockets: concurrency });
 	let peakRssBytes = readProcVmRssBytes(pid);
 	const rssTimer = setInterval(() => {
 		const current = readProcVmRssBytes(pid);
@@ -400,16 +424,89 @@ async function measureThroughputLevel(
 	}
 
 	return {
-		concurrency,
-		durationMs,
-		elapsedMs: round1(elapsedMs),
+		elapsedMs,
 		requests: counters.requests,
 		errors: counters.errors,
 		rps: round1((counters.requests / elapsedMs) * 1000),
-		latencyMs: toCompactSummary(latencies),
+		latencies,
 		serverCpuPct,
 		clientCpuPct,
 		peakRssBytes
+	};
+}
+
+function aggregateThroughputBlocks(
+	concurrency: number,
+	blockDurationMs: number,
+	samples: readonly ThroughputBlockSample[]
+): ThroughputLevelResult {
+	const blockRps = samples.map((s) => s.rps);
+	const rpsSummary = summarize(blockRps);
+	const allLatencies: number[] = [];
+	let totalElapsedMs = 0;
+	let totalRequests = 0;
+	let totalErrors = 0;
+	let sumServerCpu = 0;
+	let sumClientCpu = 0;
+	let peakRssBytes = 0;
+
+	for (const sample of samples) {
+		totalElapsedMs += sample.elapsedMs;
+		totalRequests += sample.requests;
+		totalErrors += sample.errors;
+		sumServerCpu += sample.serverCpuPct;
+		sumClientCpu += sample.clientCpuPct;
+		if (sample.peakRssBytes > peakRssBytes) peakRssBytes = sample.peakRssBytes;
+		for (const lat of sample.latencies) allLatencies.push(lat);
+	}
+
+	return {
+		concurrency,
+		blocks: samples.length,
+		durationMs: blockDurationMs * samples.length,
+		elapsedMs: round1(totalElapsedMs),
+		requests: totalRequests,
+		errors: totalErrors,
+		rps: round1(rpsSummary.median),
+		blockRps,
+		rpsMin: round1(rpsSummary.min),
+		rpsMax: round1(rpsSummary.max),
+		latencyMs: toCompactSummary(allLatencies),
+		serverCpuPct: round1(sumServerCpu / samples.length),
+		clientCpuPct: round1(sumClientCpu / samples.length),
+		peakRssBytes
+	};
+}
+
+async function measureInterleavedThroughput(
+	port: number,
+	pid: number,
+	expectedBytes: number,
+	blocks = 3,
+	blockDurationMs = 1_000
+): Promise<{
+	readonly c1: ThroughputLevelResult;
+	readonly c8: ThroughputLevelResult;
+	readonly c32: ThroughputLevelResult;
+}> {
+	const levels = [1, 8, 32] as const;
+	for (const concurrency of levels) {
+		await warmupThroughputLevel(port, concurrency, expectedBytes, 300);
+	}
+
+	const collected: Record<1 | 8 | 32, ThroughputBlockSample[]> = { 1: [], 8: [], 32: [] };
+	for (let block = 0; block < blocks; block += 1) {
+		for (const concurrency of levels) {
+			collected[concurrency].push(
+				await measureThroughputBlock(port, pid, concurrency, expectedBytes, blockDurationMs)
+			);
+		}
+	}
+
+	return {
+		c1: aggregateThroughputBlocks(1, blockDurationMs, collected[1]),
+		c8: aggregateThroughputBlocks(8, blockDurationMs, collected[8]),
+		c32: aggregateThroughputBlocks(32, blockDurationMs, collected[32])
 	};
 }
 
@@ -600,6 +697,7 @@ interface SseClientCounts {
 	verifiedSnapshots: number;
 	ticks: number;
 	errors: number;
+	lastSeq: number;
 }
 
 function parseSseBlock(
@@ -615,7 +713,24 @@ function parseSseBlock(
 	return { eventName, data: dataLines.join('\n') };
 }
 
-function recordSseBlock(block: string, counts: SseClientCounts): void {
+function isValidIncrementSnapshot(
+	bytes: Uint8Array,
+	baseBytes: Uint8Array,
+	emittedChecksums: ReadonlySet<number>
+): boolean {
+	if (bytes.length !== 256) return false;
+	const delta = (bytes[0] - baseBytes[0]) & 0xff;
+	const expectedChecksum = checksumBytes(mutateSingleByte(baseBytes, 0, delta));
+	const actualChecksum = checksumBytes(bytes);
+	return actualChecksum === expectedChecksum && emittedChecksums.has(actualChecksum);
+}
+
+function recordSseBlock(
+	block: string,
+	counts: SseClientCounts,
+	baseBytes: Uint8Array,
+	emittedChecksums: ReadonlySet<number>
+): void {
 	const parsed = parseSseBlock(block);
 	if (!parsed) return;
 	const decoded = Effect.runSync(Effect.either(decodeSseEvent(parsed.eventName, parsed.data)));
@@ -626,12 +741,22 @@ function recordSseBlock(block: string, counts: SseClientCounts): void {
 	const ev = decoded.right;
 	if (ev.type === 'snapshot') {
 		const bytes = decodeSnapshotBase64(ev.data);
-		if (bytes && bytes.length === 256) counts.verifiedSnapshots += 1;
-		else counts.errors += 1;
+		const monotonic = ev.seq > counts.lastSeq;
+		if (bytes && monotonic && isValidIncrementSnapshot(bytes, baseBytes, emittedChecksums)) {
+			counts.lastSeq = ev.seq;
+			counts.verifiedSnapshots += 1;
+		} else {
+			counts.errors += 1;
+		}
 		return;
 	}
 	if (ev.type === 'tick') {
-		counts.ticks += 1;
+		if (ev.seq > counts.lastSeq) {
+			counts.lastSeq = ev.seq;
+			counts.ticks += 1;
+		} else {
+			counts.errors += 1;
+		}
 		return;
 	}
 	counts.errors += 1;
@@ -651,8 +776,13 @@ function drainSseBlocks(
 	}
 }
 
-async function consumeSseClient(url: string, signal: AbortSignal): Promise<SseClientCounts> {
-	const counts: SseClientCounts = { verifiedSnapshots: 0, ticks: 0, errors: 0 };
+async function consumeSseClient(
+	url: string,
+	signal: AbortSignal,
+	baseBytes: Uint8Array,
+	emittedChecksums: ReadonlySet<number>
+): Promise<SseClientCounts> {
+	const counts: SseClientCounts = { verifiedSnapshots: 0, ticks: 0, errors: 0, lastSeq: 0 };
 	const response = await fetch(url, { signal }).catch(() => null);
 	if (!response || response.status !== 200 || !response.body) {
 		if (!signal.aborted) counts.errors += 1;
@@ -668,7 +798,7 @@ async function consumeSseClient(url: string, signal: AbortSignal): Promise<SseCl
 		if (step.done) break;
 		buffer += decoder.decode(step.value, { stream: true }).replace(/\r\n/g, '\n');
 		buffer = drainSseBlocks(buffer, (rawBlock) => {
-			recordSseBlock(rawBlock.slice(0, -2), counts);
+			recordSseBlock(rawBlock.slice(0, -2), counts, baseBytes, emittedChecksums);
 			return false;
 		}).remainder;
 	}
@@ -685,9 +815,10 @@ async function measureSseFanoutLevel(
 	const peer = startMockOgpPeer(baseBytes, { mode: 'increment', fpgaraSlot: 1 });
 	const streamUrl = `${serverUrl}/api/stream?host=127.0.0.1&port=${peer.port}&slot=1&interval=100`;
 	const controller = new AbortController();
+	const emittedChecksums = peer.emittedChecksums();
 
 	const clientPromises = Array.from({ length: clients }, () =>
-		consumeSseClient(streamUrl, controller.signal)
+		consumeSseClient(streamUrl, controller.signal, baseBytes, emittedChecksums)
 	);
 	await Bun.sleep(windowMs);
 	controller.abort();
@@ -881,7 +1012,10 @@ async function measureActive10SseRss(
 	const peer = startMockOgpPeer(baseBytes, { mode: 'increment', fpgaraSlot: 1 });
 	const streamUrl = `${proc.url}/api/stream?host=127.0.0.1&port=${peer.port}&slot=1&interval=100`;
 	const controller = new AbortController();
-	const clients = Array.from({ length: 10 }, () => consumeSseClient(streamUrl, controller.signal));
+	const emittedChecksums = peer.emittedChecksums();
+	const clients = Array.from({ length: 10 }, () =>
+		consumeSseClient(streamUrl, controller.signal, baseBytes, emittedChecksums)
+	);
 	await Bun.sleep(500);
 	const active10SseVmRssBytes = readProcVmRssBytes(proc.pid);
 	controller.abort();
@@ -912,26 +1046,12 @@ export async function runServerBenchmarks(
 			300
 		);
 
-		const c1 = await measureThroughputLevel(
+		const { c1, c8, c32 } = await measureInterleavedThroughput(
 			server.port,
 			server.pid,
-			1,
 			artifacts.indexBrBytes,
-			3_000
-		);
-		const c8 = await measureThroughputLevel(
-			server.port,
-			server.pid,
-			8,
-			artifacts.indexBrBytes,
-			3_000
-		);
-		const c32 = await measureThroughputLevel(
-			server.port,
-			server.pid,
-			32,
-			artifacts.indexBrBytes,
-			3_000
+			3,
+			1_000
 		);
 		const peakThroughputVmRssBytes = Math.max(c1.peakRssBytes, c8.peakRssBytes, c32.peakRssBytes);
 

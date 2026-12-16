@@ -101,7 +101,7 @@ function printServerSummary(s: ServerBenchResult): void {
 	);
 	const t = s.staticThroughput;
 	console.log(
-		`  Throughput (br, 3s):     c1=${t.c1.rps} req/s (srv ${t.c1.serverCpuPct}%) | c8=${t.c8.rps} req/s (srv ${t.c8.serverCpuPct}%) | c32=${t.c32.rps} req/s (p50 ${t.c32.latencyMs.median} ms, srv ${t.c32.serverCpuPct}%, cli ${t.c32.clientCpuPct}%, err=${t.c32.errors})`
+		`  Throughput (br, ${t.c1.blocks}x1s):  c1=${t.c1.rps} [${t.c1.rpsMin}..${t.c1.rpsMax}] req/s (srv ${t.c1.serverCpuPct}%) | c8=${t.c8.rps} [${t.c8.rpsMin}..${t.c8.rpsMax}] req/s (srv ${t.c8.serverCpuPct}%) | c32=${t.c32.rps} [${t.c32.rpsMin}..${t.c32.rpsMax}] req/s (p50 ${t.c32.latencyMs.median} ms, srv ${t.c32.serverCpuPct}%, cli ${t.c32.clientCpuPct}%, err=${t.c32.errors})`
 	);
 	console.log(
 		`  fpgara fresh (n=${s.fpgaraFresh.latencyMs.n}):    ${s.fpgaraFresh.latencyMs.median} ms (p95 ${s.fpgaraFresh.latencyMs.p95}, min ${s.fpgaraFresh.latencyMs.min}, max ${s.fpgaraFresh.latencyMs.max}) | conns=${s.fpgaraFresh.mockPeer.totalConnections}, cmds=${s.fpgaraFresh.mockPeer.fpgaraCommands}`

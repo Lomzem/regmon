@@ -23,7 +23,6 @@ export interface FetchDeviceSnapshotOptions {
 	readonly fresh?: boolean;
 	readonly etag?: string;
 	readonly signal?: AbortSignal;
-	readonly baseUrl?: string;
 }
 
 export type DeviceSnapshotResult =
@@ -45,7 +44,6 @@ export interface OpenDeviceStreamOptions {
 	readonly intervalMs: number;
 	readonly includeRaw: boolean;
 	readonly signal: AbortSignal;
-	readonly baseUrl?: string;
 	readonly onEvent: (event: StreamEvent) => void;
 }
 
@@ -54,9 +52,8 @@ interface ParsedSseBlock {
 	readonly data: string;
 }
 
-function buildApiUrl(path: string, params: URLSearchParams, baseUrl?: string): string {
-	const prefix = baseUrl ? baseUrl.replace(/\/+$/, '') : '';
-	return `${prefix}${path}?${params.toString()}`;
+function buildApiUrl(path: string, params: URLSearchParams): string {
+	return `${path}?${params.toString()}`;
 }
 
 function buildTargetParams(target: DeviceTarget): URLSearchParams {
@@ -201,7 +198,7 @@ export async function fetchDeviceSnapshot(
 	const headers: Record<string, string> = {};
 	if (options.etag) headers['If-None-Match'] = options.etag;
 
-	const url = buildApiUrl('/api/snapshot', params, options.baseUrl);
+	const url = buildApiUrl('/api/snapshot', params);
 	const response = await fetch(url, { headers, signal: options.signal }).then(
 		(res) => res,
 		(cause: unknown) => {
@@ -246,7 +243,7 @@ export async function openDeviceStream(
 	params.set('interval', String(options.intervalMs));
 	params.set('raw', options.includeRaw ? '1' : '0');
 
-	const url = buildApiUrl('/api/stream', params, options.baseUrl);
+	const url = buildApiUrl('/api/stream', params);
 	const fetched = await fetch(url, {
 		headers: { Accept: 'text/event-stream' },
 		signal: options.signal

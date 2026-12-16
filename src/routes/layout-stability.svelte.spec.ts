@@ -78,8 +78,8 @@ interface LayoutShiftLike extends PerformanceEntry {
 }
 
 interface ClsTracker {
+	readonly supported: boolean;
 	readonly cls: () => number;
-	readonly rawShift: () => number;
 	readonly details: () => string;
 	readonly disconnect: () => void;
 }
@@ -142,7 +142,6 @@ function describeShiftNode(node: Node | null | undefined): string {
 function createClsTracker(): ClsTracker {
 	const startedAt = performance.now();
 	let clsTotal = 0;
-	let rawTotal = 0;
 	const records: string[] = [];
 	let observer: PerformanceObserver | null = null;
 
@@ -157,7 +156,6 @@ function createClsTracker(): ClsTracker {
 				if (entry.startTime < startedAt) continue;
 				const shift = entry as LayoutShiftLike;
 				if (typeof shift.value !== 'number') continue;
-				rawTotal += shift.value;
 				if (!shift.hadRecentInput) {
 					clsTotal += shift.value;
 					const srcList = (shift.sources ?? []).map((s) => describeShiftNode(s.node)).join(', ');
@@ -169,8 +167,8 @@ function createClsTracker(): ClsTracker {
 	}
 
 	return {
+		supported,
 		cls: () => clsTotal,
-		rawShift: () => rawTotal,
 		details: () => records.join(' | '),
 		disconnect: () => observer?.disconnect()
 	};
@@ -187,6 +185,11 @@ function captureLandmarks(includeGridCells: boolean): Record<string, RectSnapsho
 	const entries: Array<[string, Element | null]> = [
 		['header', document.querySelector('header')],
 		['connection-control', document.querySelector('[data-testid="connection-control"]')],
+		['port-toggle', document.querySelector('[data-testid="port-toggle"]')],
+		['session-action', document.querySelector('[data-testid="session-action"]')],
+		['session-pause', document.querySelector('[data-testid="session-pause"]')],
+		['session-refresh', document.querySelector('[data-testid="session-refresh"]')],
+		['session-status', document.querySelector('[data-testid="session-status"]')],
 		['workspace-toolbar', document.querySelector('[data-testid="workspace-toolbar"]')],
 		['tab-registers', tabs[0] ?? null],
 		['tab-watch', tabs[1] ?? null],
@@ -408,7 +411,9 @@ async function verifyColdLoadViewport(
 	await waitTwoFrames();
 	assertLandmarksStable(baseline, captureLandmarks(true), `${labelPrefix} registers tab`);
 
-	expect(tracker.cls(), `${labelPrefix}: expected CLS === 0 (${tracker.details()})`).toBe(0);
+	if (tracker.supported) {
+		expect(tracker.cls(), `${labelPrefix}: expected CLS === 0 (${tracker.details()})`).toBe(0);
+	}
 	tracker.disconnect();
 	screen.unmount();
 }
@@ -631,9 +636,11 @@ describe('zero layout shift contract', () => {
 		await expect.element(page.getByRole('button', { name: 'Connect' })).toBeVisible();
 		await check('disconnect');
 
-		expect(tracker.cls(), `Expected CLS === 0, got ${tracker.cls()} (${tracker.details()})`).toBe(
-			0
-		);
+		if (tracker.supported) {
+			expect(tracker.cls(), `Expected CLS === 0, got ${tracker.cls()} (${tracker.details()})`).toBe(
+				0
+			);
+		}
 		tracker.disconnect();
 		screen.unmount();
 	});

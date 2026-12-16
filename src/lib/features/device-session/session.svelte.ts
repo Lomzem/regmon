@@ -34,17 +34,18 @@ import {
 	type TransportMode
 } from './types';
 
-function resolveSerialApi(options?: DeviceSessionOptions): Serial | null {
-	if (options?.serial !== undefined) return options.serial;
+function resolveSerialApi(explicitSerial?: Serial | null): Serial | null {
+	if (explicitSerial !== undefined) return explicitSerial;
 	if (typeof navigator !== 'undefined' && 'serial' in navigator && navigator.serial) {
 		return navigator.serial;
 	}
 	return null;
 }
 
-function readInitialSearch(options?: DeviceSessionOptions): string {
-	if (options?.initialUrlSearch !== undefined) return options.initialUrlSearch;
-	if (typeof window !== 'undefined') return window.location.search;
+function readWindowSearch(): string {
+	if (typeof window !== 'undefined' && typeof window.location?.search === 'string') {
+		return window.location.search;
+	}
 	return '';
 }
 
@@ -147,11 +148,10 @@ export class DeviceSession {
 	connectedTarget = $state<DeviceTarget | null>(null);
 	connected = $state(false);
 
-	private serial: Serial | null;
+	private serial: Serial | null = null;
 	private readonly explicitSerial: Serial | null | undefined;
-	private readonly explicitUrlSearch: string | undefined;
+	private readonly initialMode: TransportMode;
 	private browserInitialized = false;
-	private readonly apiBaseUrl: string | undefined;
 	private readonly requestTimeoutMs: number;
 	private readonly onConfigCommit?: (config: DeviceSessionConfig) => void;
 	private networkAbort: AbortController | null = null;
@@ -164,6 +164,8 @@ export class DeviceSession {
 	private pollTimer: ReturnType<typeof setTimeout> | undefined;
 	private generation = 0;
 	private streamGeneration = 0;
+	private lastAppliedSeq = 0;
+	private sseEventCount = 0;
 	private lastTargetKey: string | null = null;
 	private lastEtag: string | null = null;
 	private refreshQueued = false;
@@ -174,52 +176,15 @@ export class DeviceSession {
 
 	constructor(options: DeviceSessionOptions = {}) {
 		this.explicitSerial = options.serial;
-		this.explicitUrlSearch = options.initialUrlSearch;
-		this.apiBaseUrl = options.apiBaseUrl;
+		this.initialMode = options.initialMode ?? 'network';
 		this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_SERIAL_TIMEOUT_MS;
 		this.onConfigCommit = options.onConfigCommit;
 		this.intervalMs = options.initialIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
-
-		if (options.deferBrowserInit) {
-			this.serial = null;
-			this.serialSupported = false;
-			this.mode = 'network';
-			this.host = options.initialHost ?? '';
-			this.port = options.initialPort?.trim() || String(DEFAULT_OGP_PORT);
-			this.slot = options.initialSlot?.trim() || '1';
-			this._autoConnect = false;
-			return;
-		}
-
-		this.serial = resolveSerialApi(options);
-		this.serialSupported = this.serial !== null;
-
-		const urlTarget = parseTargetFromSearch(readInitialSearch(options));
-		if (urlTarget !== null) {
-			this.mode = 'network';
-			this.host = urlTarget.host;
-			this.port = String(urlTarget.port);
-			this.slot = String(urlTarget.slot);
-			this._autoConnect = true;
-		} else {
-			const preferredMode = options.initialMode ?? 'network';
-			this.mode = preferredMode === 'serial' && this.serialSupported ? 'serial' : 'network';
-			this.host = options.initialHost ?? '';
-			this.port = options.initialPort?.trim() || String(DEFAULT_OGP_PORT);
-			this.slot = options.initialSlot?.trim() || '1';
-			this._autoConnect = false;
-		}
-
-		this.browserInitialized = true;
-		if (this.serial) {
-			this.serial.addEventListener('connect', this.handleSerialChange);
-			this.serial.addEventListener('disconnect', this.handleSerialChange);
-			void this.refreshPorts();
-		}
-
-		if (this._autoConnect) {
-			this.connect();
-		}
+		this.mode = 'network';
+		this.host = options.initialHost ?? '';
+		this.port = options.initialPort?.trim() || String(DEFAULT_OGP_PORT);
+		this.slot = options.initialSlot?.trim() || '1';
+		this._autoConnect = false;
 	}
 
 	initBrowser(saved?: {
@@ -232,15 +197,14 @@ export class DeviceSession {
 		if (this.disposed || this.browserInitialized) return;
 		this.browserInitialized = true;
 
-		const serialApi = resolveSerialApi({ serial: this.explicitSerial });
+		const serialApi = resolveSerialApi(this.explicitSerial);
 		this.serial = serialApi;
 		this.serialSupported = serialApi !== null;
 		if (saved?.intervalMs !== undefined) {
 			this.intervalMs = saved.intervalMs;
 		}
 
-		const search = readInitialSearch({ initialUrlSearch: this.explicitUrlSearch });
-		const urlTarget = parseTargetFromSearch(search);
+		const urlTarget = parseTargetFromSearch(readWindowSearch());
 		if (urlTarget !== null) {
 			this.mode = 'network';
 			this.host = urlTarget.host;
@@ -253,6 +217,8 @@ export class DeviceSession {
 			this.host = saved.host ?? '';
 			this.port = saved.port?.trim() || String(DEFAULT_OGP_PORT);
 			this.slot = saved.slot?.trim() || '1';
+		} else {
+			this.mode = this.initialMode === 'serial' && this.serialSupported ? 'serial' : 'network';
 		}
 
 		if (this.serial) {
@@ -417,6 +383,8 @@ export class DeviceSession {
 	disconnect(): Promise<void> {
 		this.generation += 1;
 		this.streamGeneration += 1;
+		this.lastAppliedSeq = 0;
+		this.sseEventCount = 0;
 		this.abortNetworkHandles();
 		this.clearPollTimer();
 		this.refreshQueued = false;
@@ -486,6 +454,8 @@ export class DeviceSession {
 			this.frame.reset();
 			this.log.clear();
 			this.lastEtag = null;
+			this.lastAppliedSeq = 0;
+			this.sseEventCount = 0;
 			this.lastTargetKey = nextKey;
 		}
 
@@ -526,7 +496,9 @@ export class DeviceSession {
 		}
 		if (!this.connected) return;
 
-		const generation = this.generation;
+		const startGeneration = this.generation;
+		const startStreamGeneration = this.streamGeneration;
+		const startSseCount = this.sseEventCount;
 		const previousRefresh = this.refreshAbort;
 		previousRefresh?.abort();
 		const controller = new AbortController();
@@ -535,12 +507,21 @@ export class DeviceSession {
 		void fetchDeviceSnapshot(target, {
 			fresh: true,
 			etag: this.lastEtag ?? undefined,
-			signal: controller.signal,
-			baseUrl: this.apiBaseUrl
+			signal: controller.signal
 		}).then(
 			(result) => {
-				if (this.disposed || generation !== this.generation || controller.signal.aborted) return;
 				if (this.refreshAbort === controller) this.refreshAbort = null;
+				if (
+					this.disposed ||
+					startGeneration !== this.generation ||
+					startStreamGeneration !== this.streamGeneration ||
+					this.sseEventCount !== startSseCount ||
+					controller.signal.aborted
+				) {
+					return;
+				}
+				if (result.seq > 0 && result.seq < this.lastAppliedSeq) return;
+				if (result.seq > 0) this.lastAppliedSeq = Math.max(this.lastAppliedSeq, result.seq);
 				this.lastEtag = result.etag;
 				if (!result.unchanged) {
 					this.frame.commit(result.values, result.capturedAt);
@@ -552,8 +533,16 @@ export class DeviceSession {
 				}
 			},
 			(cause: unknown) => {
-				if (this.disposed || generation !== this.generation || controller.signal.aborted) return;
 				if (this.refreshAbort === controller) this.refreshAbort = null;
+				if (
+					this.disposed ||
+					startGeneration !== this.generation ||
+					startStreamGeneration !== this.streamGeneration ||
+					this.sseEventCount !== startSseCount ||
+					controller.signal.aborted
+				) {
+					return;
+				}
 				const { error, raw } = errorFromServerFailure(cause);
 				if (raw && raw.length > 0) this.log.append(raw);
 				this.status = { kind: 'error', error };
@@ -578,7 +567,8 @@ export class DeviceSession {
 	}
 
 	private restartNetworkStreamIfActive(): void {
-		if (!this.connected || this.paused || this.networkAbort === null || !this.connectedTarget) {
+		const active = this.status.kind === 'connected' || this.status.kind === 'connecting';
+		if (!active || this.paused || this.networkAbort === null || !this.connectedTarget) {
 			return;
 		}
 		this.startNetworkStream(this.generation, this.connectedTarget);
@@ -586,6 +576,7 @@ export class DeviceSession {
 
 	private startNetworkStream(generation: number, target: DeviceTarget): void {
 		const streamGen = ++this.streamGeneration;
+		this.lastAppliedSeq = 0;
 		const previous = this.networkAbort;
 		const controller = new AbortController();
 		this.networkAbort = controller;
@@ -595,7 +586,6 @@ export class DeviceSession {
 			intervalMs: this.intervalMs,
 			includeRaw: this.rawLogEnabled,
 			signal: controller.signal,
-			baseUrl: this.apiBaseUrl,
 			onEvent: (event) => {
 				if (
 					this.disposed ||
@@ -631,11 +621,14 @@ export class DeviceSession {
 
 	private handleStreamEvent(event: StreamEvent): void {
 		if (event.type === 'snapshot') {
+			if (event.seq > 0 && event.seq < this.lastAppliedSeq) return;
 			const values = decodeSnapshotBase64(event.data);
 			if (values === null) {
 				this.status = { kind: 'error', error: { code: 'protocol' } };
 				return;
 			}
+			this.sseEventCount += 1;
+			if (event.seq > 0) this.lastAppliedSeq = Math.max(this.lastAppliedSeq, event.seq);
 			this.frame.commit(values, event.capturedAt);
 			if (event.raw && event.raw.length > 0) {
 				this.log.append(event.raw);
@@ -646,6 +639,9 @@ export class DeviceSession {
 		}
 
 		if (event.type === 'tick') {
+			if (event.seq > 0 && event.seq < this.lastAppliedSeq) return;
+			this.sseEventCount += 1;
+			if (event.seq > 0) this.lastAppliedSeq = Math.max(this.lastAppliedSeq, event.seq);
 			this.frame.capturedAt = event.capturedAt;
 			this.connected = true;
 			if (!this.paused) this.status = { kind: 'connected' };

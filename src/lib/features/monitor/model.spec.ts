@@ -42,6 +42,7 @@ describe('createMonitorModel', () => {
 	it('clamps selection, treats unchanged selection as no-op, and toggles watched addresses', () => {
 		const storage = new MemoryStorage();
 		const model = createMonitorModel({ storage, serial: null, debounceMs: 0 });
+		model.initBrowser();
 
 		model.selectAddress(0x10);
 		model.setHighlightedField(2);
@@ -97,7 +98,7 @@ describe('createMonitorModel', () => {
 		model.dispose();
 	});
 
-	it('defers storage and RDL hydration until initBrowser() when deferBrowserInit is enabled', () => {
+	it('defers storage and RDL hydration until initBrowser()', () => {
 		const storage = new MemoryStorage();
 		storage.setItem(
 			SETTINGS_STORAGE_KEY,
@@ -118,7 +119,7 @@ describe('createMonitorModel', () => {
 			})
 		);
 
-		const model = createMonitorModel({ storage, serial: null, deferBrowserInit: true });
+		const model = createMonitorModel({ storage, serial: null });
 		expect(model.session.host).toBe('');
 		expect(model.session.port).toBe('5253');
 		expect(model.session.slot).toBe('1');

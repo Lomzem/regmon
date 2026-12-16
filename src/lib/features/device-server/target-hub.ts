@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Either } from 'effect';
 import {
 	POLL_INTERVAL_MAX_MS,
@@ -58,9 +59,8 @@ interface TargetEntry {
 	readonly subscribers: Set<TargetSubscriber>;
 	latestSnapshot: TargetSnapshot | null;
 	latestError: DeviceErrorPayload | null;
-	seq: number;
-	dataVersion: number;
 	consecutiveErrors: number;
+	lastCompletedAt: number;
 	inFlight: Promise<Either.Either<TargetSnapshot, DeviceErrorPayload>> | null;
 	pollTimer: ReturnType<typeof setTimeout> | null;
 	pollDueAt: number | null;
@@ -113,6 +113,20 @@ function anySubscriberNeedsRaw(entry: TargetEntry): boolean {
 	return false;
 }
 
+function computeSnapshotEtag(bytes: Uint8Array): string {
+	const hex = createHash('sha256').update(bytes).digest('hex').slice(0, 16);
+	return `"s-${hex}"`;
+}
+
+function buildErrorEvent(payload: DeviceErrorPayload): StreamEvent {
+	return {
+		type: 'error',
+		code: payload.code,
+		...(payload.detail !== undefined ? { detail: payload.detail } : {}),
+		...(payload.raw !== undefined ? { raw: payload.raw } : {})
+	};
+}
+
 function buildSnapshotEvent(snapshot: TargetSnapshot, includeRaw: boolean): StreamEvent {
 	return {
 		type: 'snapshot',
@@ -131,6 +145,7 @@ function computeBackoffMs(consecutiveErrors: number): number {
 export class TargetHub {
 	private readonly config: TargetHubConfig;
 	private readonly entries = new Map<string, TargetEntry>();
+	private nextSeq = 0;
 	private stopped = false;
 
 	constructor(config: TargetHubConfig) {
@@ -152,8 +167,13 @@ export class TargetHub {
 			if (entry.subscribers.size === 0) this.scheduleIdleEviction(entry);
 			return Promise.resolve(Either.right(entry.latestSnapshot));
 		}
+		if (!options.fresh && entry.latestError !== null && entry.pollTimer !== null) {
+			return Promise.resolve(Either.left(entry.latestError));
+		}
 
-		entry.consecutiveErrors = 0;
+		if (options.fresh) {
+			entry.consecutiveErrors = 0;
+		}
 		return this.acquire(entry, anySubscriberNeedsRaw(entry));
 	}
 
@@ -172,7 +192,9 @@ export class TargetHub {
 		};
 		entry.subscribers.add(subscriber);
 
-		if (entry.latestSnapshot !== null) {
+		if (entry.latestError !== null) {
+			subscriber.onEvent(buildErrorEvent(entry.latestError));
+		} else if (entry.latestSnapshot !== null) {
 			this.deliverSnapshotToSubscriber(subscriber, entry.latestSnapshot);
 		}
 
@@ -219,9 +241,8 @@ export class TargetHub {
 			subscribers: new Set<TargetSubscriber>(),
 			latestSnapshot: null,
 			latestError: null,
-			seq: 0,
-			dataVersion: 0,
 			consecutiveErrors: 0,
+			lastCompletedAt: 0,
 			inFlight: null,
 			pollTimer: null,
 			pollDueAt: null,
@@ -243,17 +264,23 @@ export class TargetHub {
 
 	private ensurePolling(entry: TargetEntry): void {
 		if (entry.inFlight !== null) return;
+		if (entry.consecutiveErrors > 0) {
+			if (entry.pollTimer !== null) return;
+			const backoffMs = computeBackoffMs(entry.consecutiveErrors);
+			const dueAt = entry.lastCompletedAt > 0 ? entry.lastCompletedAt + backoffMs : Date.now();
+			this.schedulePollAt(entry, dueAt);
+			return;
+		}
 		if (entry.latestSnapshot === null) {
 			this.clearPollTimer(entry);
 			void this.acquire(entry, anySubscriberNeedsRaw(entry));
 			return;
 		}
-		const cadence = computeCadenceMs(entry);
-		const elapsed = Date.now() - entry.latestSnapshot.capturedAt;
-		const desiredDelay = Math.max(0, cadence - elapsed);
-		const desiredDueAt = Date.now() + desiredDelay;
-		if (entry.pollDueAt !== null && entry.pollDueAt <= desiredDueAt) return;
-		this.schedulePoll(entry, desiredDelay);
+		const cadenceMs = computeCadenceMs(entry);
+		const desiredDueAt =
+			entry.lastCompletedAt > 0 ? entry.lastCompletedAt + cadenceMs : Date.now() + cadenceMs;
+		if (entry.pollTimer !== null && entry.pollDueAt === desiredDueAt) return;
+		this.schedulePollAt(entry, desiredDueAt);
 	}
 
 	private unsubscribe(entry: TargetEntry, subscriber: TargetSubscriber): void {
@@ -263,8 +290,12 @@ export class TargetHub {
 			if (entry.inFlight === null) this.scheduleIdleEviction(entry);
 			return;
 		}
-		if (entry.pollTimer !== null) {
-			this.schedulePoll(entry, computeCadenceMs(entry));
+		if (entry.consecutiveErrors > 0 || entry.pollTimer === null) return;
+		const cadenceMs = computeCadenceMs(entry);
+		const desiredDueAt =
+			entry.lastCompletedAt > 0 ? entry.lastCompletedAt + cadenceMs : Date.now() + cadenceMs;
+		if (desiredDueAt !== entry.pollDueAt) {
+			this.schedulePollAt(entry, desiredDueAt);
 		}
 	}
 
@@ -303,11 +334,13 @@ export class TargetHub {
 		const previous = entry.latestSnapshot;
 		const changed = !bytesEqual(previous?.bytes, captured.bytes);
 		const capturedAt = Date.now();
-		entry.seq += 1;
+		entry.lastCompletedAt = capturedAt;
+		this.nextSeq += 1;
+		const seq = this.nextSeq;
 		entry.consecutiveErrors = 0;
 		entry.latestError = null;
 
-		const snapshot = this.buildNextSnapshot(entry, previous, captured, changed, capturedAt);
+		const snapshot = this.buildNextSnapshot(previous, captured, changed, seq, capturedAt);
 		entry.latestSnapshot = snapshot;
 
 		this.broadcastSnapshot(entry, snapshot, changed);
@@ -316,21 +349,20 @@ export class TargetHub {
 	}
 
 	private buildNextSnapshot(
-		entry: TargetEntry,
 		previous: TargetSnapshot | null,
 		captured: OgpSnapshotResult,
 		changed: boolean,
+		seq: number,
 		capturedAt: number
 	): TargetSnapshot {
 		const raw = captured.raw.length > 0 ? captured.raw : undefined;
 		if (changed || previous === null) {
-			entry.dataVersion += 1;
 			return {
 				bytes: captured.bytes,
 				base64: encodeSnapshotBase64(captured.bytes),
-				seq: entry.seq,
+				seq,
 				capturedAt,
-				etag: `"r${entry.dataVersion}"`,
+				etag: computeSnapshotEtag(captured.bytes),
 				...(raw !== undefined ? { raw } : {})
 			};
 		}
@@ -338,7 +370,7 @@ export class TargetHub {
 		return {
 			bytes: previous.bytes,
 			base64: previous.base64,
-			seq: entry.seq,
+			seq,
 			capturedAt,
 			etag: previous.etag,
 			...(mergedRaw !== undefined ? { raw: mergedRaw } : {})
@@ -365,15 +397,11 @@ export class TargetHub {
 		error: OgpError
 	): Either.Either<TargetSnapshot, DeviceErrorPayload> {
 		const payload = toDeviceErrorPayload(error);
+		entry.lastCompletedAt = Date.now();
 		entry.consecutiveErrors += 1;
 		entry.latestError = payload;
 
-		const event: StreamEvent = {
-			type: 'error',
-			code: payload.code,
-			...(payload.detail !== undefined ? { detail: payload.detail } : {}),
-			...(payload.raw !== undefined ? { raw: payload.raw } : {})
-		};
+		const event = buildErrorEvent(payload);
 		for (const sub of Array.from(entry.subscribers)) {
 			sub.onEvent(event);
 		}
@@ -388,12 +416,14 @@ export class TargetHub {
 			return;
 		}
 		const delay = failed ? computeBackoffMs(entry.consecutiveErrors) : computeCadenceMs(entry);
-		this.schedulePoll(entry, delay);
+		const baseTime = entry.lastCompletedAt > 0 ? entry.lastCompletedAt : Date.now();
+		this.schedulePollAt(entry, baseTime + delay);
 	}
 
-	private schedulePoll(entry: TargetEntry, delayMs: number): void {
+	private schedulePollAt(entry: TargetEntry, dueAt: number): void {
 		this.clearPollTimer(entry);
-		entry.pollDueAt = Date.now() + delayMs;
+		entry.pollDueAt = dueAt;
+		const delayMs = Math.max(0, dueAt - Date.now());
 		entry.pollTimer = setTimeout(() => {
 			entry.pollTimer = null;
 			entry.pollDueAt = null;

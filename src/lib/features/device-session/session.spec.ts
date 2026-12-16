@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
 	HEADER_SNAPSHOT_CAPTURED_AT,
 	HEADER_SNAPSHOT_SEQ,
@@ -121,6 +121,16 @@ function makeSnapshot(seed: number): Uint8Array {
 
 const activeServers: MockApiServer[] = [];
 const activeSessions: DeviceSession[] = [];
+const nativeFetch = globalThis.fetch;
+
+function installRelativeApiFetch(baseUrl: string): void {
+	vi.stubGlobal('fetch', (input: string | URL | Request, init?: RequestInit) => {
+		if (typeof input === 'string' && input.startsWith('/')) {
+			return nativeFetch(`${baseUrl}${input}`, init);
+		}
+		return nativeFetch(input, init);
+	});
+}
 
 afterEach(async () => {
 	while (activeSessions.length > 0) {
@@ -134,6 +144,7 @@ afterEach(async () => {
 		const server = activeServers.pop();
 		if (server) await server.close();
 	}
+	vi.unstubAllGlobals();
 });
 
 describe('FrameStore sparse updates', () => {
@@ -250,9 +261,10 @@ describe('server-client HTTP and SSE transport', () => {
 			}
 		});
 		activeServers.push(server);
+		installRelativeApiFetch(server.baseUrl);
 
 		const target = { host: '10.0.0.5', port: 5253, slot: 2 };
-		const first = await fetchDeviceSnapshot(target, { fresh: true, baseUrl: server.baseUrl });
+		const first = await fetchDeviceSnapshot(target, { fresh: true });
 		expect(first.unchanged).toBe(false);
 		if (!first.unchanged) {
 			expect(first.values).toEqual(sample);
@@ -263,7 +275,7 @@ describe('server-client HTTP and SSE transport', () => {
 		expect(server.snapshotRequests[0]?.url.searchParams.get('fresh')).toBe('1');
 
 		mode = 'not-modified';
-		const cached = await fetchDeviceSnapshot(target, { etag: '"r1"', baseUrl: server.baseUrl });
+		const cached = await fetchDeviceSnapshot(target, { etag: '"r1"' });
 		expect(cached).toEqual({
 			unchanged: true,
 			seq: 4,
@@ -273,7 +285,7 @@ describe('server-client HTTP and SSE transport', () => {
 		expect(server.snapshotRequests[1]?.ifNoneMatch).toBe('"r1"');
 
 		mode = 'error';
-		const err = await fetchDeviceSnapshot(target, { baseUrl: server.baseUrl }).then(
+		const err = await fetchDeviceSnapshot(target).then(
 			() => null,
 			(cause: unknown) => cause
 		);
@@ -294,6 +306,7 @@ describe('server-client HTTP and SSE transport', () => {
 			}
 		});
 		activeServers.push(server);
+		installRelativeApiFetch(server.baseUrl);
 
 		const events: StreamEvent[] = [];
 		const controller = new AbortController();
@@ -303,7 +316,6 @@ describe('server-client HTTP and SSE transport', () => {
 				intervalMs: 250,
 				includeRaw: false,
 				signal: controller.signal,
-				baseUrl: server.baseUrl,
 				onEvent: (event) => {
 					events.push(event);
 					controller.abort();
@@ -321,7 +333,6 @@ describe('server-client HTTP and SSE transport', () => {
 				intervalMs: 250,
 				includeRaw: false,
 				signal: eofController.signal,
-				baseUrl: server.baseUrl,
 				onEvent: () => undefined
 			}
 		);
@@ -345,14 +356,15 @@ describe('DeviceSession network HTTP/SSE lifecycle', () => {
 			}
 		});
 		activeServers.push(server);
+		installRelativeApiFetch(server.baseUrl);
 
 		const session = createDeviceSession({
 			initialMode: 'serial',
 			initialHost: '10.0.0.9',
 			initialSlot: '4',
-			apiBaseUrl: server.baseUrl,
 			serial: null
 		});
+		session.initBrowser();
 		activeSessions.push(session);
 		expect(session.mode).toBe('network');
 
@@ -417,13 +429,14 @@ describe('DeviceSession network HTTP/SSE lifecycle', () => {
 			}
 		});
 		activeServers.push(server);
+		installRelativeApiFetch(server.baseUrl);
 
 		const session = createDeviceSession({
 			initialHost: '10.0.0.10',
 			initialSlot: '2',
-			apiBaseUrl: server.baseUrl,
 			serial: null
 		});
+		session.initBrowser();
 		activeSessions.push(session);
 
 		session.connect();
@@ -461,13 +474,14 @@ describe('DeviceSession network HTTP/SSE lifecycle', () => {
 			}
 		});
 		activeServers.push(server);
+		installRelativeApiFetch(server.baseUrl);
 
 		const session = createDeviceSession({
 			initialHost: '10.0.0.11',
 			initialSlot: '3',
-			apiBaseUrl: server.baseUrl,
 			serial: null
 		});
+		session.initBrowser();
 		activeSessions.push(session);
 
 		session.connect();
@@ -502,6 +516,7 @@ describe('DeviceSession network HTTP/SSE lifecycle', () => {
 			}
 		});
 		activeServers.push(server);
+		installRelativeApiFetch(server.baseUrl);
 
 		expect(formatTargetSearch({ host: 'frame.lab', port: 5253, slot: 3 })).toBe(
 			'?host=frame.lab&slot=3'
@@ -510,12 +525,14 @@ describe('DeviceSession network HTTP/SSE lifecycle', () => {
 			'?host=frame.lab&port=6001&slot=3'
 		);
 
-		const session = createDeviceSession({
-			initialUrlSearch: '?host=frame.lab&port=6001&slot=7',
-			apiBaseUrl: server.baseUrl,
-			serial: null
+		vi.stubGlobal('window', {
+			location: { search: '?host=frame.lab&port=6001&slot=7', pathname: '/', hash: '' },
+			history: { state: null, replaceState: () => undefined }
 		});
+
+		const session = createDeviceSession({ serial: null });
 		activeSessions.push(session);
+		session.initBrowser();
 
 		expect(session.autoConnect).toBe(true);
 		expect(session.host).toBe('frame.lab');
@@ -528,6 +545,120 @@ describe('DeviceSession network HTTP/SSE lifecycle', () => {
 		expect(server.streamRequests[0]?.searchParams.get('port')).toBe('6001');
 		expect(server.streamRequests[0]?.searchParams.get('slot')).toBe('7');
 		expect(session.frame.read(0)).toBe(0x55);
+	});
+
+	it('discards delayed HTTP refresh responses when newer SSE events or higher seq have arrived', async () => {
+		const snap1 = makeSnapshot(0x10);
+		const snap2 = makeSnapshot(0x20);
+		const snap3 = makeSnapshot(0x30);
+		let releaseRefresh!: () => void;
+		let snapshotMode: 'hold-old' | 'older-seq' | 'newer-seq' = 'hold-old';
+
+		const server = await startMockApiServer({
+			onStream: (conn, res) => {
+				res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+				conn.sendEvent({
+					type: 'snapshot',
+					seq: 1,
+					capturedAt: 1000,
+					data: encodeSnapshotBase64(snap1)
+				});
+			},
+			onSnapshot: (_req, _url, res) => {
+				if (snapshotMode === 'hold-old') {
+					releaseRefresh = () => {
+						res.writeHead(200, {
+							'Content-Type': 'application/octet-stream',
+							ETag: '"s-old"',
+							[HEADER_SNAPSHOT_SEQ]: '1',
+							[HEADER_SNAPSHOT_CAPTURED_AT]: '1000'
+						});
+						res.end(Buffer.from(snap1));
+					};
+					return;
+				}
+				const isOlder = snapshotMode === 'older-seq';
+				res.writeHead(200, {
+					'Content-Type': 'application/octet-stream',
+					ETag: isOlder ? '"s-1"' : '"s-3"',
+					[HEADER_SNAPSHOT_SEQ]: isOlder ? '1' : '3',
+					[HEADER_SNAPSHOT_CAPTURED_AT]: isOlder ? '1000' : '3000'
+				});
+				res.end(Buffer.from(isOlder ? snap1 : snap3));
+			}
+		});
+		activeServers.push(server);
+		installRelativeApiFetch(server.baseUrl);
+
+		const session = createDeviceSession({
+			initialHost: '10.0.0.12',
+			initialSlot: '2',
+			serial: null
+		});
+		session.initBrowser();
+		activeSessions.push(session);
+
+		session.connect();
+		await waitFor(() => session.status.kind === 'connected');
+		expect(session.frame.read(0)).toBe(0x10);
+
+		// Start slow HTTP refresh while SSE advances to seq 2
+		session.refreshNow();
+		await waitFor(() => server.snapshotRequests.length === 1);
+		server.streams[0]?.sendEvent({
+			type: 'snapshot',
+			seq: 2,
+			capturedAt: 2000,
+			data: encodeSnapshotBase64(snap2)
+		});
+		await waitFor(() => session.frame.read(0) === 0x20);
+
+		releaseRefresh();
+		await new Promise((r) => setTimeout(r, 40));
+		expect(session.frame.read(0)).toBe(0x20);
+
+		// While paused, older seq is ignored while newer seq is applied
+		session.setPaused(true);
+		snapshotMode = 'older-seq';
+		session.refreshNow();
+		await waitFor(() => server.snapshotRequests.length === 2);
+		await new Promise((r) => setTimeout(r, 40));
+		expect(session.frame.read(0)).toBe(0x20);
+
+		snapshotMode = 'newer-seq';
+		session.refreshNow();
+		await waitFor(() => session.frame.read(0) === 0x30);
+		expect(session.frame.read(0)).toBe(0x30);
+	});
+
+	it('restarts the active network stream when interval or rawLogEnabled changes during connecting', async () => {
+		const server = await startMockApiServer({
+			onStream: (_conn, res) => {
+				res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+			}
+		});
+		activeServers.push(server);
+		installRelativeApiFetch(server.baseUrl);
+
+		const session = createDeviceSession({
+			initialHost: '10.0.0.13',
+			initialSlot: '4',
+			serial: null
+		});
+		session.initBrowser();
+		activeSessions.push(session);
+
+		session.connect();
+		expect(session.status).toEqual({ kind: 'connecting' });
+		await waitFor(() => server.streamRequests.length === 1);
+
+		session.setIntervalMs(100);
+		await waitFor(() => server.streamRequests.length === 2);
+		expect(server.streamRequests[1]?.searchParams.get('interval')).toBe('100');
+
+		session.setRawLogEnabled(true);
+		await waitFor(() => server.streamRequests.length === 3);
+		expect(server.streamRequests[2]?.searchParams.get('raw')).toBe('1');
 	});
 });
 
@@ -581,6 +712,7 @@ describe('DeviceSession serial 1-click connect', () => {
 		} as unknown as Serial;
 
 		const session = createDeviceSession({ initialMode: 'serial', serial });
+		session.initBrowser();
 		activeSessions.push(session);
 
 		session.connect();
@@ -602,6 +734,7 @@ describe('DeviceSession serial 1-click connect', () => {
 		} as unknown as Serial;
 
 		const session = createDeviceSession({ initialMode: 'serial', serial });
+		session.initBrowser();
 		activeSessions.push(session);
 
 		session.connect();
@@ -665,6 +798,7 @@ describe('DeviceSession serial 1-click connect', () => {
 			requestTimeoutMs: 40,
 			serial
 		});
+		session.initBrowser();
 		activeSessions.push(session);
 		await session.refreshPorts();
 
@@ -711,6 +845,7 @@ describe('DeviceSession serial 1-click connect', () => {
 		} as unknown as Serial;
 
 		const session = createDeviceSession({ initialMode: 'serial', serial });
+		session.initBrowser();
 		activeSessions.push(session);
 		await session.refreshPorts();
 		expect(session.ports).toHaveLength(2);
@@ -763,6 +898,7 @@ describe('DeviceSession serial 1-click connect', () => {
 		} as unknown as Serial;
 
 		const session = createDeviceSession({ initialMode: 'serial', serial });
+		session.initBrowser();
 		activeSessions.push(session);
 		await session.refreshPorts();
 		expect(session.ports).toHaveLength(2);

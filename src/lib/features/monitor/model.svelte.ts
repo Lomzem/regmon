@@ -17,9 +17,6 @@ export type MonitorTab = 'registers' | 'watch' | 'log';
 export interface MonitorModelOptions {
 	readonly storage?: Storage | null;
 	readonly serial?: Serial | null;
-	readonly initialUrlSearch?: string;
-	readonly deferBrowserInit?: boolean;
-	readonly apiBaseUrl?: string;
 	readonly debounceMs?: number;
 }
 
@@ -47,11 +44,8 @@ function clampAddress(address: number): number {
 }
 
 export function createMonitorModel(options: MonitorModelOptions = {}): MonitorModel {
-	const deferBrowser = options.deferBrowserInit === true;
-	const loaded = deferBrowser
-		? loadMonitorPreferences(null)
-		: loadMonitorPreferences(options.storage);
-	let writer = createPreferencesWriter(deferBrowser ? null : options.storage, options.debounceMs);
+	const defaults = loadMonitorPreferences(null);
+	let writer = createPreferencesWriter(null, options.debounceMs);
 
 	let selectedAddress = $state(0);
 	const selectedFlags = $state<boolean[]>(
@@ -59,9 +53,9 @@ export function createMonitorModel(options: MonitorModelOptions = {}): MonitorMo
 	);
 	let activeTab = $state<MonitorTab>('registers');
 	let highlightedFieldIndex = $state<number | null>(null);
-	const watched = new SvelteSet<number>(loaded.settings.watches);
+	const watched = new SvelteSet<number>(defaults.settings.watches);
 	let watchedList = $derived(Array.from(watched).sort((left, right) => left - right));
-	let browserInitialized = !deferBrowser;
+	let browserInitialized = false;
 	let disposed = false;
 
 	function currentSettings(config?: DeviceSessionConfig): MonitorSettings {
@@ -76,14 +70,11 @@ export function createMonitorModel(options: MonitorModelOptions = {}): MonitorMo
 	}
 
 	const session = createDeviceSession({
-		initialMode: loaded.settings.transportMode,
-		initialIntervalMs: loaded.settings.intervalMs,
-		initialHost: loaded.settings.host,
-		initialPort: loaded.settings.port,
-		initialSlot: loaded.settings.slot,
-		initialUrlSearch: options.initialUrlSearch,
-		deferBrowserInit: deferBrowser,
-		apiBaseUrl: options.apiBaseUrl,
+		initialMode: defaults.settings.transportMode,
+		initialIntervalMs: defaults.settings.intervalMs,
+		initialHost: defaults.settings.host,
+		initialPort: defaults.settings.port,
+		initialSlot: defaults.settings.slot,
 		serial: options.serial,
 		onConfigCommit: (config) => writer.saveSettingsNow(currentSettings(config))
 	});
@@ -91,9 +82,6 @@ export function createMonitorModel(options: MonitorModelOptions = {}): MonitorMo
 	const registerMap = createRegisterMap({
 		onPersist: (rdl) => writer.saveRdl(rdl)
 	});
-	if (loaded.rdl !== null) {
-		registerMap.restore(loaded.rdl);
-	}
 
 	function initBrowser(): void {
 		if (disposed || browserInitialized) return;

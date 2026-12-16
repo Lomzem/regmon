@@ -328,12 +328,14 @@ interface TcpConnection {
 	readonly decoder: OgpFrameDecoder;
 	readonly pendingWrites: Uint8Array[];
 	handshakeComplete: boolean;
+	strategy: AcquisitionStrategy;
 }
 
 interface DumpMode {
 	readonly kind: 'dump';
 	readonly assembler: RegisterDumpAssembler;
 	acknowledged: boolean;
+	sawValidDumpRow: boolean;
 	completedBytes: RegisterSnapshot | null;
 	printFrameCount: number;
 	raw: string;
@@ -364,6 +366,7 @@ interface ActiveOp {
 	readonly resolve: (result: Either.Either<OgpSnapshotResult, OgpError>) => void;
 	readonly includeRaw: boolean;
 	mode: ActiveMode;
+	retriedWarmWrite: boolean;
 	timer: ReturnType<typeof setTimeout> | null;
 	settled: boolean;
 }
@@ -373,6 +376,7 @@ function createDumpMode(): DumpMode {
 		kind: 'dump',
 		assembler: new RegisterDumpAssembler(),
 		acknowledged: false,
+		sawValidDumpRow: false,
 		completedBytes: null,
 		printFrameCount: 0,
 		raw: '',
@@ -456,7 +460,6 @@ export class OgpTargetClient {
 	private regReadFrames: readonly Uint8Array[] | null = null;
 	private conn: TcpConnection | null = null;
 	private generation = 0;
-	private strategy: AcquisitionStrategy = 'unknown';
 	private activeOp: ActiveOp | null = null;
 
 	constructor(config: OgpTargetClientConfig) {
@@ -489,12 +492,13 @@ export class OgpTargetClient {
 
 		const includeRaw = options.includeRaw ?? false;
 		const useCachedRegRead =
-			this.conn !== null && this.conn.handshakeComplete && this.strategy === 'reg-read';
+			this.conn !== null && this.conn.handshakeComplete && this.conn.strategy === 'reg-read';
 
 		const op: ActiveOp = {
 			resolve: resolveOp,
 			includeRaw,
 			mode: useCachedRegRead ? createRegReadMode(includeRaw) : createDumpMode(),
+			retriedWarmWrite: false,
 			timer: null,
 			settled: false
 		};
@@ -529,15 +533,28 @@ export class OgpTargetClient {
 
 	private startOperationOnConnection(conn: TcpConnection, op: ActiveOp): void {
 		if (op.mode.kind === 'reconnecting-reg-read') {
-			this.strategy = 'reg-read';
+			conn.strategy = 'reg-read';
 			op.mode = createRegReadMode(op.includeRaw);
 		}
 		if (op.mode.kind === 'reg-read') {
-			this.pumpRegReadWindow(conn, op, op.mode);
+			this.pumpRegReadBatch(conn, op, op.mode);
 			return;
 		}
 		if (this.writeBytes(conn, this.dumpCommandFrame)) return;
+		if (!op.retriedWarmWrite) {
+			op.retriedWarmWrite = true;
+			this.destroyConnection();
+			this.connectAndHandshake();
+			return;
+		}
 		this.destroyConnection();
+		this.failActive(protocolError('connection closed before sending dump command'));
+	}
+
+	private reconnectForRegRead(op: ActiveOp): void {
+		this.destroyConnection();
+		op.mode = { kind: 'reconnecting-reg-read' };
+		this.resetOpTimer(op, this.config.timeoutMs);
 		this.connectAndHandshake();
 	}
 
@@ -553,10 +570,7 @@ export class OgpTargetClient {
 
 		if (op.mode.kind === 'draining-ack') {
 			this.trace('unsupported fpgara ACK drain elapsed; reconnecting for reg-read');
-			this.destroyConnection();
-			op.mode = { kind: 'reconnecting-reg-read' };
-			this.resetOpTimer(op, this.config.timeoutMs);
-			this.connectAndHandshake();
+			this.reconnectForRegRead(op);
 			return;
 		}
 
@@ -589,7 +603,8 @@ export class OgpTargetClient {
 			socket: null,
 			decoder: new OgpFrameDecoder(),
 			pendingWrites: [],
-			handshakeComplete: false
+			handshakeComplete: false,
+			strategy: 'unknown'
 		};
 		this.conn = conn;
 
@@ -666,6 +681,11 @@ export class OgpTargetClient {
 			this.failActive(protocolError('connection closed before handshake completed'));
 			return;
 		}
+		if (this.activeOp.mode.kind === 'draining-ack') {
+			this.trace('socket closed during unsupported fpgara ACK drain; reconnecting for reg-read');
+			this.reconnectForRegRead(this.activeOp);
+			return;
+		}
 		if (
 			this.activeOp.mode.kind === 'dump' &&
 			(this.activeOp.mode.acknowledged || this.activeOp.mode.assembler.receivedRowCount() > 0)
@@ -697,27 +717,26 @@ export class OgpTargetClient {
 
 		for (const message of decoded.right) {
 			if (this.conn !== conn) return;
-			this.dispatchMessage(conn, message);
+			if (this.dispatchMessage(conn, message)) break;
 		}
 	}
 
-	private dispatchMessage(conn: TcpConnection, message: OgpMessage): void {
+	private dispatchMessage(conn: TcpConnection, message: OgpMessage): boolean {
 		this.traceFrame(message);
 		if (!conn.handshakeComplete) {
-			this.handleHandshakeMessage(conn, message);
-			return;
+			return this.handleHandshakeMessage(conn, message);
 		}
 		if (isAdmissionResponse(message)) {
-			this.handleRevocationMessage(message);
-			return;
+			return this.handleRevocationMessage(message);
 		}
 		if (this.activeOp && message.source === this.cardSource) {
-			this.handleCardMessage(conn, this.activeOp, message);
+			return this.handleCardMessage(conn, this.activeOp, message);
 		}
+		return false;
 	}
 
-	private handleHandshakeMessage(conn: TcpConnection, message: OgpMessage): void {
-		if (!isAdmissionResponse(message)) return;
+	private handleHandshakeMessage(conn: TcpConnection, message: OgpMessage): boolean {
+		if (!isAdmissionResponse(message)) return false;
 		const valid = validateHandshakePayload(message.payload, false);
 		if (Either.isLeft(valid)) {
 			this.trace(
@@ -725,35 +744,36 @@ export class OgpTargetClient {
 			);
 			this.destroyConnection();
 			this.failActive(valid.left);
-			return;
+			return true;
 		}
 		conn.handshakeComplete = true;
 		this.trace(
 			`handshake ok gen=${conn.generation} slot=${this.config.slot} force=${String(this.config.force)}`
 		);
-		if (!this.activeOp) return;
+		if (!this.activeOp) return false;
 		this.startOperationOnConnection(conn, this.activeOp);
+		return true;
 	}
 
-	private handleRevocationMessage(message: OgpMessage): void {
+	private handleRevocationMessage(message: OgpMessage): boolean {
 		const valid = validateHandshakePayload(message.payload, true);
-		if (Either.isRight(valid)) return;
+		if (Either.isRight(valid)) return false;
 		this.destroyConnection();
 		this.failActive(valid.left);
+		return true;
 	}
 
-	private handleCardMessage(conn: TcpConnection, op: ActiveOp, message: OgpMessage): void {
+	private handleCardMessage(conn: TcpConnection, op: ActiveOp, message: OgpMessage): boolean {
 		if (op.mode.kind === 'dump') {
-			this.handleDumpCardMessage(conn, op, op.mode, message);
-			return;
+			return this.handleDumpCardMessage(conn, op, op.mode, message);
 		}
 		if (op.mode.kind === 'draining-ack') {
-			this.handleDrainingAckMessage(conn, op, message);
-			return;
+			return this.handleDrainingAckMessage(conn, op, message);
 		}
 		if (op.mode.kind === 'reg-read') {
-			this.handleRegReadCardMessage(conn, op, op.mode, message);
+			return this.handleRegReadCardMessage(conn, op, op.mode, message);
 		}
+		return false;
 	}
 
 	private handleDumpCardMessage(
@@ -761,31 +781,41 @@ export class OgpTargetClient {
 		op: ActiveOp,
 		mode: DumpMode,
 		message: OgpMessage
-	): void {
+	): boolean {
 		if (message.kind === OGP_KIND_COMMAND_ACK) {
-			this.handleDumpAck(op, mode, message.payload);
-			return;
+			return this.handleDumpAck(conn, op, mode, message.payload);
 		}
 		if (message.kind === OGP_KIND_PRINT) {
-			this.handleDumpPrint(conn, op, mode, message.payload);
+			return this.handleDumpPrint(conn, op, mode, message.payload);
 		}
+		return false;
 	}
 
-	private handleDumpAck(op: ActiveOp, mode: DumpMode, payload: Uint8Array): void {
+	private handleDumpAck(
+		conn: TcpConnection,
+		op: ActiveOp,
+		mode: DumpMode,
+		payload: Uint8Array
+	): boolean {
 		const ack = parseAckPayload(payload);
 		if (Either.isLeft(ack)) {
 			this.destroyConnection();
 			this.failActive(ack.left);
-			return;
+			return true;
 		}
 		const firstAck = !mode.acknowledged;
 		mode.acknowledged = true;
 		if (mode.completedBytes !== null) {
-			this.strategy = 'fpgara';
-			this.succeedActive({ bytes: mode.completedBytes, raw: mode.raw }, mode.printFrameCount);
-			return;
+			conn.strategy = 'fpgara';
+			this.succeedActive(
+				{ bytes: mode.completedBytes, raw: mode.raw },
+				mode.printFrameCount,
+				conn.strategy
+			);
+			return true;
 		}
 		if (firstAck) this.resetOpTimer(op, this.config.timeoutMs);
+		return false;
 	}
 
 	private handleDumpPrint(
@@ -793,17 +823,16 @@ export class OgpTargetClient {
 		op: ActiveOp,
 		mode: DumpMode,
 		payload: Uint8Array
-	): void {
+	): boolean {
 		const decoded = decodePrintPayload(payload);
 		if (Either.isLeft(decoded)) {
 			this.destroyConnection();
 			this.failActive(decoded.left);
-			return;
+			return true;
 		}
 
 		if (isUnsupportedFpgaraPrint(decoded.right)) {
-			this.handleUnsupportedFpgara(conn, op, mode);
-			return;
+			return this.handleUnsupportedFpgara(conn, op, mode);
 		}
 
 		const hasNewline = decoded.right.endsWith('\n');
@@ -812,69 +841,83 @@ export class OgpTargetClient {
 		if (mode.rawBytes + chunkBytes > OGP_MAX_RAW_BYTES) {
 			this.destroyConnection();
 			this.failActive(protocolError('printed output exceeds 65536-byte limit'));
-			return;
+			return true;
 		}
 
 		mode.printFrameCount += 1;
 		mode.rawBytes += chunkBytes;
 		mode.raw += normalized;
 		const snapshots = mode.assembler.push(normalized);
+		if (snapshots.length > 0 || mode.assembler.hasParsedRow()) {
+			mode.sawValidDumpRow = true;
+		}
 		if (snapshots.length > 0) {
 			mode.completedBytes = snapshots[snapshots.length - 1];
 		}
 		if (mode.acknowledged && mode.completedBytes !== null) {
-			this.strategy = 'fpgara';
-			this.succeedActive({ bytes: mode.completedBytes, raw: mode.raw }, mode.printFrameCount);
+			conn.strategy = 'fpgara';
+			this.succeedActive(
+				{ bytes: mode.completedBytes, raw: mode.raw },
+				mode.printFrameCount,
+				conn.strategy
+			);
+			return true;
 		}
+		return false;
 	}
 
-	private handleUnsupportedFpgara(conn: TcpConnection, op: ActiveOp, mode: DumpMode): void {
-		if (mode.assembler.receivedRowCount() > 0) {
+	private handleUnsupportedFpgara(conn: TcpConnection, op: ActiveOp, mode: DumpMode): boolean {
+		if (mode.sawValidDumpRow) {
 			this.destroyConnection();
 			this.failActive(protocolError('contradictory command rejection after register rows'));
-			return;
+			return true;
 		}
 		if (mode.acknowledged) {
 			this.trace('unsupported fpgara detected after ACK; switching to reg-read immediately');
 			this.beginRegReadSweep(conn, op);
-			return;
+			return true;
 		}
 		this.trace('unsupported fpgara detected before ACK; draining command ACK');
 		op.mode = { kind: 'draining-ack' };
 		this.resetOpTimer(op, UNSUPPORTED_ACK_DRAIN_MS);
+		return false;
 	}
 
-	private handleDrainingAckMessage(conn: TcpConnection, op: ActiveOp, message: OgpMessage): void {
-		if (message.kind !== OGP_KIND_COMMAND_ACK) return;
+	private handleDrainingAckMessage(
+		conn: TcpConnection,
+		op: ActiveOp,
+		message: OgpMessage
+	): boolean {
+		if (message.kind !== OGP_KIND_COMMAND_ACK) return false;
 		const ack = parseAckPayload(message.payload);
 		if (Either.isLeft(ack)) {
 			this.destroyConnection();
 			this.failActive(ack.left);
-			return;
+			return true;
 		}
 		this.trace('received fpgara ACK during drain; starting reg-read on warm connection');
 		this.beginRegReadSweep(conn, op);
+		return true;
 	}
 
 	private beginRegReadSweep(conn: TcpConnection, op: ActiveOp): void {
-		this.strategy = 'reg-read';
+		conn.strategy = 'reg-read';
 		const regMode = createRegReadMode(op.includeRaw);
 		op.mode = regMode;
 		this.resetOpTimer(op, this.config.timeoutMs);
-		this.pumpRegReadWindow(conn, op, regMode);
+		this.pumpRegReadBatch(conn, op, regMode);
 	}
 
-	private pumpRegReadWindow(conn: TcpConnection, op: ActiveOp, mode: RegReadMode): void {
+	private pumpRegReadBatch(conn: TcpConnection, op: ActiveOp, mode: RegReadMode): boolean {
+		if (mode.inFlightPrints.size > 0 || mode.outstandingAcks > 0) return false;
+		if (mode.nextToSend >= REGISTER_COUNT) return false;
+
 		const frames = this.getRegReadFrames();
-		while (
-			mode.nextToSend < REGISTER_COUNT &&
-			Math.max(mode.inFlightPrints.size, mode.outstandingAcks) < this.regReadConcurrency
-		) {
+		const batchSize = Math.min(this.regReadConcurrency, REGISTER_COUNT - mode.nextToSend);
+		for (let step = 0; step < batchSize; step += 1) {
 			const addr = mode.nextToSend;
 			if (!this.writeBytes(conn, frames[addr])) {
-				this.destroyConnection();
-				this.failActive(protocolError('connection closed during register read'));
-				return;
+				return this.handleRegReadWriteFailure(op, addr);
 			}
 			mode.inFlightPrints.add(addr);
 			mode.outstandingAcks += 1;
@@ -883,6 +926,18 @@ export class OgpTargetClient {
 		if (op.mode === mode) {
 			this.resetOpTimer(op, this.config.timeoutMs);
 		}
+		return true;
+	}
+
+	private handleRegReadWriteFailure(op: ActiveOp, addr: number): boolean {
+		if (addr === 0 && !op.retriedWarmWrite) {
+			op.retriedWarmWrite = true;
+			this.reconnectForRegRead(op);
+			return true;
+		}
+		this.destroyConnection();
+		this.failActive(protocolError('connection closed during register read'));
+		return true;
 	}
 
 	private handleRegReadCardMessage(
@@ -890,14 +945,14 @@ export class OgpTargetClient {
 		op: ActiveOp,
 		mode: RegReadMode,
 		message: OgpMessage
-	): void {
+	): boolean {
 		if (message.kind === OGP_KIND_COMMAND_ACK) {
-			this.handleRegReadAck(conn, op, mode, message.payload);
-			return;
+			return this.handleRegReadAck(conn, op, mode, message.payload);
 		}
 		if (message.kind === OGP_KIND_PRINT) {
-			this.handleRegReadPrint(conn, op, mode, message.payload);
+			return this.handleRegReadPrint(conn, op, mode, message.payload);
 		}
+		return false;
 	}
 
 	private handleRegReadAck(
@@ -905,20 +960,20 @@ export class OgpTargetClient {
 		op: ActiveOp,
 		mode: RegReadMode,
 		payload: Uint8Array
-	): void {
+	): boolean {
 		const ack = parseAckPayload(payload);
 		if (Either.isLeft(ack)) {
 			this.destroyConnection();
 			this.failActive(ack.left);
-			return;
+			return true;
 		}
 		if (mode.outstandingAcks <= 0) {
 			this.destroyConnection();
 			this.failActive(protocolError('unexpected command acknowledgement'));
-			return;
+			return true;
 		}
 		mode.outstandingAcks -= 1;
-		this.advanceRegRead(conn, op, mode);
+		return this.advanceRegRead(conn, op, mode);
 	}
 
 	private handleRegReadPrint(
@@ -926,15 +981,23 @@ export class OgpTargetClient {
 		op: ActiveOp,
 		mode: RegReadMode,
 		payload: Uint8Array
-	): void {
+	): boolean {
 		const decoded = decodePrintPayload(payload);
 		if (Either.isLeft(decoded)) {
 			this.destroyConnection();
 			this.failActive(decoded.left);
-			return;
+			return true;
 		}
 		const parsed = parseRegReadPrint(decoded.right);
-		if (parsed === null || !mode.inFlightPrints.has(parsed.address)) return;
+		if (parsed === null) {
+			if (decoded.right.trim().startsWith('Register ')) {
+				this.destroyConnection();
+				this.failActive(protocolError('malformed register read output'));
+				return true;
+			}
+			return false;
+		}
+		if (!mode.inFlightPrints.has(parsed.address)) return false;
 
 		mode.bytes[parsed.address] = parsed.value;
 		if (mode.rawLines !== null) {
@@ -942,20 +1005,20 @@ export class OgpTargetClient {
 		}
 		mode.inFlightPrints.delete(parsed.address);
 		mode.printFrameCount += 1;
-		this.advanceRegRead(conn, op, mode);
+		return this.advanceRegRead(conn, op, mode);
 	}
 
-	private advanceRegRead(conn: TcpConnection, op: ActiveOp, mode: RegReadMode): void {
+	private advanceRegRead(conn: TcpConnection, op: ActiveOp, mode: RegReadMode): boolean {
 		if (
 			mode.nextToSend === REGISTER_COUNT &&
 			mode.inFlightPrints.size === 0 &&
 			mode.outstandingAcks === 0
 		) {
 			const raw = mode.rawLines !== null ? `${mode.rawLines.join('\n')}\n` : '';
-			this.succeedActive({ bytes: mode.bytes, raw }, mode.printFrameCount);
-			return;
+			this.succeedActive({ bytes: mode.bytes, raw }, mode.printFrameCount, conn.strategy);
+			return true;
 		}
-		this.pumpRegReadWindow(conn, op, mode);
+		return this.pumpRegReadBatch(conn, op, mode);
 	}
 
 	private writeBytes(conn: TcpConnection, bytes: Uint8Array): boolean {
@@ -992,7 +1055,6 @@ export class OgpTargetClient {
 	private destroyConnection(): void {
 		const conn = this.conn;
 		this.conn = null;
-		this.strategy = 'unknown';
 		if (!conn) return;
 		const socket = conn.socket;
 		conn.socket = null;
@@ -1006,16 +1068,20 @@ export class OgpTargetClient {
 			clearTimeout(op.timer);
 			op.timer = null;
 		}
-		op.resolve(result);
+		queueMicrotask(() => {
+			op.resolve(result);
+		});
 	}
 
-	private succeedActive(result: OgpSnapshotResult, frames: number): void {
+	private succeedActive(
+		result: OgpSnapshotResult,
+		frames: number,
+		strategy: AcquisitionStrategy
+	): void {
 		const op = this.activeOp;
 		if (!op) return;
 		this.activeOp = null;
-		this.trace(
-			`snapshot ok strategy=${this.strategy} frames=${frames} rawBytes=${result.raw.length}`
-		);
+		this.trace(`snapshot ok strategy=${strategy} frames=${frames} rawBytes=${result.raw.length}`);
 		this.settleOp(op, Either.right(result));
 	}
 
