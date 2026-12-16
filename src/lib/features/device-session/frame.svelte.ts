@@ -28,15 +28,6 @@ export class FrameStore {
 		return this.changed[address];
 	}
 
-	snapshotBytes(): Uint8Array | null {
-		if (!this.hasData) return null;
-		const bytes = new Uint8Array(REGISTER_COUNT);
-		for (let index = 0; index < REGISTER_COUNT; index += 1) {
-			bytes[index] = this.values[index] & 0xff;
-		}
-		return bytes;
-	}
-
 	commit(next: Uint8Array, capturedAt: number = Date.now()): void {
 		if (next.length < REGISTER_COUNT) return;
 		if (!this.hasData) {

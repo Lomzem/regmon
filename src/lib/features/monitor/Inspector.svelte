@@ -319,7 +319,7 @@
 							{/if}
 							{#if field.encode}
 								<dl class="grid grid-cols-2 gap-x-2 gap-y-0.5 font-mono">
-									{#each field.encode.entries as item (item.value)}
+									{#each field.encode.entries as item (item.name)}
 										<dt class="tabular-nums">{formatFieldValue(item.value, field.width)}</dt>
 										<dd class="truncate text-foreground">{item.name}</dd>
 									{/each}

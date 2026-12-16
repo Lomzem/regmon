@@ -1,7 +1,6 @@
 export const REGISTER_COUNT = 256 as const;
 export const REGISTER_ROW_COUNT = 16 as const;
 export const REGISTER_COLUMN_COUNT = 16 as const;
-export const SNAPSHOT_HEX_LENGTH = REGISTER_COUNT * 2;
 
 export type RegisterSnapshot = Uint8Array;
 

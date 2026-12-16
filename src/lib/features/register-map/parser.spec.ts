@@ -230,6 +230,21 @@ addrmap root {
 		expect(Either.isLeft(noMap)).toBe(true);
 	});
 
+	it('rejects duplicate numeric enum values inside an enum block', () => {
+		const source = `addrmap map {
+  enum dup_e {
+    FIRST = 2'd1;
+    SECOND = 2'h1;
+  };
+  reg { field { encode = dup_e; } MODE[1:0]; } CTRL @ 0x00;
+};`;
+		const result = Effect.runSync(Effect.either(parseRdl(source)));
+		expect(Either.isLeft(result)).toBe(true);
+		if (Either.isLeft(result)) {
+			expect(result.left).toMatchObject({ _tag: 'ParseError', line: 4 });
+		}
+	});
+
 	it.each(['0x10GG', '12junk', '0b102', "8'b102", "8'q12", "1'b11", "1'hFF", "4'd16", "0'b0"])(
 		'rejects malformed or out-of-width numeric literal %s',
 		(literal) => {

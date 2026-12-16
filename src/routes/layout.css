@@ -187,6 +187,7 @@
 }
 
 @utility animate-reg-flash {
+	position: relative;
 	background-color: color-mix(in oklch, var(--warning) 12%, transparent);
 	border-color: color-mix(in oklch, var(--warning) 40%, transparent);
 

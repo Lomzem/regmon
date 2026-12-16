@@ -97,7 +97,8 @@ export const BridgeErrorMessageSchema = Schema.Struct({
 	type: Schema.Literal('error'),
 	id: Schema.optional(NonEmptyString),
 	code: BridgeErrorCodeSchema,
-	message: NonEmptyString
+	message: NonEmptyString,
+	detail: Schema.optional(NonEmptyString)
 });
 
 export type BridgeErrorMessage = Schema.Schema.Type<typeof BridgeErrorMessageSchema>;
@@ -152,24 +153,4 @@ export function encodeBridgeClientMessage(message: BridgeClientMessage): string 
 
 export function encodeBridgeServerMessage(message: BridgeServerMessage): string {
 	return JSON.stringify(message);
-}
-
-export function parseBridgeUrl(raw: string): Effect.Effect<string, BridgeWireError> {
-	return Effect.try({
-		try: () => {
-			const trimmed = raw.trim();
-			if (trimmed.length === 0) throw new Error('Bridge URL must not be empty');
-			const parsed = new URL(trimmed);
-			if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
-				throw new Error('Bridge URL must use ws:// or wss://');
-			}
-			if (parsed.hostname.length === 0) throw new Error('Bridge URL must include a host');
-			return trimmed;
-		},
-		catch: (cause) =>
-			new BridgeWireError({
-				message: cause instanceof Error ? cause.message : 'Invalid bridge URL',
-				cause
-			})
-	});
 }

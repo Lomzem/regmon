@@ -126,6 +126,7 @@ export class DeviceSession {
 	private readonly requestTimeoutMs: number;
 	private readonly onConfigCommit?: (config: DeviceSessionConfig) => void;
 	private activeTransport: ActiveTransport | null = null;
+	private activeSerialPort: SerialPort | null = null;
 	private connectionFiber: Fiber.RuntimeFiber<void, never> | undefined;
 	private pollFiber: Fiber.RuntimeFiber<void, never> | undefined;
 	private pollTimer: ReturnType<typeof setTimeout> | undefined;
@@ -224,6 +225,7 @@ export class DeviceSession {
 	selectPort(index: number): void {
 		if (this.disposed || this.connected || this.status.kind === 'connecting') return;
 		this.selectedPortIndex = index >= 0 && index < this.ports.length ? index : -1;
+		this.activeSerialPort = null;
 	}
 
 	async refreshPorts(): Promise<void> {
@@ -247,7 +249,10 @@ export class DeviceSession {
 		}
 		await this.refreshPorts();
 		const index = this.ports.findIndex((entry) => entry.port === exit.value);
-		if (index >= 0) this.selectedPortIndex = index;
+		if (index >= 0) {
+			this.selectedPortIndex = index;
+			this.activeSerialPort = null;
+		}
 	}
 
 	connect(): void {
@@ -287,6 +292,7 @@ export class DeviceSession {
 		this.clearPollTimer();
 		this.refreshQueued = false;
 		this.activeTransport = null;
+		this.activeSerialPort = null;
 		this.connected = false;
 		this.connectedTarget = null;
 		this.status = { kind: 'idle' };
@@ -309,14 +315,23 @@ export class DeviceSession {
 	}
 
 	private applyPortList(found: readonly SerialPort[]): void {
-		const currentPort = this.ports[this.selectedPortIndex]?.port ?? null;
+		const trackedPort =
+			this.activeTransport?.kind === 'serial'
+				? this.activeTransport.connection.port
+				: this.activeSerialPort;
+		const currentPort = trackedPort ?? this.ports[this.selectedPortIndex]?.port ?? null;
 		this.ports = found.map((port, index) => ({
 			port,
 			info: port.getInfo(),
 			label: formatSerialPortLabel(port.getInfo(), index)
 		}));
 		const matched = currentPort ? found.indexOf(currentPort) : -1;
-		this.selectedPortIndex = matched >= 0 ? matched : found.length > 0 ? 0 : -1;
+		if (trackedPort !== null && matched === -1) {
+			this.selectedPortIndex = -1;
+			this.activeSerialPort = null;
+		} else {
+			this.selectedPortIndex = matched >= 0 ? matched : found.length > 0 ? 0 : -1;
+		}
 
 		if (
 			this.activeTransport?.kind === 'serial' &&
@@ -442,6 +457,7 @@ export class DeviceSession {
 		target: BridgeTarget | null
 	): void {
 		this.activeTransport = transport;
+		this.activeSerialPort = transport.kind === 'serial' ? transport.connection.port : null;
 		this.connected = true;
 		this.connectedTarget = target;
 		this.status = { kind: 'waiting' };

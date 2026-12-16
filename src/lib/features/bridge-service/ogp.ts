@@ -17,6 +17,7 @@ export const OGP_KIND_PRINT = 0x00;
 const OGP_COMMAND_TEXT = 'fpgara';
 const OGP_MAX_SLOT = 45;
 const OGP_MAX_COMMAND_BYTES = 259;
+const OGP_MAX_RAW_BYTES = 65_536;
 const EMPTY_BYTES = new Uint8Array(0);
 const UTF8_ENCODER = new TextEncoder();
 const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
@@ -25,6 +26,7 @@ const DNS_ERROR_CODES = new Set(['ENOTFOUND', 'EAI_AGAIN', 'EAI_NONAME', 'EAI_NO
 export class OgpError extends Data.TaggedError('OgpError')<{
 	readonly code: BridgeErrorCode;
 	readonly message: string;
+	readonly detail?: string;
 }> {}
 
 export interface OgpMessage {
@@ -279,6 +281,7 @@ interface QueuedSnapshot {
 	acknowledged: boolean;
 	completedBytes: RegisterSnapshot | null;
 	raw: string;
+	rawBytes: number;
 	settled: boolean;
 }
 
@@ -340,6 +343,7 @@ export class OgpSession {
 			acknowledged: false,
 			completedBytes: null,
 			raw: '',
+			rawBytes: 0,
 			settled: false
 		};
 
@@ -420,7 +424,8 @@ export class OgpSession {
 		this.failActive(
 			new OgpError({
 				code: 'incomplete',
-				message: formatIncompleteMessage(request.assembler, 'incomplete register dump')
+				message: formatIncompleteMessage(request.assembler, 'incomplete register dump'),
+				detail: `${request.assembler.receivedRowCount()}/16`
 			})
 		);
 	}
@@ -502,7 +507,8 @@ export class OgpSession {
 					message: formatIncompleteMessage(
 						this.active.assembler,
 						'connection closed before register dump completed'
-					)
+					),
+					detail: `${this.active.assembler.receivedRowCount()}/16`
 				})
 			);
 			return;
@@ -592,6 +598,13 @@ export class OgpSession {
 			this.failActive(text.left);
 			return;
 		}
+		const chunkBytes = Math.max(0, payload.length - 1);
+		if (request.rawBytes + chunkBytes > OGP_MAX_RAW_BYTES) {
+			this.destroyConnection();
+			this.failActive(protocolError('printed output exceeds 65536-byte limit'));
+			return;
+		}
+		request.rawBytes += chunkBytes;
 		request.raw += text.right;
 		const snapshots = request.assembler.push(text.right);
 		if (snapshots.length > 0) {

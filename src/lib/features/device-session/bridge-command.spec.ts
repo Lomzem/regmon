@@ -75,12 +75,32 @@ describe('normalizeBridgeWsUrl', () => {
 });
 
 describe('buildBridgeCommand', () => {
-	it('builds the exact curl + bun invocation from root and subpath base URLs', () => {
+	it('builds the exact curl + bun invocation from root, subpath, and no-trailing-slash URLs', () => {
 		expect(buildBridgeCommand('192.0.2.5', '4', 'https://lomzem.github.io/regmon/')).toBe(
+			'curl -fsSLo regmon-bridge.js https://lomzem.github.io/regmon/bridge.js && bun regmon-bridge.js --host 192.0.2.5 --slot 4'
+		);
+		expect(buildBridgeCommand('192.0.2.5', '4', 'https://lomzem.github.io/regmon')).toBe(
+			'curl -fsSLo regmon-bridge.js https://lomzem.github.io/regmon/bridge.js && bun regmon-bridge.js --host 192.0.2.5 --slot 4'
+		);
+		expect(buildBridgeCommand('192.0.2.5', '4', 'https://lomzem.github.io', '/regmon')).toBe(
 			'curl -fsSLo regmon-bridge.js https://lomzem.github.io/regmon/bridge.js && bun regmon-bridge.js --host 192.0.2.5 --slot 4'
 		);
 		expect(buildBridgeCommand('  frame.local ', ' 20 ', 'http://localhost:5173/')).toBe(
 			'curl -fsSLo regmon-bridge.js http://localhost:5173/bridge.js && bun regmon-bridge.js --host frame.local --slot 20'
+		);
+		expect(buildBridgeCommand('192.0.2.5', '4', 'http://127.0.0.1:4173/')).toBe(
+			'curl -fsSLo regmon-bridge.js http://127.0.0.1:4173/bridge.js && bun regmon-bridge.js --host 192.0.2.5 --slot 4'
+		);
+	});
+
+	it('appends --allow-origin for non-default fork or custom origins', () => {
+		expect(
+			buildBridgeCommand('192.0.2.5', '4', 'https://fork-user.github.io/regmon', '/regmon')
+		).toBe(
+			'curl -fsSLo regmon-bridge.js https://fork-user.github.io/regmon/bridge.js && bun regmon-bridge.js --host 192.0.2.5 --slot 4 --allow-origin https://fork-user.github.io'
+		);
+		expect(buildBridgeCommand('192.0.2.5', '4', 'https://console.lab.example/')).toBe(
+			'curl -fsSLo regmon-bridge.js https://console.lab.example/bridge.js && bun regmon-bridge.js --host 192.0.2.5 --slot 4 --allow-origin https://console.lab.example'
 		);
 	});
 

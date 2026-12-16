@@ -76,14 +76,19 @@
 		};
 	}
 
+	export function focusCell(address: number): void {
+		cellRefs[address]?.focus();
+	}
+
 	function handleGridKeydown(event: KeyboardEvent): void {
 		const current = model.selectedAddress;
-		if (event.key === 'p' || event.key === 'P') {
+		const hasModifier = event.ctrlKey || event.metaKey || event.altKey;
+		if ((event.key === 'p' || event.key === 'P') && !hasModifier) {
 			event.preventDefault();
 			model.toggleWatch(current);
 			return;
 		}
-		if ((event.key === 'c' || event.key === 'C') && !event.ctrlKey && !event.metaKey) {
+		if ((event.key === 'c' || event.key === 'C') && !hasModifier) {
 			event.preventDefault();
 			const value = model.session.frame.read(current);
 			const text = value !== null ? `0x${formatHexByte(value)}` : formatHexAddress(current);

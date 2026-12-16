@@ -29,7 +29,7 @@ const ROOT_DIR = resolve(process.cwd());
 const BRIDGE_SCRIPT = join(ROOT_DIR, 'scripts', 'bridge.ts');
 const FPGARA_FIXTURE_TEXT = readFileSync(join(ROOT_DIR, 'examples', 'fpgara_output.txt'), 'utf8');
 const FPGARA_EXPECTED_HEX = bytesToHex(new RegisterDumpAssembler().push(FPGARA_FIXTURE_TEXT)[0]);
-const PARTIAL_DUMP_TEXT = FPGARA_FIXTURE_TEXT.split('\n').slice(0, 10).join('\n') + '\n';
+const PARTIAL_DUMP_TEXT = FPGARA_FIXTURE_TEXT.split('\n').slice(0, 12).join('\n') + '\n';
 
 interface NodeWebSocketInit {
 	readonly headers?: Record<string, string>;
@@ -455,10 +455,12 @@ describe('bridge-service WebSocket v2 + persistent OGP TCP', () => {
 		expect(mock.openSocketCount()).toBe(0);
 	});
 
-	it('completes immediately for ACK before/after print, split/joined chunks, wrong-source frames, and --no-force', async () => {
+	it('completes immediately for ACK before/after print, split/joined chunks, excludes wrong-source output, and honors --no-force', async () => {
 		const mock = await createMockOgpServer((ctx) => {
 			if (ctx.commandIndex === 1) {
-				ctx.sendRawBytes(printFrame(7, '00: ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff\n'));
+				ctx.sendRawBytes(
+					printFrame(7, 'FOREIGN_SLOT_NOISE\n00: ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff\n')
+				);
 				const joined = new Uint8Array([
 					...ackFrame(ctx.slot, 0),
 					...printFrame(ctx.slot, FPGARA_FIXTURE_TEXT)
@@ -468,8 +470,14 @@ describe('bridge-service WebSocket v2 + persistent OGP TCP', () => {
 				ctx.sendRawBytes(joined.slice(19));
 				return;
 			}
-			ctx.sendRawBytes(printFrame(ctx.slot, FPGARA_FIXTURE_TEXT));
-			ctx.sendRawBytes(ackFrame(ctx.slot, 0));
+			if (ctx.commandIndex === 2) {
+				ctx.sendRawBytes(printFrame(ctx.slot, FPGARA_FIXTURE_TEXT));
+				ctx.sendRawBytes(ackFrame(ctx.slot, 0));
+				return;
+			}
+			// Command 3: ONLY foreign slot 7 sends full dump + ACK -> must time out
+			ctx.sendRawBytes(printFrame(7, FPGARA_FIXTURE_TEXT));
+			ctx.sendRawBytes(ackFrame(7, 0));
 		});
 
 		const bridge = await startBridgeProcess([
@@ -483,7 +491,7 @@ describe('bridge-service WebSocket v2 + persistent OGP TCP', () => {
 			'0',
 			'--no-force',
 			'--timeout',
-			'2000'
+			'200'
 		]);
 
 		const client = await openSocket(bridge.url);
@@ -497,15 +505,38 @@ describe('bridge-service WebSocket v2 + persistent OGP TCP', () => {
 			if (frame.type === 'snapshot') {
 				expect(frame.id).toBe(id);
 				expect(frame.bytes).toBe(FPGARA_EXPECTED_HEX);
+				expect(frame.raw).not.toContain('FOREIGN_SLOT_NOISE');
 			}
 		}
 		expect(Date.now() - startedAt).toBeLessThan(1_000);
 		expect(mock.connectionCount()).toBe(1);
 		expect(Array.from(mock.handshakes[0])).toEqual([0, 0xff, 3, 2, 0, 0]);
+
+		client.ws.send(
+			encodeBridgeClientMessage({
+				v: BRIDGE_PROTOCOL_VERSION,
+				type: 'snapshot',
+				id: 'foreign-only'
+			})
+		);
+		const foreignErr = await client.nextFrame();
+		expect(foreignErr.type).toBe('error');
+		if (foreignErr.type === 'error') {
+			expect(foreignErr.id).toBe('foreign-only');
+			expect(foreignErr.code).toBe('timeout');
+		}
 	});
 
-	it('tears down TCP socket and reconnects cleanly after NACK, protocol error, revocation, timeout, incomplete, and cancel', async () => {
-		type FailureMode = 'nack' | 'bad-utf8' | 'revoked' | 'timeout' | 'incomplete' | 'hang' | 'ok';
+	it('tears down TCP socket and reconnects cleanly after NACK, protocol error, raw overflow, revocation, timeout, incomplete, and cancel', async () => {
+		type FailureMode =
+			| 'nack'
+			| 'bad-utf8'
+			| 'raw-overflow'
+			| 'revoked'
+			| 'timeout'
+			| 'incomplete'
+			| 'hang'
+			| 'ok';
 		let mode: FailureMode = 'nack';
 		const mock = await createMockOgpServer((ctx) => {
 			if (mode === 'nack') {
@@ -518,6 +549,13 @@ describe('bridge-service WebSocket v2 + persistent OGP TCP', () => {
 					OGP_KIND_PRINT,
 					new Uint8Array([0xff, 0x00])
 				);
+				return;
+			}
+			if (mode === 'raw-overflow') {
+				const chunk = 'A'.repeat(4096);
+				for (let index = 0; index < 17; index += 1) {
+					ctx.sendRawBytes(printFrame(ctx.slot, chunk));
+				}
 				return;
 			}
 			if (mode === 'revoked') {
@@ -554,16 +592,17 @@ describe('bridge-service WebSocket v2 + persistent OGP TCP', () => {
 
 		const client = await openSocket(bridge.url);
 
-		const cases: ReadonlyArray<readonly [FailureMode, string]> = [
-			['nack', 'nack'],
-			['bad-utf8', 'protocol'],
-			['revoked', 'revoked'],
-			['timeout', 'timeout'],
-			['incomplete', 'incomplete']
+		const cases: ReadonlyArray<readonly [FailureMode, string, string | undefined]> = [
+			['nack', 'nack', undefined],
+			['bad-utf8', 'protocol', undefined],
+			['raw-overflow', 'protocol', undefined],
+			['revoked', 'revoked', undefined],
+			['timeout', 'timeout', undefined],
+			['incomplete', 'incomplete', '10/16']
 		];
 
 		let expectedConnections = 0;
-		for (const [nextMode, expectedCode] of cases) {
+		for (const [nextMode, expectedCode, expectedDetail] of cases) {
 			mode = nextMode;
 			expectedConnections += 1;
 			client.ws.send(
@@ -574,6 +613,7 @@ describe('bridge-service WebSocket v2 + persistent OGP TCP', () => {
 			if (errFrame.type === 'error') {
 				expect(errFrame.id).toBe(nextMode);
 				expect(errFrame.code).toBe(expectedCode);
+				expect(errFrame.detail).toBe(expectedDetail);
 			}
 			expect(mock.connectionCount()).toBe(expectedConnections);
 		}

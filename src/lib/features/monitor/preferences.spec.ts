@@ -108,6 +108,58 @@ describe('monitor preferences', () => {
 		expect(storage.getItem(RDL_STORAGE_KEY)).toContain('legacy.rdl');
 	});
 
+	it('keeps legacy regmon.monitor.v1 intact when RDL migration hits quota and migrates on reload', () => {
+		const backing = new MemoryStorage();
+		let failRdlWrites = true;
+		const quotaStorage: Storage = {
+			get length() {
+				return backing.length;
+			},
+			clear: () => backing.clear(),
+			getItem: (key) => backing.getItem(key),
+			key: (index) => backing.key(index),
+			removeItem: (key) => backing.removeItem(key),
+			setItem: (key, value) => {
+				if (failRdlWrites && key === RDL_STORAGE_KEY) {
+					throw new DOMException('quota exceeded', 'QuotaExceededError');
+				}
+				backing.setItem(key, value);
+			}
+		};
+
+		const legacyRdl = 'addrmap board { reg { field {} F[0:0]; } R @ 0x00; };';
+		backing.setItem(
+			LEGACY_STORAGE_KEY,
+			JSON.stringify({
+				transportMode: 'bridge',
+				intervalMs: 250,
+				host: 'frame.local',
+				slot: 4,
+				rdlSource: legacyRdl,
+				rdlFileName: 'quota.rdl'
+			})
+		);
+
+		const firstLoad = loadMonitorPreferences(quotaStorage);
+		expect(firstLoad.settings.bridgeHost).toBe('frame.local');
+		expect(firstLoad.rdl).toEqual({ source: legacyRdl, fileName: 'quota.rdl' });
+		expect(backing.getItem(LEGACY_STORAGE_KEY)).not.toBeNull();
+		expect(backing.getItem(SETTINGS_STORAGE_KEY)).toBeNull();
+		expect(backing.getItem(RDL_STORAGE_KEY)).toBeNull();
+
+		const stillFullReload = loadMonitorPreferences(quotaStorage);
+		expect(stillFullReload.rdl).toEqual({ source: legacyRdl, fileName: 'quota.rdl' });
+		expect(backing.getItem(LEGACY_STORAGE_KEY)).not.toBeNull();
+
+		failRdlWrites = false;
+		const recoveredReload = loadMonitorPreferences(quotaStorage);
+		expect(recoveredReload.settings.bridgeHost).toBe('frame.local');
+		expect(recoveredReload.rdl).toEqual({ source: legacyRdl, fileName: 'quota.rdl' });
+		expect(backing.getItem(LEGACY_STORAGE_KEY)).toBeNull();
+		expect(backing.getItem(SETTINGS_STORAGE_KEY)).toContain('frame.local');
+		expect(backing.getItem(RDL_STORAGE_KEY)).toContain('quota.rdl');
+	});
+
 	it('debounces settings bursts and flushes on demand', () => {
 		vi.useFakeTimers();
 		const storage = new MemoryStorage();

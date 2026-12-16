@@ -28,6 +28,7 @@ interface FakeBridgeController {
 	readonly lastUrl: () => string;
 	readonly pendingSnapshotId: () => string | null;
 	readonly emitSnapshot: (base: number) => void;
+	readonly emitError: (code: string, message: string, detail?: string) => void;
 	readonly serverClose: (code?: number, reason?: string) => void;
 }
 
@@ -126,6 +127,22 @@ function installFakeBridgeWebSocket(): FakeBridgeController {
 				})
 			);
 		},
+		emitError: (code: string, message: string, detail?: string) => {
+			const id = pendingId ?? undefined;
+			pendingId = null;
+			bus.dispatchEvent(
+				new CustomEvent('server-message', {
+					detail: JSON.stringify({
+						v: BRIDGE_PROTOCOL_VERSION,
+						type: 'error',
+						...(id ? { id } : {}),
+						code,
+						message,
+						...(detail ? { detail } : {})
+					})
+				})
+			);
+		},
 		serverClose: (code = 1006, reason = 'bridge closed') => {
 			bus.dispatchEvent(new CustomEvent('server-close', { detail: { code, reason } }));
 		}
@@ -210,9 +227,15 @@ describe('Regmon page', () => {
 		await expect.element(inspector).toHaveTextContent('0010 1110');
 		expect(document.querySelector('[role="dialog"]')).toBeNull();
 
+		await expect.poll(() => fakeBridge.pendingSnapshotId()).not.toBeNull();
+		fakeBridge.emitError('incomplete', 'incomplete register dump', '10/16');
+		await expect.element(page.getByTestId('session-status')).toHaveTextContent('Incomplete 10/16');
+		await expect.element(page.getByTestId('bridge-setup')).not.toBeInTheDocument();
+
 		fakeBridge.serverClose(1006, 'bridge stopped');
 		await expect.element(page.getByRole('button', { name: 'Connect' })).toBeVisible();
 		await expect.element(page.getByRole('button', { name: 'Retry' })).toBeVisible();
+		await expect.element(page.getByTestId('bridge-setup')).toBeVisible();
 	});
 
 	it('navigates the 16x16 grid with a single tab stop and arrow keys', async () => {
@@ -297,6 +320,14 @@ describe('Regmon page', () => {
 
 		await expect.element(inspector).toHaveTextContent('0x05');
 		await expect.element(inspector).toHaveTextContent('Status Flags');
+		await expect
+			.poll(() => document.activeElement?.getAttribute('data-register-address'))
+			.toBe('5');
+		await userEvent.keyboard('{ArrowRight}');
+		await expect
+			.poll(() => document.activeElement?.getAttribute('data-register-address'))
+			.toBe('6');
+		await expect.element(inspector).toHaveTextContent('0x06');
 		await expect.element(page.getByRole('tab', { name: 'Watch (0)' })).toBeVisible();
 	});
 });

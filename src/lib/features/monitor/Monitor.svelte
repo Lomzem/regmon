@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onDestroy } from 'svelte';
+	import { onDestroy, tick } from 'svelte';
 	import { BridgeSetup } from '$lib/features/device-session';
 	import { RdlControl } from '$lib/features/register-map';
 	import { Button } from '$lib/components/ui/button';
@@ -14,8 +14,15 @@
 
 	const model = createMonitorModel();
 	let findRef = $state<Find | null>(null);
+	let gridRef = $state<RegisterGrid | null>(null);
 
 	onDestroy(() => model.dispose());
+
+	function handleFindSelect(address: number): void {
+		void tick().then(() => {
+			gridRef?.focusCell(address);
+		});
+	}
 
 	function handleTabChange(next: string | null): void {
 		if (next === 'registers' || next === 'watch' || next === 'log') {
@@ -72,7 +79,7 @@
 		<section class="flex min-w-0 flex-1 flex-col gap-2">
 			<div class="flex flex-wrap items-center justify-between gap-2">
 				<div class="flex min-w-0 flex-wrap items-center gap-2">
-					<Find bind:this={findRef} {model} />
+					<Find bind:this={findRef} {model} onSelect={handleFindSelect} />
 					<Tabs value={model.activeTab} onValueChange={handleTabChange}>
 						<TabsList class="h-8">
 							<TabsTrigger value="registers" class="h-6 px-2.5 text-xs">Registers</TabsTrigger>
@@ -87,7 +94,7 @@
 			</div>
 
 			{#if model.activeTab === 'registers'}
-				<RegisterGrid {model} />
+				<RegisterGrid bind:this={gridRef} {model} />
 			{:else if model.activeTab === 'watch'}
 				<Watch {model} />
 			{:else}

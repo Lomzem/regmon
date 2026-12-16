@@ -23,6 +23,7 @@ export interface MockWsBridgeHandle {
 	readonly resetSparse: () => void;
 	readonly getRequestCount: () => number;
 	readonly getLastSparseMutation: () => SparseMutationState | null;
+	readonly getLastRawLogLine0: () => string | null;
 	readonly waitForRequestCount: (target: number, timeoutMs?: number) => Promise<void>;
 	readonly stop: () => void;
 }
@@ -83,6 +84,7 @@ export function startMockWsBridge(baseBytes: Uint8Array, wireVersion: 1 | 2): Mo
 	let sparseIndex = 0;
 	let sparseBytes: Uint8Array = baseBytes.slice();
 	let lastSparseMutation: SparseMutationState | null = null;
+	let lastRawLogLine0: string | null = null;
 	const waiters = new Set<() => void>();
 
 	function notifyWaiters(): void {
@@ -131,6 +133,8 @@ export function startMockWsBridge(baseBytes: Uint8Array, wireVersion: 1 | 2): Mo
 	function sendSnapshotFrames(ws: Bun.ServerWebSocket<undefined>, id: string): void {
 		const bytes = nextSnapshotBytes();
 		const text = formatFpgaraDump(bytes);
+		const row0Match = /^00:\s+.+$/m.exec(text);
+		lastRawLogLine0 = row0Match ? row0Match[0].trim() : null;
 		requestCount += 1;
 		if (wireVersion === 2) {
 			ws.send(JSON.stringify({ v: 2, type: 'snapshot', id, bytes: bytesToHex(bytes), raw: text }));
@@ -174,6 +178,7 @@ export function startMockWsBridge(baseBytes: Uint8Array, wireVersion: 1 | 2): Mo
 		},
 		getRequestCount: () => requestCount,
 		getLastSparseMutation: () => lastSparseMutation,
+		getLastRawLogLine0: () => lastRawLogLine0,
 		waitForRequestCount: (target, timeoutMs = 5_000) => {
 			if (requestCount >= target) return Promise.resolve();
 			return new Promise<void>((resolve, reject) => {

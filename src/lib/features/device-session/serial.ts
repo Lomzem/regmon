@@ -47,7 +47,7 @@ const SERIAL_OPTIONS: SerialOptions = Object.freeze({
 	flowControl: 'none'
 });
 
-const WRITER_ABORT_TIMEOUT_MS = 100;
+const TEARDOWN_TIMEOUT_MS = 100;
 const RECOVERABLE_UART_RE = /framing error|buffer overrun/i;
 const PORT_BUSY_RE = /busy|already open|in use|locked/i;
 const PORT_LOST_RE = /disconnect|detached|lost|removed|not found|closed/i;
@@ -159,18 +159,6 @@ interface ManagedSerialConnection extends SerialConnection {
 type QueuedRead =
 	| { readonly text: string; readonly error?: never }
 	| { readonly error: SerialReadError };
-
-export function getBrowserSerial(): Effect.Effect<Serial, SerialUnsupportedError> {
-	return Effect.sync(() =>
-		typeof navigator !== 'undefined' && 'serial' in navigator ? navigator.serial : undefined
-	).pipe(
-		Effect.flatMap((serial) =>
-			serial
-				? Effect.succeed(serial)
-				: Effect.fail(new SerialUnsupportedError({ message: 'Web Serial unsupported' }))
-		)
-	);
-}
 
 export function listAuthorizedPorts(
 	serial: Serial
@@ -349,14 +337,16 @@ function createManagedSerialConnection(
 
 				const activeReader = reader;
 				if (activeReader) {
-					yield* Effect.ignore(Effect.tryPromise(() => activeReader.cancel()));
+					yield* Effect.promise(() =>
+						raceWithTimeout(() => activeReader.cancel(), TEARDOWN_TIMEOUT_MS)
+					);
 				}
 
 				yield* Fiber.interrupt(pumpFiber);
 				yield* releaseReader();
-				yield* Effect.promise(() => raceWithTimeout(() => writer.abort(), WRITER_ABORT_TIMEOUT_MS));
+				yield* Effect.promise(() => raceWithTimeout(() => writer.abort(), TEARDOWN_TIMEOUT_MS));
 				yield* Effect.ignore(Effect.try(() => writer.releaseLock()));
-				yield* Effect.ignore(Effect.tryPromise(() => port.close()));
+				yield* Effect.promise(() => raceWithTimeout(() => port.close(), TEARDOWN_TIMEOUT_MS));
 			});
 		}
 	};

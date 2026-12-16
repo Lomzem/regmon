@@ -21,7 +21,7 @@ Or run from a local checkout:
 bun run bridge -- --host <frame-host> --slot <1-20>
 ```
 
-Optional flags: `--port <1-65535>` (default `5253`), `--timeout <duration>` (default `2s`), `--listen-port <port>` (default `8765`), `--allow-origin <origin>` (repeatable).
+Optional flags: `--port <1-65535>` (default `5253`), `--timeout <ms>` (default `2000`, range `100..30000`), `--listen-port <port>` (default `8765`), `--allow-origin <origin>` (repeatable), `--no-force` (do not evict an existing frame connection when full). Localhost origins (`http://localhost:*`, `http://127.0.0.1:*`) and `https://lomzem.github.io` are allowed by default for the read-only `fpgara` command.
 
 ## Development
 

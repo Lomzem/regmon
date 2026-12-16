@@ -107,6 +107,9 @@
 			{#if session.ports.length === 0}
 				<option value="-1">No port</option>
 			{:else}
+				{#if session.selectedPortIndex === -1}
+					<option value="-1">Select port</option>
+				{/if}
 				{#each session.ports as entry, index (index)}
 					<option value={String(index)}>{entry.label}</option>
 				{/each}
@@ -192,7 +195,7 @@
 		{:else}
 			<Pause />
 		{/if}
-		Pause
+		{session.paused ? 'Resume' : 'Pause'}
 	</button>
 
 	<select

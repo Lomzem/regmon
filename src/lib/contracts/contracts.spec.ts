@@ -8,8 +8,7 @@ import {
 	decodeBridgeClientMessage,
 	decodeBridgeServerMessage,
 	encodeBridgeClientMessage,
-	encodeBridgeServerMessage,
-	parseBridgeUrl
+	encodeBridgeServerMessage
 } from './bridge-wire';
 import {
 	MAX_PENDING_LINE_LENGTH,
@@ -146,6 +145,26 @@ describe('register-dump contract', () => {
 		expect(snapshots).toHaveLength(1);
 		expect(Array.from(snapshots[0])).toEqual(Array.from({ length: 256 }, (_, index) => index));
 	});
+
+	it('discards stray tail rows before 00: when requireStartRow0 is enabled and resets on new header or 00:', () => {
+		const assembler = new RegisterDumpAssembler({ requireStartRow0: true });
+		expect(assembler.push(`${dumpRow(0xf0, 0xaa)}\n`)).toEqual([]);
+		expect(assembler.receivedRowCount()).toBe(0);
+
+		const partial = Array.from({ length: 4 }, (_, index) => dumpRow(index * 16, 0x10)).join('\n');
+		expect(assembler.push(`${partial}\n`)).toEqual([]);
+		expect(assembler.receivedRowCount()).toBe(4);
+
+		expect(assembler.push('----------------------------------------------------\n')).toEqual([]);
+		expect(assembler.receivedRowCount()).toBe(0);
+
+		const fullDump = Array.from({ length: 16 }, (_, index) =>
+			dumpRow(index * 16, index * 16 + 1)
+		).join('\n');
+		const snapshots = assembler.push(`${fullDump}\n`);
+		expect(snapshots).toHaveLength(1);
+		expect(snapshots[0][0xff]).toBe(0x00);
+	});
 });
 
 describe('bridge-wire v2 contract', () => {
@@ -277,14 +296,25 @@ describe('bridge-wire v2 contract', () => {
 				true
 			);
 		}
-	});
-
-	it('validates ws:// and wss:// bridge URLs', () => {
-		expect(Effect.runSync(parseBridgeUrl('ws://127.0.0.1:8765'))).toBe('ws://127.0.0.1:8765');
-		expect(Effect.runSync(parseBridgeUrl('wss://bridge.local/ws'))).toBe('wss://bridge.local/ws');
-
-		for (const invalid of ['', 'http://127.0.0.1:8765', 'not-a-url']) {
-			expect(Either.isLeft(Effect.runSync(Effect.either(parseBridgeUrl(invalid))))).toBe(true);
-		}
+		const detailedError = Effect.runSync(
+			decodeBridgeServerMessage(
+				encodeBridgeServerMessage({
+					v: BRIDGE_PROTOCOL_VERSION,
+					type: 'error',
+					id: 'req-2',
+					code: 'incomplete',
+					message: 'incomplete dump',
+					detail: '10/16'
+				})
+			)
+		);
+		expect(detailedError).toEqual({
+			v: 2,
+			type: 'error',
+			id: 'req-2',
+			code: 'incomplete',
+			message: 'incomplete dump',
+			detail: '10/16'
+		});
 	});
 });

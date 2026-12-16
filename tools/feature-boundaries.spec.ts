@@ -139,4 +139,53 @@ describe('feature-boundaries', () => {
 			'Forbidden legacy path present: src/lib/rdl'
 		);
 	});
+
+	it('rejects shared-lib relay/utils leaks, bare Node builtins, and inline Svelte template imports', () => {
+		const relayRoot = createFixtureWorkspace({
+			'src/lib/relay.ts':
+				"export { runBridgeCli } from '$lib/features/bridge-service/index.server';\n"
+		});
+		expect(checkFeatureBoundaries(relayRoot).join('\n')).toContain(
+			'Browser code cannot import server module'
+		);
+
+		const utilsNodeFsRoot = createFixtureWorkspace({
+			'src/lib/utils.ts':
+				"import { readFileSync } from 'node:fs';\nexport const r = readFileSync;\n"
+		});
+		expect(checkFeatureBoundaries(utilsNodeFsRoot).join('\n')).toContain(
+			'Browser code cannot import server runtime'
+		);
+
+		const utilsBareFsRoot = createFixtureWorkspace({
+			'src/lib/utils.ts': "import fs from 'fs';\nexport const r = fs;\n"
+		});
+		expect(checkFeatureBoundaries(utilsBareFsRoot).join('\n')).toContain(
+			'Browser code cannot import server runtime'
+		);
+
+		const utilsPrivateFeatureRoot = createFixtureWorkspace({
+			'src/lib/utils.ts':
+				"import { session } from '$lib/features/device-session/session';\nexport const s = session;\n"
+		});
+		expect(checkFeatureBoundaries(utilsPrivateFeatureRoot).join('\n')).toContain(
+			'Non-feature module cannot import feature "device-session"'
+		);
+
+		const templateLiteralImportRoot = createFixtureWorkspace({
+			'src/routes/+page.svelte':
+				'<script lang="ts">import { Monitor } from \'$lib/features/monitor\'; void Monitor;</script><button onclick={() => import("fs")}>go</button>\n'
+		});
+		expect(checkFeatureBoundaries(templateLiteralImportRoot).join('\n')).toContain(
+			'Browser code cannot import server runtime "fs"'
+		);
+
+		const templateDynamicImportRoot = createFixtureWorkspace({
+			'src/routes/+page.svelte':
+				'<script lang="ts">import { Monitor } from \'$lib/features/monitor\'; void Monitor; const target = "./x";</script><button onclick={() => import(target)}>go</button>\n'
+		});
+		expect(checkFeatureBoundaries(templateDynamicImportRoot).join('\n')).toContain(
+			'Non-literal dynamic import()'
+		);
+	});
 });

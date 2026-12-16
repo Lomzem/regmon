@@ -45,9 +45,11 @@ type Zone =
 	| { readonly kind: 'other' };
 
 const SOURCE_EXTENSIONS = ['.ts', '.svelte.ts', '.js', '.svelte', '.mjs', '.mts'] as const;
-const SERVER_ONLY_EXTERNAL_RE = /^(?:bun(?::|$)|node:)/;
+const SERVER_ONLY_EXTERNAL_RE =
+	/^(?:bun(?::|$)|node:|(?:fs|net|http|https|path|os|crypto|child_process|stream|url|util|events|buffer|worker_threads|ws)(?:\/|$))/;
 const SERVER_FILE_RE = /\.server\.[a-z]+$/;
 const TEST_FILE_RE = /\.(?:spec|test)\.[a-z]+$/;
+const SKIPPED_AST_KEYS = new Set(['type', 'start', 'end', 'loc', 'parent']);
 
 function toPosix(path: string): string {
 	return path.replace(/\\/g, '/');
@@ -79,15 +81,10 @@ function classifyZone(relPath: string): Zone {
 }
 
 function isBrowserZone(relPath: string): boolean {
-	if (TEST_FILE_RE.test(relPath)) return false;
-	const zone = classifyZone(relPath);
-	if (zone.kind === 'feature') return zone.name !== 'bridge-service';
-	return (
-		zone.kind === 'routes' ||
-		zone.kind === 'contracts' ||
-		zone.kind === 'ui' ||
-		toPosix(relPath).startsWith('src/lib/components/')
-	);
+	const posix = toPosix(relPath);
+	if (!posix.startsWith('src/')) return false;
+	if (TEST_FILE_RE.test(posix) || SERVER_FILE_RE.test(posix)) return false;
+	return !posix.startsWith('src/lib/features/bridge-service/');
 }
 
 function scanNonLiteralDynamicImports(
@@ -146,6 +143,50 @@ function readScriptBlock(
 	};
 }
 
+function extractImportExpressionSpecifier(sourceNode: unknown): string | null {
+	if (typeof sourceNode !== 'object' || sourceNode === null) return null;
+	const rec = sourceNode as Record<string, unknown>;
+	if (rec.type === 'Literal' && typeof rec.value === 'string') return rec.value;
+	if (
+		rec.type === 'TemplateLiteral' &&
+		Array.isArray(rec.expressions) &&
+		rec.expressions.length === 0 &&
+		Array.isArray(rec.quasis) &&
+		rec.quasis.length === 1
+	) {
+		const quasi = rec.quasis[0] as Record<string, unknown> | undefined;
+		const val = quasi?.value as Record<string, unknown> | undefined;
+		return typeof val?.cooked === 'string' ? val.cooked : null;
+	}
+	return null;
+}
+
+function scanTemplateImports(
+	value: unknown,
+	relPath: string,
+	source: string,
+	imports: ExtractedImport[],
+	errors: string[]
+): void {
+	if (Array.isArray(value)) {
+		for (const item of value) scanTemplateImports(item, relPath, source, imports, errors);
+		return;
+	}
+	if (typeof value !== 'object' || value === null) return;
+	const node = value as Record<string, unknown>;
+	if (node.type === 'ImportExpression') {
+		const start = typeof node.start === 'number' ? node.start : 0;
+		const line = lineAtOffset(source, start);
+		const specifier = extractImportExpressionSpecifier(node.source);
+		if (specifier !== null) imports.push({ specifier, line });
+		else errors.push(`${relPath}:${line}: Non-literal dynamic import() is forbidden`);
+	}
+	for (const [key, child] of Object.entries(node)) {
+		if (SKIPPED_AST_KEYS.has(key)) continue;
+		scanTemplateImports(child, relPath, source, imports, errors);
+	}
+}
+
 function extractFileImports(
 	relPath: string,
 	source: string
@@ -183,6 +224,8 @@ function extractFileImports(
 			errors.push(`${relPath}:${err.line}: ${err.message}`);
 		}
 	}
+
+	scanTemplateImports(root.fragment, relPath, source, imports, errors);
 
 	return { imports, errors };
 }
@@ -270,6 +313,10 @@ function checkFeatureTargetImport(
 
 	if (sourceZone.kind === 'contracts' || sourceZone.kind === 'ui') {
 		return `${relPath}:${line}: ${sourceZone.kind} cannot import feature "${targetFeature}"`;
+	}
+
+	if (sourceZone.kind === 'other') {
+		return `${relPath}:${line}: Non-feature module cannot import feature "${targetFeature}"`;
 	}
 
 	if (sourceZone.kind === 'routes') {

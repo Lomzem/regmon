@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { base } from '$app/paths';
 	import Check from '@lucide/svelte/icons/check';
 	import Copy from '@lucide/svelte/icons/copy';
 	import { buttonVariants } from '$lib/components/ui/button';
@@ -19,13 +20,7 @@
 
 	type CopyState = 'idle' | 'copied' | 'failed';
 
-	let {
-		session,
-		pageBaseHref
-	}: {
-		session: DeviceSession;
-		pageBaseHref?: string;
-	} = $props();
+	let { session }: { session: DeviceSession } = $props();
 
 	let cmdCopyState = $state<CopyState>('idle');
 	let bunCopyState = $state<CopyState>('idle');
@@ -39,22 +34,18 @@
 		};
 	});
 
-	let visible = $derived(
-		session.mode === 'bridge' && (session.setupOpen || session.status.kind !== 'live')
-	);
-	let resolvedBaseHref = $derived(
-		pageBaseHref ?? (typeof window !== 'undefined' ? window.location.href : 'http://127.0.0.1/')
-	);
+	let visible = $derived(session.mode === 'bridge' && (session.setupOpen || !session.connected));
+	const pageOrigin = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1';
 	let validHost = $derived(validateBridgeHost(session.bridgeHost));
 	let validSlot = $derived(validateBridgeSlot(session.bridgeSlot));
 	let hostInvalid = $derived(session.bridgeHost.trim().length > 0 && validHost === null);
 	let slotInvalid = $derived(session.bridgeSlot.trim().length > 0 && validSlot === null);
 	let wsUrlValid = $derived(normalizeBridgeWsUrl(session.bridgeWsUrl) !== null);
 	let command = $derived(
-		buildBridgeCommand(session.bridgeHost, session.bridgeSlot, resolvedBaseHref)
+		buildBridgeCommand(session.bridgeHost, session.bridgeSlot, pageOrigin, base)
 	);
 	let displayCommand = $derived(
-		buildBridgeCommandPreview(session.bridgeHost, session.bridgeSlot, resolvedBaseHref)
+		buildBridgeCommandPreview(session.bridgeHost, session.bridgeSlot, pageOrigin, base)
 	);
 
 	function copyLabel(state: CopyState): string {
@@ -126,7 +117,7 @@
 </script>
 
 {#if visible}
-	<div class="border-b border-border bg-card/80 px-4 py-2.5" data-testid="bridge-setup">
+	<div class="border-b border-border bg-card/80 px-4 py-1.5" data-testid="bridge-setup">
 		<div class="flex flex-wrap items-center gap-2">
 			<label for="bridge-host" class="text-xs font-medium text-muted-foreground">Host</label>
 			<div class="w-40">

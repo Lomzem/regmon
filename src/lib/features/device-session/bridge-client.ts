@@ -38,11 +38,6 @@ interface PendingSnapshot {
 	readonly reject: (error: BridgeClientError) => void;
 }
 
-interface ConnectedSocket {
-	readonly socket: WebSocket;
-	readonly target: BridgeTarget;
-}
-
 function closeSocketSafely(socket: WebSocket): void {
 	if (socket.readyState === WebSocket.CONNECTING || socket.readyState === WebSocket.OPEN) {
 		Effect.runSync(Effect.ignore(Effect.try(() => socket.close())));
@@ -74,29 +69,23 @@ function decodeMessageEvent(
 	return Either.left(new BridgeClientError({ code: 'protocol', detail: decoded.left.message }));
 }
 
-function createWebSocket(url: string): Either.Either<WebSocket, BridgeClientError> {
-	return Effect.runSync(
-		Effect.either(
-			Effect.try({
-				try: () => new WebSocket(url),
-				catch: (cause) => new BridgeClientError({ code: 'ws-error', cause })
-			})
-		)
-	);
+function createWebSocket(url: string): Effect.Effect<WebSocket, BridgeClientError> {
+	return Effect.try({
+		try: () => new WebSocket(url),
+		catch: (cause) => new BridgeClientError({ code: 'ws-error', cause })
+	});
 }
 
-function connectSocket(
-	url: string,
+function awaitHandshake(
+	socket: WebSocket,
 	connectTimeoutMs: number
-): Effect.Effect<ConnectedSocket, BridgeClientError> {
-	return Effect.async<ConnectedSocket, BridgeClientError>((resume) => {
-		const created = createWebSocket(url);
-		if (Either.isLeft(created)) {
-			resume(Effect.fail(created.left));
+): Effect.Effect<BridgeTarget, BridgeClientError> {
+	return Effect.async<BridgeTarget, BridgeClientError>((resume) => {
+		if (socket.readyState === WebSocket.CLOSED || socket.readyState === WebSocket.CLOSING) {
+			resume(Effect.fail(new BridgeClientError({ code: 'ws-closed' })));
 			return;
 		}
 
-		const socket = created.right;
 		let settled = false;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -132,11 +121,11 @@ function connectSocket(
 				settled = true;
 				clearTimer();
 				detach();
-				resume(Effect.succeed({ socket, target: frame.target }));
+				resume(Effect.succeed(frame.target));
 				return;
 			}
 			if (frame.type === 'error') {
-				failHandshake(new BridgeClientError({ code: frame.code }));
+				failHandshake(new BridgeClientError({ code: frame.code, detail: frame.detail }));
 				return;
 			}
 			failHandshake(new BridgeClientError({ code: 'protocol' }));
@@ -298,7 +287,7 @@ class LiveBridgeClient implements BridgeClient {
 		}
 		if (frame.type === 'error') {
 			if (frame.id !== undefined && frame.id !== pending.id) return;
-			this.failPending(new BridgeClientError({ code: frame.code }));
+			this.failPending(new BridgeClientError({ code: frame.code, detail: frame.detail }));
 		}
 	}
 
@@ -341,22 +330,32 @@ export function openBridgeClient(
 	const defaultRequestTimeoutMs =
 		options.defaultRequestTimeoutMs ?? DEFAULT_BRIDGE_REQUEST_TIMEOUT_MS;
 
-	return Effect.acquireRelease(
-		Effect.gen(function* () {
-			const normalizedUrl = normalizeBridgeWsUrl(rawUrl);
-			if (normalizedUrl === null) {
-				return yield* Effect.fail(new BridgeClientError({ code: 'invalid-url' }));
-			}
-			const closedDeferred = yield* Deferred.make<void, BridgeClientError>();
-			const { socket, target } = yield* connectSocket(normalizedUrl, connectTimeoutMs);
-			return new LiveBridgeClient(
-				normalizedUrl,
-				target,
-				socket,
-				defaultRequestTimeoutMs,
-				closedDeferred
-			);
-		}),
-		(client) => Effect.sync(() => client.close())
-	);
+	return Effect.gen(function* () {
+		const normalizedUrl = normalizeBridgeWsUrl(rawUrl);
+		if (normalizedUrl === null) {
+			return yield* Effect.fail(new BridgeClientError({ code: 'invalid-url' }));
+		}
+
+		let activeClient: LiveBridgeClient | null = null;
+		const socket = yield* Effect.acquireRelease(createWebSocket(normalizedUrl), (ws) =>
+			Effect.sync(() => {
+				if (activeClient !== null) {
+					activeClient.close();
+					return;
+				}
+				closeSocketSafely(ws);
+			})
+		);
+
+		const target = yield* awaitHandshake(socket, connectTimeoutMs);
+		const closedDeferred = yield* Deferred.make<void, BridgeClientError>();
+		activeClient = new LiveBridgeClient(
+			normalizedUrl,
+			target,
+			socket,
+			defaultRequestTimeoutMs,
+			closedDeferred
+		);
+		return activeClient;
+	});
 }

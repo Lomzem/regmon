@@ -26,7 +26,7 @@
 			{@const reg = model.registerMap.catalog.byAddress[addr]}
 			<div
 				class={cn(
-					'flex items-center justify-between gap-2 px-3 py-2 text-xs',
+					'relative flex items-center justify-between gap-2 px-3 py-2 text-xs',
 					model.selectedAddress === addr && 'bg-primary/10',
 					changed && 'animate-reg-flash'
 				)}

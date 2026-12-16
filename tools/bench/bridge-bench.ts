@@ -18,7 +18,7 @@ export interface BridgeTimeoutBenchResult {
 	readonly checksumMismatches: number;
 	readonly totalMs: NumericSummary;
 	readonly firstCompleteDumpMs: NumericSummary;
-	readonly postDumpWaitMs: NumericSummary;
+	readonly postDumpWaitMs: NumericSummary | null;
 	readonly mockPeer: MockOgpPeerMetrics;
 }
 
@@ -225,7 +225,7 @@ function buildSnapshotRequest(protocolVersion: 1 | 2, id: string): string {
 interface SingleSnapshotTiming {
 	readonly totalMs: number;
 	readonly firstCompleteDumpMs: number;
-	readonly postDumpWaitMs: number;
+	readonly postDumpWaitMs: number | null;
 	readonly bytes: Uint8Array;
 }
 
@@ -263,7 +263,7 @@ function requestSingleSnapshot(
 				resolve({
 					totalMs: finished - started,
 					firstCompleteDumpMs: finished - started,
-					postDumpWaitMs: 0,
+					postDumpWaitMs: null,
 					bytes
 				});
 				return;
@@ -335,7 +335,9 @@ async function runBridgeTimeoutMode(
 		}
 		totalSamples.push(timing.totalMs);
 		firstDumpSamples.push(timing.firstCompleteDumpMs);
-		postDumpSamples.push(timing.postDumpWaitMs);
+		if (timing.postDumpWaitMs !== null) {
+			postDumpSamples.push(timing.postDumpWaitMs);
+		}
 	}
 
 	const peerMetrics = peer.metrics();
@@ -357,7 +359,7 @@ async function runBridgeTimeoutMode(
 		checksumMismatches,
 		totalMs: summarize(totalSamples),
 		firstCompleteDumpMs: summarize(firstDumpSamples),
-		postDumpWaitMs: summarize(postDumpSamples),
+		postDumpWaitMs: postDumpSamples.length > 0 ? summarize(postDumpSamples) : null,
 		mockPeer: peerMetrics
 	};
 }

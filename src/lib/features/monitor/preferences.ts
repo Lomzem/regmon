@@ -56,8 +56,9 @@ function readStorageItem(storage: Storage, key: string): string | null {
 	return Either.isRight(result) ? result.right : null;
 }
 
-function writeStorageItem(storage: Storage, key: string, value: string): void {
-	void Effect.runSync(Effect.either(Effect.try(() => storage.setItem(key, value))));
+function writeStorageItem(storage: Storage, key: string, value: string): boolean {
+	const result = Effect.runSync(Effect.either(Effect.try(() => storage.setItem(key, value))));
+	return Either.isRight(result);
 }
 
 function removeStorageItem(storage: Storage, key: string): void {
@@ -160,6 +161,30 @@ function serializeSettings(settings: MonitorSettings): string {
 	});
 }
 
+function migrateLegacyStorage(storage: Storage, rawLegacy: string): LoadedPreferences {
+	const legacyRecord = parseJsonRecord(rawLegacy);
+	if (!legacyRecord) {
+		removeStorageItem(storage, LEGACY_STORAGE_KEY);
+		return { settings: DEFAULT_SETTINGS, rdl: null };
+	}
+	const migrated = decodeLegacy(legacyRecord);
+	const wroteSettings = writeStorageItem(
+		storage,
+		SETTINGS_STORAGE_KEY,
+		serializeSettings(migrated.settings)
+	);
+	const wroteRdl = migrated.rdl
+		? writeStorageItem(storage, RDL_STORAGE_KEY, JSON.stringify(migrated.rdl))
+		: true;
+	if (wroteSettings && wroteRdl) {
+		removeStorageItem(storage, LEGACY_STORAGE_KEY);
+		return migrated;
+	}
+	if (wroteSettings) removeStorageItem(storage, SETTINGS_STORAGE_KEY);
+	if (migrated.rdl && wroteRdl) removeStorageItem(storage, RDL_STORAGE_KEY);
+	return migrated;
+}
+
 export function loadMonitorPreferences(storageArg?: Storage | null): LoadedPreferences {
 	const storage = storageArg === undefined ? defaultStorage() : storageArg;
 	if (!storage) return { settings: DEFAULT_SETTINGS, rdl: null };
@@ -169,15 +194,7 @@ export function loadMonitorPreferences(storageArg?: Storage | null): LoadedPrefe
 	const rawLegacy = readStorageItem(storage, LEGACY_STORAGE_KEY);
 
 	if (rawSettings === null && rawRdl === null && rawLegacy !== null) {
-		const legacyRecord = parseJsonRecord(rawLegacy);
-		removeStorageItem(storage, LEGACY_STORAGE_KEY);
-		if (!legacyRecord) return { settings: DEFAULT_SETTINGS, rdl: null };
-		const migrated = decodeLegacy(legacyRecord);
-		writeStorageItem(storage, SETTINGS_STORAGE_KEY, serializeSettings(migrated.settings));
-		if (migrated.rdl) {
-			writeStorageItem(storage, RDL_STORAGE_KEY, JSON.stringify(migrated.rdl));
-		}
-		return migrated;
+		return migrateLegacyStorage(storage, rawLegacy);
 	}
 
 	if (rawLegacy !== null) {

@@ -212,6 +212,52 @@ describe('openSerialPort and requestSerialSnapshot', () => {
 		expect(closeCount).toBe(1);
 	});
 
+	it('bounds stalled reader.cancel() and port.close() during teardown', async () => {
+		let cancelCalled = false;
+		let closeCalled = false;
+		let resolvePulled!: () => void;
+		const pulled = new Promise<void>((resolve) => {
+			resolvePulled = resolve;
+		});
+
+		const readable = new ReadableStream<Uint8Array>({
+			pull() {
+				resolvePulled();
+				return new Promise<void>(() => undefined);
+			},
+			cancel() {
+				cancelCalled = true;
+				return new Promise<void>(() => undefined);
+			}
+		});
+		const writable = new WritableStream<Uint8Array>();
+		const port = {
+			readable,
+			writable,
+			open: async () => undefined,
+			close: () => {
+				closeCalled = true;
+				return new Promise<void>(() => undefined);
+			}
+		} as unknown as SerialPort;
+
+		const startedAt = Date.now();
+		await Effect.runPromise(
+			Effect.scoped(
+				Effect.gen(function* () {
+					yield* openSerialPort(port);
+					yield* Effect.promise(() => pulled);
+				})
+			)
+		);
+		const elapsedMs = Date.now() - startedAt;
+
+		expect(cancelCalled).toBe(true);
+		expect(closeCalled).toBe(true);
+		expect(writable.locked).toBe(false);
+		expect(elapsedMs).toBeLessThan(450);
+	});
+
 	it('reports received row count on incomplete dump timeout', async () => {
 		let controller: ReadableStreamDefaultController<Uint8Array>;
 		const readable = new ReadableStream<Uint8Array>({

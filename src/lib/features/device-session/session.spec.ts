@@ -408,6 +408,32 @@ describe('DeviceSession bridge lifecycle', () => {
 		await waitFor(() => session.status.kind === 'error');
 		expect(session.status).toEqual({ kind: 'error', error: { code: 'version-mismatch' } });
 	});
+
+	it('aborts a silent WebSocket handshake immediately on cancel instead of waiting for deadline', async () => {
+		const server = await startTestWsServer(() => {
+			// Intentionally silent: never sends ready frame
+		});
+		activeServers.push(server);
+
+		const session = createDeviceSession({
+			initialMode: 'bridge',
+			initialBridgeWsUrl: server.url,
+			connectTimeoutMs: 700,
+			serial: null
+		});
+		activeSessions.push(session);
+
+		session.connect();
+		await waitFor(() => server.sockets.length === 1);
+		expect(session.status).toEqual({ kind: 'connecting' });
+
+		const startedAt = Date.now();
+		await session.cancel();
+		const elapsedMs = Date.now() - startedAt;
+
+		expect(session.status).toEqual({ kind: 'idle' });
+		expect(elapsedMs).toBeLessThan(150);
+	});
 });
 
 function makeSerialDumpBytes(seed: number): Uint8Array {
@@ -488,5 +514,127 @@ describe('DeviceSession serial 1-click connect', () => {
 
 		await waitFor(() => session.status.kind === 'idle');
 		expect(session.status).toEqual({ kind: 'idle' });
+	});
+
+	it('discards delayed tail row from a timed-out serial response so it never splices into retry', async () => {
+		const encoder = new TextEncoder();
+		let controller!: ReadableStreamDefaultController<Uint8Array>;
+		let writeCount = 0;
+
+		const formatRow = (row: number, fillByte: number): Uint8Array => {
+			const offset = row * 16;
+			const bytes = Array.from({ length: 16 }, () =>
+				(fillByte & 0xff).toString(16).padStart(2, '0')
+			).join(' ');
+			return encoder.encode(`${offset.toString(16).padStart(2, '0')}: ${bytes}\r\n`);
+		};
+
+		const readable = new ReadableStream<Uint8Array>({
+			start(next) {
+				controller = next;
+			}
+		});
+		const writable = new WritableStream<Uint8Array>({
+			write() {
+				writeCount += 1;
+				if (writeCount === 1) {
+					for (let row = 0; row < 15; row += 1) {
+						controller.enqueue(formatRow(row, 0xaa));
+					}
+					return;
+				}
+				// Delayed final row from timed-out response A arrives first, then full response B
+				controller.enqueue(formatRow(15, 0xaa));
+				for (let row = 0; row < 16; row += 1) {
+					controller.enqueue(formatRow(row, 0x5b));
+				}
+			}
+		});
+		const port = {
+			readable,
+			writable,
+			getInfo: () => ({ usbVendorId: 0x1234, usbProductId: 0x5678 }),
+			open: async () => undefined,
+			close: async () => undefined
+		} as unknown as SerialPort;
+
+		const serial = {
+			getPorts: async () => [port],
+			requestPort: async () => port,
+			addEventListener: () => undefined,
+			removeEventListener: () => undefined
+		} as unknown as Serial;
+
+		const session = createDeviceSession({
+			initialMode: 'serial',
+			initialIntervalMs: 100,
+			requestTimeoutMs: 40,
+			serial
+		});
+		activeSessions.push(session);
+		await session.refreshPorts();
+
+		session.connect();
+		await waitFor(() => session.status.kind === 'error');
+		expect(session.status).toEqual({
+			kind: 'error',
+			error: { code: 'incomplete', detail: '15/16' }
+		});
+
+		await waitFor(() => session.status.kind === 'live');
+		expect(session.frame.read(0x00)).toBe(0x5b);
+		expect(session.frame.read(0xff)).toBe(0x5b);
+	});
+
+	it('clears selectedPortIndex instead of silently switching to another identical VID:PID port on disconnect', async () => {
+		let portAOpens = 0;
+		const portA = makeFakeSerialPort(0x11);
+		const origPortAOpen = portA.open.bind(portA);
+		portA.open = async (opts: SerialOptions) => {
+			portAOpens += 1;
+			return origPortAOpen(opts);
+		};
+		const portB = makeFakeSerialPort(0x22);
+
+		let authorized: SerialPort[] = [portA, portB];
+		let requestPortCalls = 0;
+		const listeners = new Map<string, Set<() => void>>();
+
+		const serial = {
+			getPorts: async () => authorized,
+			requestPort: async () => {
+				requestPortCalls += 1;
+				return Promise.reject(new DOMException('cancelled', 'AbortError'));
+			},
+			addEventListener: (event: string, fn: () => void) => {
+				const set = listeners.get(event) ?? new Set<() => void>();
+				set.add(fn);
+				listeners.set(event, set);
+			},
+			removeEventListener: (event: string, fn: () => void) => {
+				listeners.get(event)?.delete(fn);
+			}
+		} as unknown as Serial;
+
+		const session = createDeviceSession({ initialMode: 'serial', serial });
+		activeSessions.push(session);
+		await session.refreshPorts();
+		expect(session.ports).toHaveLength(2);
+
+		session.selectPort(1);
+		session.connect();
+		await waitFor(() => session.status.kind === 'live');
+		expect(session.frame.read(0)).toBe(0x22);
+		expect(portAOpens).toBe(0);
+
+		authorized = [portA];
+		for (const fn of listeners.get('disconnect') ?? []) fn();
+		await waitFor(() => session.status.kind === 'error');
+		expect(session.status).toEqual({ kind: 'error', error: { code: 'port-lost' } });
+		expect(session.selectedPortIndex).toBe(-1);
+
+		session.retry();
+		await waitFor(() => requestPortCalls === 1 && session.status.kind === 'idle');
+		expect(portAOpens).toBe(0);
 	});
 });

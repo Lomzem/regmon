@@ -79,10 +79,17 @@ export interface SelectionLatencyMetrics {
 	};
 }
 
+export interface GeometrySuite {
+	readonly desktop_1440x900: ViewportGeometry;
+	readonly laptop_1366x768: ViewportGeometry;
+	readonly laptop_1280x720: ViewportGeometry;
+}
+
 export interface RawLogPerfMetrics {
 	readonly warmupSnapshots: number;
 	readonly snapshotsPerBatch: number;
 	readonly verifiedTotalSnapshots: number;
+	readonly verifiedDomBatches: number;
 	readonly rawLogVisible: boolean;
 	readonly rawLogCharsFinal: number;
 	readonly layoutMsPerBatch: NumericSummary;
@@ -143,8 +150,8 @@ export interface BrowserBenchResult {
 	readonly pageErrors: readonly string[];
 	readonly u1_prose: ProseMetrics;
 	readonly u2_u3_geometry: {
-		readonly desktop_1440x900: ViewportGeometry;
-		readonly laptop_1366x768: ViewportGeometry;
+		readonly live: GeometrySuite;
+		readonly bridgePreConnect: GeometrySuite;
 	};
 	readonly u6_to_u10_efficiency: EfficiencyMetrics;
 	readonly p4_selection_latency: SelectionLatencyMetrics;
@@ -628,6 +635,19 @@ async function getInspectorText(page: Page): Promise<string> {
 	});
 }
 
+async function measureGeometrySuite(page: Page): Promise<GeometrySuite> {
+	const desktop = await measureViewportGeometry(page, 1440, 900);
+	const laptop1366 = await measureViewportGeometry(page, 1366, 768);
+	const laptop1280 = await measureViewportGeometry(page, 1280, 720);
+	await page.setViewportSize(DEFAULT_VIEWPORT);
+	await waitTwoFrames(page);
+	return {
+		desktop_1440x900: desktop,
+		laptop_1366x768: laptop1366,
+		laptop_1280x720: laptop1280
+	};
+}
+
 async function measureGeometryAndEfficiency(
 	browser: Browser,
 	siteUrl: string,
@@ -636,8 +656,8 @@ async function measureGeometryAndEfficiency(
 	pageErrors: string[]
 ): Promise<{
 	readonly geometry: {
-		readonly desktop_1440x900: ViewportGeometry;
-		readonly laptop_1366x768: ViewportGeometry;
+		readonly live: GeometrySuite;
+		readonly bridgePreConnect: GeometrySuite;
 	};
 	readonly efficiency: EfficiencyMetrics;
 }> {
@@ -654,12 +674,11 @@ async function measureGeometryAndEfficiency(
 		return cells.length === 256;
 	});
 
-	await connectToMockBridge(page, mockWs);
+	await clickOptionalButton(page, /^(OGP\s+)?Bridge$/i);
+	const bridgePreConnect = await measureGeometrySuite(page);
 
-	const desktop = await measureViewportGeometry(page, 1440, 900);
-	const laptop = await measureViewportGeometry(page, 1366, 768);
-	await page.setViewportSize(DEFAULT_VIEWPORT);
-	await waitTwoFrames(page);
+	await connectToMockBridge(page, mockWs);
+	const live = await measureGeometrySuite(page);
 
 	const gridTabStops = await page.evaluate(() => {
 		const cells = Array.from(
@@ -817,7 +836,7 @@ async function measureGeometryAndEfficiency(
 
 	await session.close();
 	return {
-		geometry: { desktop_1440x900: desktop, laptop_1366x768: laptop },
+		geometry: { live, bridgePreConnect },
 		efficiency: {
 			preSnapshotGridPresent,
 			gridTabStops,
@@ -1151,6 +1170,7 @@ async function measureRawLogPerformance(
 	const heapSamples: number[] = [];
 	const postGcHeapSamples: number[] = [];
 	let verifiedTotalSnapshots = 0;
+	let verifiedDomBatches = 0;
 
 	for (let batch = 0; batch < batches; batch += 1) {
 		await cdp.send('HeapProfiler.collectGarbage');
@@ -1167,6 +1187,21 @@ async function measureRawLogPerformance(
 		if (delivered !== snapshotsPerBatch) {
 			throw new Error(`Expected ${snapshotsPerBatch} delivered snapshots, got ${delivered}`);
 		}
+		const expectedRow0 = mockWs.getLastRawLogLine0();
+		if (!expectedRow0) {
+			throw new Error('Mock bridge did not record expected raw log row 00:');
+		}
+		const domHasLatest = await page.evaluate((marker) => {
+			const el =
+				document.querySelector('[data-testid="raw-log"]') ??
+				document.querySelector('[role="log"]') ??
+				document.querySelector('pre');
+			return (el?.textContent ?? '').includes(marker);
+		}, expectedRow0);
+		if (!domHasLatest) {
+			throw new Error(`Virtualized RawLog DOM missing latest snapshot marker: ${expectedRow0}`);
+		}
+		verifiedDomBatches += 1;
 		verifiedTotalSnapshots += delivered;
 
 		await cdp.send('HeapProfiler.collectGarbage');
@@ -1214,6 +1249,7 @@ async function measureRawLogPerformance(
 		warmupSnapshots,
 		snapshotsPerBatch,
 		verifiedTotalSnapshots,
+		verifiedDomBatches,
 		rawLogVisible: logState.visible,
 		rawLogCharsFinal: logState.chars,
 		layoutMsPerBatch: summarize(layoutPerBatch),

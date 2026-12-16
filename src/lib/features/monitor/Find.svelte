@@ -7,7 +7,13 @@
 	import { cn } from '$lib/utils';
 	import type { MonitorModel } from './model.svelte';
 
-	let { model }: { model: MonitorModel } = $props();
+	let {
+		model,
+		onSelect
+	}: {
+		model: MonitorModel;
+		onSelect?: (address: number) => void;
+	} = $props();
 
 	let inputEl = $state<HTMLInputElement | null>(null);
 	let query = $state('');
@@ -25,6 +31,7 @@
 	function selectHit(address: number): void {
 		model.inspectFromSearch(address);
 		open = false;
+		onSelect?.(address);
 	}
 
 	function clearQuery(): void {

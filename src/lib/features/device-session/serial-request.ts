@@ -23,7 +23,7 @@ export function requestSerialSnapshot(
 	options: SerialSnapshotOptions = {}
 ): Effect.Effect<SnapshotPayload, SerialSnapshotError> {
 	const timeoutMs = options.timeoutMs ?? DEFAULT_SERIAL_TIMEOUT_MS;
-	const assembler = new RegisterDumpAssembler();
+	const assembler = new RegisterDumpAssembler({ requireStartRow0: true });
 	let raw = '';
 
 	const receive: Effect.Effect<SnapshotPayload, SerialReadError> = Effect.suspend(() =>

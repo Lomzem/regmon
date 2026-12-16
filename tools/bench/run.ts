@@ -118,11 +118,17 @@ function printSummary(report: BenchmarkReport): void {
 		console.log(
 			`Bridge (${report.bridge.bridgeScript}, ${report.bridge.ogregSource}, v${r2s.protocolVersion}):`
 		);
+		const r2sPost = r2s.postDumpWaitMs
+			? `${r2s.postDumpWaitMs.median} ms`
+			: 'n/a (v2 single frame)';
+		const r100Post = r100.postDumpWaitMs
+			? `${r100.postDumpWaitMs.median} ms`
+			: 'n/a (v2 single frame)';
 		console.log(
-			`  timeout=2s   (n=${r2s.totalMs.n}): total ${r2s.totalMs.median} ms (p95 ${r2s.totalMs.p95}) | dump ${r2s.firstCompleteDumpMs.median} ms | post-dump wait ${r2s.postDumpWaitMs.median} ms | conns=${r2s.mockPeer.totalConnections} (new=${r2s.mockPeer.connections})`
+			`  timeout=2s   (n=${r2s.totalMs.n}): total ${r2s.totalMs.median} ms (p95 ${r2s.totalMs.p95}) | dump ${r2s.firstCompleteDumpMs.median} ms | post-dump wait ${r2sPost} | conns=${r2s.mockPeer.totalConnections} (new=${r2s.mockPeer.connections})`
 		);
 		console.log(
-			`  timeout=100ms(n=${r100.totalMs.n}): total ${r100.totalMs.median} ms (p95 ${r100.totalMs.p95}) | dump ${r100.firstCompleteDumpMs.median} ms | post-dump wait ${r100.postDumpWaitMs.median} ms | conns=${r100.mockPeer.totalConnections} (new=${r100.mockPeer.connections})`
+			`  timeout=100ms(n=${r100.totalMs.n}): total ${r100.totalMs.median} ms (p95 ${r100.totalMs.p95}) | dump ${r100.firstCompleteDumpMs.median} ms | post-dump wait ${r100Post} | conns=${r100.mockPeer.totalConnections} (new=${r100.mockPeer.connections})`
 		);
 	}
 	if (report.browser) {
@@ -133,11 +139,13 @@ function printSummary(report: BenchmarkReport): void {
 		console.log(
 			`  U1 Prose (page+setup):   ${b.u1_prose.renderedAndSetup.blockCount} blocks, ${b.u1_prose.renderedAndSetup.wordCount} words (all empty states: ${b.u1_prose.allEmptyStates.blockCount} blocks, ${b.u1_prose.allEmptyStates.wordCount} words)`
 		);
+		const liveGeo = b.u2_u3_geometry.live;
+		const preGeo = b.u2_u3_geometry.bridgePreConnect;
 		console.log(
-			`  U2/U3 1440x900:          firstCellY=${b.u2_u3_geometry.desktop_1440x900.firstCellY}px, visible=${b.u2_u3_geometry.desktop_1440x900.completeVisibleCells}/256`
+			`  U2/U3 Live:              1440x900 y=${liveGeo.desktop_1440x900.firstCellY}px (${liveGeo.desktop_1440x900.completeVisibleCells}/256) | 1366x768 y=${liveGeo.laptop_1366x768.firstCellY}px (${liveGeo.laptop_1366x768.completeVisibleCells}/256) | 1280x720 y=${liveGeo.laptop_1280x720.firstCellY}px (${liveGeo.laptop_1280x720.completeVisibleCells}/256)`
 		);
 		console.log(
-			`  U2/U3 1366x768:          firstCellY=${b.u2_u3_geometry.laptop_1366x768.firstCellY}px, visible=${b.u2_u3_geometry.laptop_1366x768.completeVisibleCells}/256`
+			`  U2/U3 Bridge Pre-conn:   1440x900 y=${preGeo.desktop_1440x900.firstCellY}px (${preGeo.desktop_1440x900.completeVisibleCells}/256) | 1366x768 y=${preGeo.laptop_1366x768.firstCellY}px (${preGeo.laptop_1366x768.completeVisibleCells}/256) | 1280x720 y=${preGeo.laptop_1280x720.firstCellY}px (${preGeo.laptop_1280x720.completeVisibleCells}/256)`
 		);
 		console.log(
 			`  U6-U10 Efficiency:       tabStops=${b.u6_to_u10_efficiency.gridTabStops}, arrowNav=${b.u6_to_u10_efficiency.arrowKeyNavigationWorks}, clicks8Adj=${b.u6_to_u10_efficiency.clicksToInspect8Adjacent.totalClicks}, clicksHexDecBin=${b.u6_to_u10_efficiency.clicksToReadHexDecBin.clicks}, copyBridge=${b.u6_to_u10_efficiency.hasBridgeCommandCopyButton}, copyByte=${b.u6_to_u10_efficiency.hasRegisterByteCopyButton}`
@@ -149,7 +157,7 @@ function printSummary(report: BenchmarkReport): void {
 			`  P5 Unrelated (n=${b.p5_unrelated_updates.snapshots}):   inspectorMutations=${b.p5_unrelated_updates.inspectorMutations}, searchListMutations=${b.p5_unrelated_updates.searchListMutations}, verifiedUpdates=${b.p5_unrelated_updates.verifiedGridUpdates}`
 		);
 		console.log(
-			`  P7 RawLog (n=${b.p7_raw_log.layoutMsPerSnapshot.n}x${b.p7_raw_log.snapshotsPerBatch}):   layout ${b.p7_raw_log.layoutMsPerSnapshot.median} ms/snap (p95 ${b.p7_raw_log.layoutMsPerSnapshot.p95}) | isolated ${b.p7_raw_log_isolated.layoutMsPerSnapshot.median} ms/snap (p95 ${b.p7_raw_log_isolated.layoutMsPerSnapshot.p95}) | style ${b.p7_raw_log.recalcStyleMsPerSnapshot.median} ms/snap (iso ${b.p7_raw_log_isolated.recalcStyleMsPerSnapshot.median}) | script ${b.p7_raw_log.scriptMsPerSnapshot.median} ms/snap | elements=${b.p7_raw_log.domElements.median} (cdpNodes=${b.p7_raw_log.domNodes.median})`
+			`  P7 RawLog (n=${b.p7_raw_log.layoutMsPerSnapshot.n}x${b.p7_raw_log.snapshotsPerBatch}, domVerified=${b.p7_raw_log.verifiedDomBatches}/${b.p7_raw_log.layoutMsPerSnapshot.n}): layout ${b.p7_raw_log.layoutMsPerSnapshot.median} ms/snap (p95 ${b.p7_raw_log.layoutMsPerSnapshot.p95}) | isolated ${b.p7_raw_log_isolated.layoutMsPerSnapshot.median} ms/snap (p95 ${b.p7_raw_log_isolated.layoutMsPerSnapshot.p95}) | style ${b.p7_raw_log.recalcStyleMsPerSnapshot.median} ms/snap (iso ${b.p7_raw_log_isolated.recalcStyleMsPerSnapshot.median}) | script ${b.p7_raw_log.scriptMsPerSnapshot.median} ms/snap | elements=${b.p7_raw_log.domElements.median} (cdpNodes=${b.p7_raw_log.domNodes.median})`
 		);
 		console.log(
 			`  P9 SparseGrid (n=${b.p9_sparse_grid_mutations.totalMutationsPerRun.n}x${b.p9_sparse_grid_mutations.snapshotsPerRun}):  ${b.p9_sparse_grid_mutations.totalMutationsPerRun.median} mutations/20snaps (${b.p9_sparse_grid_mutations.mutationsPerSnapshot.median}/snap, cells=${b.p9_sparse_grid_mutations.distinctCellsMutatedPerRun.median}) | script ${b.p9_sparse_grid_mutations.scriptMsPerSnapshot.median} ms/snap | style ${b.p9_sparse_grid_mutations.recalcStyleMsPerSnapshot.median} ms/snap | layout ${b.p9_sparse_grid_mutations.layoutMsPerSnapshot.median} ms/snap`

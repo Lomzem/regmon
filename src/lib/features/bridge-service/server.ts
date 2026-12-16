@@ -77,7 +77,8 @@ function handleSnapshotRequest(
 				type: 'error',
 				id,
 				code: result.left.code,
-				message: result.left.message
+				message: result.left.message,
+				...(result.left.detail ? { detail: result.left.detail } : {})
 			});
 			return;
 		}
