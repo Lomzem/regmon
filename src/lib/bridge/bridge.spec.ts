@@ -58,6 +58,13 @@ function createStubExecutable(dir: string, name: string, scriptBody: string): st
 	return filePath;
 }
 
+function createShellStubExecutable(dir: string, name: string, scriptBody: string): string {
+	const filePath = join(dir, name);
+	writeFileSync(filePath, `#!/bin/sh\n${scriptBody}\n`, 'utf8');
+	chmodSync(filePath, 0o755);
+	return filePath;
+}
+
 function startBridgeProcess(extraArgs: readonly string[]): Promise<RunningBridge> {
 	return new Promise((resolveReady, rejectReady) => {
 		const child = spawn('bun', [BRIDGE_SCRIPT, ...extraArgs], {
@@ -525,6 +532,127 @@ await Bun.sleep(30_000);`
 
 		const childPid = Number.parseInt(readFileSync(pidFile, 'utf8').trim(), 10);
 		await waitFor(() => !isProcessAlive(childPid));
+		expect(isProcessAlive(childPid)).toBe(false);
+	});
+
+	it('forcibly kills a SIGTERM-ignoring subprocess on deadline expiry and emits error promptly', async () => {
+		const dir = createTempDir();
+		const pidFile = join(dir, 'sigterm-timeout.pid');
+		const stub = createShellStubExecutable(
+			dir,
+			'ogreg-ignore-term-timeout',
+			`trap '' TERM
+printf '%s' "$$" > ${JSON.stringify(`${pidFile}.tmp`)}
+mv ${JSON.stringify(`${pidFile}.tmp`)} ${JSON.stringify(pidFile)}
+while true; do sleep 1; done`
+		);
+		const bridge = await startBridgeProcess([
+			'--host',
+			'10.0.0.5',
+			'--slot',
+			'3',
+			'--listen-port',
+			'0',
+			'--deadline-ms',
+			'150',
+			'--ogreg-bin',
+			stub
+		]);
+
+		const ws = new NativeWebSocket(bridge.url, {
+			headers: { origin: 'http://localhost:5173' }
+		});
+		const observedFrames: BridgeServerMessage[] = [];
+		ws.addEventListener('message', (event) => {
+			if (typeof event.data !== 'string') return;
+			const parsed = Effect.runSync(Effect.either(parseServerMessage(event.data)));
+			if (Either.isRight(parsed)) observedFrames.push(parsed.right);
+		});
+
+		await new Promise<void>((resolveOpen) => {
+			ws.addEventListener('open', () => resolveOpen(), { once: true });
+		});
+
+		const startedAt = Date.now();
+		ws.send(
+			JSON.stringify({
+				version: BRIDGE_PROTOCOL_VERSION,
+				type: 'snapshot',
+				id: 'sigterm-timeout-1'
+			})
+		);
+
+		await waitFor(() => existsSync(pidFile));
+		const childPid = Number.parseInt(readFileSync(pidFile, 'utf8').trim(), 10);
+
+		await waitFor(
+			() =>
+				observedFrames.some((frame) => frame.type === 'error' && frame.id === 'sigterm-timeout-1'),
+			1_500
+		);
+		const elapsedMs = Date.now() - startedAt;
+		expect(elapsedMs).toBeLessThan(1_000);
+
+		await waitFor(() => !isProcessAlive(childPid), 1_000);
+		expect(isProcessAlive(childPid)).toBe(false);
+
+		await new Promise<void>((resolveDelay) => setTimeout(resolveDelay, 100));
+		const terminalFrames = observedFrames.filter(
+			(frame) => frame.type === 'error' || frame.type === 'done'
+		);
+		expect(terminalFrames).toEqual([
+			{
+				version: BRIDGE_PROTOCOL_VERSION,
+				type: 'error',
+				id: 'sigterm-timeout-1',
+				message: 'ogreg timed out after 150 ms'
+			}
+		]);
+		ws.close();
+	});
+
+	it('forcibly kills a SIGTERM-ignoring subprocess when the WebSocket client disconnects', async () => {
+		const dir = createTempDir();
+		const pidFile = join(dir, 'sigterm-disconnect.pid');
+		const stub = createShellStubExecutable(
+			dir,
+			'ogreg-ignore-term-disconnect',
+			`trap '' TERM
+printf '%s' "$$" > ${JSON.stringify(`${pidFile}.tmp`)}
+mv ${JSON.stringify(`${pidFile}.tmp`)} ${JSON.stringify(pidFile)}
+while true; do sleep 1; done`
+		);
+		const bridge = await startBridgeProcess([
+			'--host',
+			'10.0.0.5',
+			'--slot',
+			'3',
+			'--listen-port',
+			'0',
+			'--ogreg-bin',
+			stub
+		]);
+
+		const ws = new NativeWebSocket(bridge.url, {
+			headers: { origin: 'http://localhost:5173' }
+		});
+		await new Promise<void>((resolveOpen) => {
+			ws.addEventListener('open', () => resolveOpen(), { once: true });
+		});
+		ws.send(
+			JSON.stringify({
+				version: BRIDGE_PROTOCOL_VERSION,
+				type: 'snapshot',
+				id: 'sigterm-disconnect-1'
+			})
+		);
+
+		await waitFor(() => existsSync(pidFile));
+		const childPid = Number.parseInt(readFileSync(pidFile, 'utf8').trim(), 10);
+		expect(isProcessAlive(childPid)).toBe(true);
+
+		ws.close();
+		await waitFor(() => !isProcessAlive(childPid), 1_000);
 		expect(isProcessAlive(childPid)).toBe(false);
 	});
 });

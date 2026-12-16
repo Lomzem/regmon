@@ -37,8 +37,7 @@ interface ActiveSnapshot {
 	readonly id: string;
 	readonly proc: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
 	readonly timer: ReturnType<typeof setTimeout>;
-	cancelled: boolean;
-	timedOut: boolean;
+	settled: boolean;
 }
 
 interface BridgeSocketData {
@@ -271,7 +270,7 @@ async function pumpStdout(
 	for (;;) {
 		const step = await reader.read();
 		if (step.done) break;
-		if (active.cancelled || active.timedOut) {
+		if (active.settled) {
 			await reader.cancel().catch(() => undefined);
 			return;
 		}
@@ -282,7 +281,7 @@ async function pumpStdout(
 	}
 
 	const trailing = decoder.decode();
-	if (trailing.length > 0 && !active.cancelled && !active.timedOut) {
+	if (trailing.length > 0 && !active.settled) {
 		sendFrame(ws, {
 			version: BRIDGE_PROTOCOL_VERSION,
 			type: 'chunk',
@@ -292,35 +291,55 @@ async function pumpStdout(
 	}
 }
 
-function killActiveSnapshot(ws: Bun.ServerWebSocket<BridgeSocketData>): void {
+function forceKillProcess(proc: Bun.Subprocess<'ignore', 'pipe', 'pipe'>): void {
+	Effect.runSync(Effect.ignore(Effect.try(() => proc.kill('SIGKILL'))));
+}
+
+function killActiveSnapshot(
+	ws: Bun.ServerWebSocket<BridgeSocketData>,
+	activeSnapshots: Set<ActiveSnapshot>
+): void {
 	const active = ws.data.active;
 	if (!active) return;
-	active.cancelled = true;
+	active.settled = true;
+	activeSnapshots.delete(active);
 	clearTimeout(active.timer);
 	ws.data.active = null;
-	active.proc.kill();
+	forceKillProcess(active.proc);
+}
+
+function expireActiveSnapshot(
+	ws: Bun.ServerWebSocket<BridgeSocketData>,
+	active: ActiveSnapshot,
+	activeSnapshots: Set<ActiveSnapshot>,
+	deadlineMs: number
+): void {
+	if (active.settled) return;
+	active.settled = true;
+	activeSnapshots.delete(active);
+	clearTimeout(active.timer);
+	if (ws.data.active === active) ws.data.active = null;
+	forceKillProcess(active.proc);
+	sendFrame(ws, {
+		version: BRIDGE_PROTOCOL_VERSION,
+		type: 'error',
+		id: active.id,
+		message: `ogreg timed out after ${deadlineMs} ms`
+	});
 }
 
 function finishSnapshotRun(
 	ws: Bun.ServerWebSocket<BridgeSocketData>,
 	active: ActiveSnapshot,
-	config: BridgeServerConfig,
+	activeSnapshots: Set<ActiveSnapshot>,
 	stderrText: string,
 	exitCode: number
 ): void {
+	activeSnapshots.delete(active);
 	clearTimeout(active.timer);
 	if (ws.data.active === active) ws.data.active = null;
-	if (active.cancelled) return;
-
-	if (active.timedOut) {
-		sendFrame(ws, {
-			version: BRIDGE_PROTOCOL_VERSION,
-			type: 'error',
-			id: active.id,
-			message: `ogreg timed out after ${config.deadlineMs} ms`
-		});
-		return;
-	}
+	if (active.settled) return;
+	active.settled = true;
 
 	if (exitCode === 0) {
 		sendFrame(ws, { version: BRIDGE_PROTOCOL_VERSION, type: 'done', id: active.id });
@@ -339,7 +358,8 @@ function finishSnapshotRun(
 function runSnapshot(
 	ws: Bun.ServerWebSocket<BridgeSocketData>,
 	id: string,
-	config: BridgeServerConfig
+	config: BridgeServerConfig,
+	activeSnapshots: Set<ActiveSnapshot>
 ): void {
 	const spawned = Effect.runSync(
 		Effect.either(
@@ -370,13 +390,12 @@ function runSnapshot(
 	const active: ActiveSnapshot = {
 		id,
 		proc,
-		cancelled: false,
-		timedOut: false,
+		settled: false,
 		timer: setTimeout(() => {
-			active.timedOut = true;
-			proc.kill();
+			expireActiveSnapshot(ws, active, activeSnapshots, config.deadlineMs);
 		}, config.deadlineMs)
 	};
+	activeSnapshots.add(active);
 	ws.data.active = active;
 
 	const stdoutTask = pumpStdout(proc.stdout, ws, active);
@@ -384,18 +403,21 @@ function runSnapshot(
 
 	void Promise.all([stdoutTask, stderrTask, proc.exited])
 		.then(([, stderrText, exitCode]) => {
-			finishSnapshotRun(ws, active, config, stderrText, exitCode);
+			finishSnapshotRun(ws, active, activeSnapshots, stderrText, exitCode);
 		})
 		.catch((cause: unknown) => {
+			activeSnapshots.delete(active);
 			clearTimeout(active.timer);
 			if (ws.data.active === active) ws.data.active = null;
-			if (active.cancelled) return;
+			if (active.settled) return;
+			active.settled = true;
 			const message = cause instanceof Error ? cause.message : 'Bridge subprocess stream failed';
 			sendFrame(ws, { version: BRIDGE_PROTOCOL_VERSION, type: 'error', id, message });
 		});
 }
 
 export function startBridgeServer(config: BridgeServerConfig): BridgeServerHandle {
+	const activeSnapshots = new Set<ActiveSnapshot>();
 	const server = Bun.serve<BridgeSocketData>({
 		hostname: '127.0.0.1',
 		port: config.listenPort,
@@ -440,10 +462,10 @@ export function startBridgeServer(config: BridgeServerConfig): BridgeServerHandl
 					});
 					return;
 				}
-				runSnapshot(ws, parsed.right.id, config);
+				runSnapshot(ws, parsed.right.id, config, activeSnapshots);
 			},
 			close(ws) {
-				killActiveSnapshot(ws);
+				killActiveSnapshot(ws, activeSnapshots);
 			}
 		}
 	});
@@ -454,6 +476,12 @@ export function startBridgeServer(config: BridgeServerConfig): BridgeServerHandl
 		port,
 		url: `ws://127.0.0.1:${port}`,
 		stop: () => {
+			for (const active of activeSnapshots) {
+				active.settled = true;
+				clearTimeout(active.timer);
+				forceKillProcess(active.proc);
+			}
+			activeSnapshots.clear();
 			void server.stop(true);
 		}
 	};

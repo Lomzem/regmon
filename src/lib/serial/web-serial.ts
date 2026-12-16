@@ -210,7 +210,6 @@ function createManagedSerialConnection(
 				yield* Fiber.interrupt(pumpFiber);
 				yield* releaseReader();
 				yield* Effect.ignore(Effect.try(() => writer.releaseLock()));
-				// Scope cleanup is best-effort after detach.
 				yield* Effect.ignore(Effect.tryPromise(() => port.close()));
 			});
 		}
