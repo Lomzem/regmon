@@ -1,20 +1,24 @@
-import { chmodSync, existsSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import {
 	checksumBytes,
 	formatFpgaraDump,
+	formatLowerHexByte,
 	mutateSingleByte,
 	summarize,
 	type NumericSummary
 } from './stats';
 
 export const OGP_SYNC = 0xbad2ace5;
+export const OGP_CONTROLLER_ADDR = 0x10;
 export const OGP_HANDSHAKE_REQ = 0x4a;
 export const OGP_HANDSHAKE_ACK = 0xca;
 export const OGP_COMMAND_REQ = 0x44;
 export const OGP_PRINT_FRAME = 0x00;
 export const OGP_COMMAND_ACK = 0xc4;
+
+export const DEFAULT_FPGARA_SLOT = 1;
+export const DEFAULT_REG_READ_SLOT = 14;
+
+export type MockOgpPayloadMode = 'baseline' | 'increment' | 'raw-log' | 'sparse' | 'unrelated';
 
 export interface OgpFrame {
 	readonly source: number;
@@ -24,10 +28,27 @@ export interface OgpFrame {
 	readonly length: number;
 }
 
+export interface SparseMutationState {
+	readonly address: number;
+	readonly value: number;
+	readonly sequence: number;
+}
+
+export interface MockOgpPeerOptions {
+	readonly fpgaraSlot?: number;
+	readonly regReadSlot?: number;
+	readonly regReadBytes?: Uint8Array;
+	readonly mode?: MockOgpPayloadMode;
+	readonly delayMs?: number;
+}
+
 export interface MockOgpPeerMetrics {
 	readonly connections: number;
 	readonly totalConnections: number;
 	readonly commands: number;
+	readonly fpgaraCommands: number;
+	readonly fpgaraAttemptsOnRegReadSlot: number;
+	readonly fpgarrCommands: number;
 	readonly frames: number;
 	readonly serviceMs: NumericSummary;
 	readonly lastChecksum: number;
@@ -35,23 +56,35 @@ export interface MockOgpPeerMetrics {
 
 export interface MockOgpPeerHandle {
 	readonly port: number;
-	readonly nextExpectedSnapshot: () => {
+	readonly fpgaraSlot: number;
+	readonly regReadSlot: number;
+	readonly nextExpectedFpgaraSnapshot: () => {
 		readonly bytes: Uint8Array;
 		readonly checksum: number;
 	};
+	readonly regReadExpectedSnapshot: () => {
+		readonly bytes: Uint8Array;
+		readonly checksum: number;
+	};
+	readonly setMode: (mode: MockOgpPayloadMode) => void;
+	readonly setDelayMs: (delayMs: number) => void;
+	readonly resetSparse: () => void;
+	readonly getCommandCount: () => number;
+	readonly getLastSparseMutation: () => SparseMutationState | null;
+	readonly getLastRawLogLine0: () => string | null;
+	readonly waitForCommandCount: (target: number, timeoutMs?: number) => Promise<void>;
 	readonly metrics: () => MockOgpPeerMetrics;
 	readonly resetMetrics: () => void;
 	readonly stop: () => void;
 }
 
-export interface ResolvedOgregBinary {
-	readonly path: string;
-	readonly source: 'explicit' | 'real-ogreg' | 'stub';
-}
-
 interface PeerSocketData {
 	buffer: Buffer;
+	closed: boolean;
 }
+
+const REG_READ_CMD_RE = /^fpgarr\s+0x([0-9a-fA-F]+)$/;
+const EMPTY_SUMMARY: NumericSummary = { n: 0, median: 0, p95: 0, min: 0, max: 0, samples: [] };
 
 export function encodeOgpFrame(
 	source: number,
@@ -85,7 +118,66 @@ export function decodeOgpFrame(data: Buffer): OgpFrame | null {
 	};
 }
 
+function buildDefaultRegReadBytes(baseBytes: Uint8Array): Uint8Array {
+	const out = new Uint8Array(256);
+	for (let index = 0; index < 256; index += 1) {
+		out[index] = (baseBytes[index] ^ ((index * 7) & 0xff) ^ 0x5a) & 0xff;
+	}
+	return out;
+}
+
+function buildNineFrameDump(
+	source: number,
+	dumpText: string
+): {
+	readonly reply: Buffer;
+	readonly frameCount: number;
+} {
+	const lines = dumpText.trimEnd().split('\n');
+	const parts: Buffer[] = [];
+	for (let index = 0; index < lines.length; index += 2) {
+		const chunk = `${lines.slice(index, index + 2).join('\n')}\n\0`;
+		parts.push(encodeOgpFrame(source, 1, OGP_PRINT_FRAME, Buffer.from(chunk, 'utf8')));
+	}
+	parts.push(encodeOgpFrame(source, 1, OGP_COMMAND_ACK, Buffer.from([0])));
+	return { reply: Buffer.concat(parts), frameCount: parts.length };
+}
+
+function buildRegReadRejectReply(source: number): {
+	readonly reply: Buffer;
+	readonly frameCount: number;
+} {
+	const parts = [
+		encodeOgpFrame(source, 1, OGP_PRINT_FRAME, Buffer.from('Unrecognized input: fpgara\0', 'utf8')),
+		encodeOgpFrame(
+			source,
+			1,
+			OGP_PRINT_FRAME,
+			Buffer.from('type "help" for list of available commands\0', 'utf8')
+		),
+		encodeOgpFrame(source, 1, OGP_COMMAND_ACK, Buffer.from([0]))
+	];
+	return { reply: Buffer.concat(parts), frameCount: parts.length };
+}
+
+function buildRegReadValueReply(
+	source: number,
+	address: number,
+	value: number
+): {
+	readonly reply: Buffer;
+	readonly frameCount: number;
+} {
+	const text = `Register 0x${address.toString(16)} = 0x${formatLowerHexByte(value)}\0`;
+	const parts = [
+		encodeOgpFrame(source, 1, OGP_PRINT_FRAME, Buffer.from(text, 'utf8')),
+		encodeOgpFrame(source, 1, OGP_COMMAND_ACK, Buffer.from([0]))
+	];
+	return { reply: Buffer.concat(parts), frameCount: parts.length };
+}
+
 function writeFullBuffer(socket: Bun.Socket<PeerSocketData>, payload: Buffer): void {
+	if (socket.data.closed) return;
 	const written = socket.write(payload);
 	if (written !== payload.length) {
 		throw new Error(`Partial OGP mock socket write: ${written}/${payload.length}`);
@@ -93,36 +185,152 @@ function writeFullBuffer(socket: Bun.Socket<PeerSocketData>, payload: Buffer): v
 	socket.flush();
 }
 
-export function startMockOgpPeer(baseBytes: Uint8Array): MockOgpPeerHandle {
+function stripNullTerminator(payload: Uint8Array): string {
+	const end =
+		payload.length > 0 && payload[payload.length - 1] === 0 ? payload.length - 1 : payload.length;
+	return Buffer.from(payload.subarray(0, end)).toString('utf8');
+}
+
+export function startMockOgpPeer(
+	baseBytes: Uint8Array,
+	options: MockOgpPeerOptions = {}
+): MockOgpPeerHandle {
+	const fpgaraSlot = options.fpgaraSlot ?? DEFAULT_FPGARA_SLOT;
+	const regReadSlot = options.regReadSlot ?? DEFAULT_REG_READ_SLOT;
+	const regReadBytes = (options.regReadBytes ?? buildDefaultRegReadBytes(baseBytes)).slice();
+	const regReadChecksum = checksumBytes(regReadBytes);
+
+	let mode: MockOgpPayloadMode = options.mode ?? 'increment';
+	let delayMs = options.delayMs ?? 0;
 	let connections = 0;
 	let totalConnections = 0;
 	let commands = 0;
+	let fpgaraCommands = 0;
+	let fpgaraAttemptsOnRegReadSlot = 0;
+	let fpgarrCommands = 0;
 	let frames = 0;
 	let sequence = 0;
+	let rawSeq = 0;
+	let sparseIndex = 0;
+	let sparseBytes: Uint8Array = baseBytes.slice();
+	let lastSparseMutation: SparseMutationState | null = null;
+	let lastRawLogLine0: string | null = null;
 	let lastChecksum = 0;
 	const serviceSamples: number[] = [];
+	const waiters = new Set<() => void>();
+	const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
 
-	function buildReplyForFrame(frame: OgpFrame): Buffer {
+	function notifyWaiters(): void {
+		for (const wake of waiters) {
+			wake();
+		}
+	}
+
+	function nextFpgaraBytes(): Uint8Array {
+		if (mode === 'baseline') return baseBytes.slice();
+		if (mode === 'increment') {
+			sequence += 1;
+			return mutateSingleByte(baseBytes, 0, sequence);
+		}
+		if (mode === 'raw-log') {
+			rawSeq += 1;
+			return mutateSingleByte(baseBytes, 0, rawSeq);
+		}
+		const address = mode === 'unrelated' ? 0x10 + (sparseIndex % 100) : sparseIndex & 0xff;
+		sparseIndex += 1;
+		sparseBytes = mutateSingleByte(sparseBytes, address, 1);
+		lastSparseMutation = { address, value: sparseBytes[address], sequence: sparseIndex };
+		return sparseBytes.slice();
+	}
+
+	function handleRegReadSlotCommand(
+		source: number,
+		commandText: string
+	): { readonly reply: Buffer; readonly frameCount: number } {
+		if (commandText === 'fpgara') {
+			fpgaraAttemptsOnRegReadSlot += 1;
+			commands += 1;
+			return buildRegReadRejectReply(source);
+		}
+		const match = REG_READ_CMD_RE.exec(commandText);
+		if (!match) {
+			throw new Error(`Unexpected reg-read slot command: ${JSON.stringify(commandText)}`);
+		}
+		const addr = Number.parseInt(match[1], 16);
+		if (addr < 0 || addr > 255) {
+			throw new Error(`Out-of-range reg-read address: 0x${addr.toString(16)}`);
+		}
+		fpgarrCommands += 1;
+		commands += 1;
+		return buildRegReadValueReply(source, addr, regReadBytes[addr]);
+	}
+
+	function handleFpgaraSlotCommand(
+		source: number,
+		commandText: string
+	): { readonly reply: Buffer; readonly frameCount: number } {
+		if (commandText !== 'fpgara') {
+			throw new Error(`Unexpected fpgara slot command: ${JSON.stringify(commandText)}`);
+		}
+		fpgaraCommands += 1;
+		commands += 1;
+		const nextBytes = nextFpgaraBytes();
+		lastChecksum = checksumBytes(nextBytes);
+		const dumpText = formatFpgaraDump(nextBytes);
+		const row0Match = /^00:\s+.+$/m.exec(dumpText);
+		lastRawLogLine0 = row0Match ? row0Match[0].trim() : null;
+		return buildNineFrameDump(source, dumpText);
+	}
+
+	function buildReplyForFrame(frame: OgpFrame): {
+		readonly reply: Buffer;
+		readonly frameCount: number;
+		readonly isCommand: boolean;
+	} {
 		if (frame.kind === OGP_HANDSHAKE_REQ) {
-			return encodeOgpFrame(0x10, 1, OGP_HANDSHAKE_ACK, Buffer.from([0, 255, 3, 2, 0, 1]));
+			return {
+				reply: encodeOgpFrame(
+					OGP_CONTROLLER_ADDR,
+					1,
+					OGP_HANDSHAKE_ACK,
+					Buffer.from([0, 255, 3, 2, 0, 1])
+				),
+				frameCount: 1,
+				isCommand: false
+			};
 		}
 		if (frame.kind !== OGP_COMMAND_REQ) {
 			throw new Error(`Unexpected OGP frame kind: 0x${frame.kind.toString(16)}`);
 		}
-		const commandText = Buffer.from(frame.payload).toString('utf8');
-		if (commandText !== 'fpgara\0') {
-			throw new Error(`Unexpected OGP command payload: ${JSON.stringify(commandText)}`);
+		const slot = frame.dest - OGP_CONTROLLER_ADDR;
+		const commandText = stripNullTerminator(frame.payload);
+		const result =
+			slot === regReadSlot
+				? handleRegReadSlotCommand(frame.dest, commandText)
+				: handleFpgaraSlotCommand(frame.dest, commandText);
+		return { ...result, isCommand: true };
+	}
+
+	function dispatchReply(
+		socket: Bun.Socket<PeerSocketData>,
+		reply: Buffer,
+		isCommand: boolean,
+		started: number
+	): void {
+		const sendNow = (): void => {
+			writeFullBuffer(socket, reply);
+			serviceSamples.push(performance.now() - started);
+			if (isCommand) notifyWaiters();
+		};
+		if (isCommand && delayMs > 0) {
+			const timer = setTimeout(() => {
+				pendingTimers.delete(timer);
+				sendNow();
+			}, delayMs);
+			pendingTimers.add(timer);
+			return;
 		}
-		sequence += 1;
-		commands += 1;
-		const nextBytes = mutateSingleByte(baseBytes, 0, sequence);
-		lastChecksum = checksumBytes(nextBytes);
-		const dumpPayload = Buffer.from(`${formatFpgaraDump(nextBytes)}\0`, 'utf8');
-		frames += 2;
-		return Buffer.concat([
-			encodeOgpFrame(0x12, 1, OGP_PRINT_FRAME, dumpPayload),
-			encodeOgpFrame(0x12, 1, OGP_COMMAND_ACK, Buffer.from([0]))
-		]);
+		sendNow();
 	}
 
 	function drainFrames(socket: Bun.Socket<PeerSocketData>): void {
@@ -131,9 +339,9 @@ export function startMockOgpPeer(baseBytes: Uint8Array): MockOgpPeerHandle {
 			if (!frame) return;
 			socket.data.buffer = socket.data.buffer.subarray(frame.length);
 			const started = performance.now();
-			const reply = buildReplyForFrame(frame);
-			writeFullBuffer(socket, reply);
-			serviceSamples.push(performance.now() - started);
+			const built = buildReplyForFrame(frame);
+			frames += built.frameCount;
+			dispatchReply(socket, built.reply, built.isCommand, started);
 		}
 	}
 
@@ -144,65 +352,88 @@ export function startMockOgpPeer(baseBytes: Uint8Array): MockOgpPeerHandle {
 			open(socket) {
 				connections += 1;
 				totalConnections += 1;
-				socket.data = { buffer: Buffer.alloc(0) };
+				socket.data = { buffer: Buffer.alloc(0), closed: false };
 				socket.setNoDelay(true);
 			},
 			data(socket, chunk) {
 				socket.data.buffer = Buffer.concat([socket.data.buffer, chunk]);
 				drainFrames(socket);
+			},
+			close(socket) {
+				socket.data.closed = true;
 			}
 		}
 	});
 
 	return {
 		port: server.port,
-		nextExpectedSnapshot: () => {
-			const bytes = mutateSingleByte(baseBytes, 0, sequence + 1);
+		fpgaraSlot,
+		regReadSlot,
+		nextExpectedFpgaraSnapshot: () => {
+			const bytes =
+				mode === 'baseline' ? baseBytes.slice() : mutateSingleByte(baseBytes, 0, sequence + 1);
 			return { bytes, checksum: checksumBytes(bytes) };
+		},
+		regReadExpectedSnapshot: () => ({
+			bytes: regReadBytes.slice(),
+			checksum: regReadChecksum
+		}),
+		setMode: (nextMode) => {
+			mode = nextMode;
+		},
+		setDelayMs: (nextDelayMs) => {
+			delayMs = Math.max(0, nextDelayMs);
+		},
+		resetSparse: () => {
+			sparseIndex = 0;
+			sparseBytes = baseBytes.slice();
+			lastSparseMutation = null;
+		},
+		getCommandCount: () => commands,
+		getLastSparseMutation: () => lastSparseMutation,
+		getLastRawLogLine0: () => lastRawLogLine0,
+		waitForCommandCount: (target, timeoutMs = 5_000) => {
+			if (commands >= target) return Promise.resolve();
+			return new Promise<void>((resolve, reject) => {
+				const timer = setTimeout(() => {
+					waiters.delete(check);
+					reject(new Error(`Timed out waiting for OGP command ${target} (at ${commands})`));
+				}, timeoutMs);
+				const check = (): void => {
+					if (commands < target) return;
+					clearTimeout(timer);
+					waiters.delete(check);
+					resolve();
+				};
+				waiters.add(check);
+			});
 		},
 		metrics: () => ({
 			connections,
 			totalConnections,
 			commands,
+			fpgaraCommands,
+			fpgaraAttemptsOnRegReadSlot,
+			fpgarrCommands,
 			frames,
-			serviceMs:
-				serviceSamples.length > 0
-					? summarize(serviceSamples)
-					: { n: 0, median: 0, p95: 0, min: 0, max: 0, samples: [] },
+			serviceMs: serviceSamples.length > 0 ? summarize(serviceSamples) : EMPTY_SUMMARY,
 			lastChecksum
 		}),
 		resetMetrics: () => {
 			connections = 0;
 			commands = 0;
+			fpgaraCommands = 0;
+			fpgaraAttemptsOnRegReadSlot = 0;
+			fpgarrCommands = 0;
 			frames = 0;
 			serviceSamples.length = 0;
 		},
 		stop: () => {
+			for (const timer of pendingTimers) {
+				clearTimeout(timer);
+			}
+			pendingTimers.clear();
 			server.stop(true);
 		}
 	};
-}
-
-export function resolveOgregBinary(rootDir: string, explicitPath?: string): ResolvedOgregBinary {
-	if (explicitPath && explicitPath.length > 0) {
-		return { path: explicitPath, source: 'explicit' };
-	}
-	const envPath = process.env.OGREG_BIN;
-	if (envPath && existsSync(envPath)) {
-		return { path: envPath, source: 'explicit' };
-	}
-	const auditBinary = '/tmp/regmon-ux-perf/ogreg-target/release/ogreg';
-	if (existsSync(auditBinary)) {
-		return { path: auditBinary, source: 'real-ogreg' };
-	}
-	const onPath = Bun.which('ogreg');
-	if (onPath) {
-		return { path: onPath, source: 'real-ogreg' };
-	}
-	const wrapperPath = join(tmpdir(), 'regmon-bench-ogreg-stub.sh');
-	const stubScript = join(rootDir, 'tools', 'bench', 'ogreg-stub.ts');
-	const bunBin = process.execPath;
-	writeFileSync(wrapperPath, `#!/usr/bin/env sh\nexec "${bunBin}" "${stubScript}" "$@"\n`, 'utf8');
-	chmodSync(wrapperPath, 0o755);
-	return { path: wrapperPath, source: 'stub' };
 }

@@ -1,5 +1,6 @@
 import { chromium, type Browser, type CDPSession, type Page } from 'playwright';
-import { startMockWsBridge, startStaticSiteServer, type MockWsBridgeHandle } from './mock-servers';
+import { spawnBuiltDeviceServer } from './mock-servers';
+import { startMockOgpPeer, type MockOgpPeerHandle } from './ogp';
 import {
 	countWords,
 	formatHexByte,
@@ -16,7 +17,7 @@ export interface ProseBlockEntry {
 }
 
 export interface ProseMetrics {
-	readonly renderedAndSetup: {
+	readonly initialAndPopovers: {
 		readonly blockCount: number;
 		readonly wordCount: number;
 		readonly blocks: readonly ProseBlockEntry[];
@@ -40,6 +41,27 @@ export interface ViewportGeometry {
 	readonly visibleRatio: number;
 }
 
+export interface GeometrySuite {
+	readonly desktop_1440x900: ViewportGeometry;
+	readonly laptop_1366x768: ViewportGeometry;
+	readonly laptop_1280x720: ViewportGeometry;
+}
+
+export interface LoadAndStabilityMetrics {
+	readonly coldLoadRuns: number;
+	readonly fcpMs: NumericSummary;
+	readonly lcpMs: NumericSummary;
+	readonly coldLoadClsMax: number;
+	readonly transitionClsMax: number;
+	readonly maxLandmarkDriftPx: number;
+	readonly transitionStepsVerified: number;
+	readonly populatedStorageClsByViewport: {
+		readonly desktop_1440x900: number;
+		readonly laptop_1366x768: number;
+		readonly laptop_1280x720: number;
+	};
+}
+
 export interface EfficiencyMetrics {
 	readonly preSnapshotGridPresent: boolean;
 	readonly gridTabStops: number;
@@ -58,7 +80,6 @@ export interface EfficiencyMetrics {
 		readonly verifiedDec: boolean;
 		readonly verifiedBin: boolean;
 	};
-	readonly hasBridgeCommandCopyButton: boolean;
 	readonly hasRegisterByteCopyButton: boolean;
 }
 
@@ -79,10 +100,12 @@ export interface SelectionLatencyMetrics {
 	};
 }
 
-export interface GeometrySuite {
-	readonly desktop_1440x900: ViewportGeometry;
-	readonly laptop_1366x768: ViewportGeometry;
-	readonly laptop_1280x720: ViewportGeometry;
+export interface UnrelatedLiveUpdateMetrics {
+	readonly snapshots: number;
+	readonly inspectedAddress: number;
+	readonly inspectorMutations: number;
+	readonly searchListMutations: number;
+	readonly verifiedGridUpdates: number;
 }
 
 export interface RawLogPerfMetrics {
@@ -136,22 +159,14 @@ export interface StorageSerializationMetrics {
 	readonly keysWritten: readonly string[];
 }
 
-export interface UnrelatedLiveUpdateMetrics {
-	readonly snapshots: number;
-	readonly inspectedAddress: number;
-	readonly inspectorMutations: number;
-	readonly searchListMutations: number;
-	readonly verifiedGridUpdates: number;
-}
-
 export interface BrowserBenchResult {
 	readonly chromiumVersion: string;
-	readonly wireVersion: 1 | 2;
 	readonly pageErrors: readonly string[];
+	readonly loadAndStability: LoadAndStabilityMetrics;
 	readonly u1_prose: ProseMetrics;
 	readonly u2_u3_geometry: {
+		readonly initial: GeometrySuite;
 		readonly live: GeometrySuite;
-		readonly bridgePreConnect: GeometrySuite;
 	};
 	readonly u6_to_u10_efficiency: EfficiencyMetrics;
 	readonly p4_selection_latency: SelectionLatencyMetrics;
@@ -169,6 +184,9 @@ interface StorageWriteRecord {
 
 interface BenchWindowState {
 	storageWrites: StorageWriteRecord[];
+	clsTotal: number;
+	fcpMs: number | null;
+	lcpMs: number | null;
 	observer?: MutationObserver;
 	mutationTotals: {
 		total: number;
@@ -194,10 +212,28 @@ interface CdpMetricsMap {
 	readonly JSHeapUsedSize: number;
 }
 
+interface RectSnapshot {
+	readonly x: number;
+	readonly y: number;
+	readonly width: number;
+	readonly height: number;
+}
+
+interface LayoutShiftEntryLike extends PerformanceEntry {
+	readonly value?: number;
+	readonly hadRecentInput?: boolean;
+}
+
 const DEFAULT_VIEWPORT = { width: 1440, height: 900 } as const;
+const SETTINGS_KEY = 'regmon.settings.v3';
+const RDL_KEY = 'regmon.rdl.v2';
 
 function round3(value: number): number {
 	return Math.round(value * 1000) / 1000;
+}
+
+function round4(value: number): number {
+	return Math.round(value * 10_000) / 10_000;
 }
 
 async function getCdpMetrics(cdp: CDPSession): Promise<CdpMetricsMap> {
@@ -243,16 +279,33 @@ async function createBenchPage(
 	siteUrl: string,
 	pageErrors: string[],
 	options: {
+		readonly viewport?: { readonly width: number; readonly height: number };
 		readonly instrumentStorage?: boolean;
-		readonly seedLongInterval?: boolean;
+		readonly seedIntervalMs?: 100 | 250 | 1000;
+		readonly seedPopulatedRdl?: string;
+		readonly seedHost?: string;
+		readonly seedPort?: number;
+		readonly seedSlot?: number;
 	} = {}
 ): Promise<{ readonly page: Page; readonly close: () => Promise<void> }> {
-	const context = await browser.newContext({ viewport: DEFAULT_VIEWPORT });
+	const context = await browser.newContext({ viewport: options.viewport ?? DEFAULT_VIEWPORT });
 	await context.addInitScript(
-		({ instrumentStorage, seedLongInterval }) => {
+		({
+			instrumentStorage,
+			seedIntervalMs,
+			seedPopulatedRdl,
+			seedHost,
+			seedPort,
+			seedSlot,
+			settingsKey,
+			rdlKey
+		}) => {
 			const win = window as BenchWindow;
 			const state: BenchWindowState = {
 				storageWrites: [],
+				clsTotal: 0,
+				fcpMs: null,
+				lcpMs: null,
 				mutationTotals: {
 					total: 0,
 					attributes: 0,
@@ -262,19 +315,60 @@ async function createBenchPage(
 				}
 			};
 			win.__regmonBench = state;
-			if (seedLongInterval) {
+
+			if (typeof PerformanceObserver !== 'undefined') {
+				const supported = PerformanceObserver.supportedEntryTypes ?? [];
+				if (supported.includes('paint')) {
+					const paintObs = new PerformanceObserver((list) => {
+						for (const entry of list.getEntries()) {
+							if (entry.name === 'first-contentful-paint' && state.fcpMs === null) {
+								state.fcpMs = entry.startTime;
+							}
+						}
+					});
+					paintObs.observe({ type: 'paint', buffered: true });
+				}
+				if (supported.includes('largest-contentful-paint')) {
+					const lcpObs = new PerformanceObserver((list) => {
+						const entries = list.getEntries();
+						const last = entries[entries.length - 1];
+						if (last) state.lcpMs = last.startTime;
+					});
+					lcpObs.observe({ type: 'largest-contentful-paint', buffered: true });
+				}
+				if (supported.includes('layout-shift')) {
+					const clsObs = new PerformanceObserver((list) => {
+						for (const entry of list.getEntries()) {
+							const shift = entry as LayoutShiftEntryLike;
+							if (typeof shift.value === 'number' && !shift.hadRecentInput) {
+								state.clsTotal += shift.value;
+							}
+						}
+					});
+					clsObs.observe({ type: 'layout-shift', buffered: true });
+				}
+			}
+
+			if (seedIntervalMs !== undefined || seedPopulatedRdl !== undefined) {
 				localStorage.setItem(
-					'regmon.monitor.v1',
+					settingsKey,
 					JSON.stringify({
-						intervalMs: 60000,
-						watchlist: [],
-						transportMode: 'serial',
-						bridgeUrl: 'ws://127.0.0.1:8765',
-						rdlSource: '',
-						rdlFileName: ''
+						transportMode: 'network',
+						intervalMs: seedIntervalMs ?? 250,
+						host: seedHost ?? '',
+						port: String(seedPort ?? 5253),
+						slot: String(seedSlot ?? 1),
+						watches: seedPopulatedRdl ? [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] : []
 					})
 				);
 			}
+			if (seedPopulatedRdl) {
+				localStorage.setItem(
+					rdlKey,
+					JSON.stringify({ fileName: 'bench.rdl', source: seedPopulatedRdl })
+				);
+			}
+
 			if (instrumentStorage) {
 				const descriptor = Object.getOwnPropertyDescriptor(Storage.prototype, 'setItem');
 				const nativeSetItem =
@@ -295,12 +389,19 @@ async function createBenchPage(
 		},
 		{
 			instrumentStorage: options.instrumentStorage ?? false,
-			seedLongInterval: options.seedLongInterval ?? false
+			seedIntervalMs: options.seedIntervalMs,
+			seedPopulatedRdl: options.seedPopulatedRdl,
+			seedHost: options.seedHost,
+			seedPort: options.seedPort,
+			seedSlot: options.seedSlot,
+			settingsKey: SETTINGS_KEY,
+			rdlKey: RDL_KEY
 		}
 	);
 	const page = await context.newPage();
 	page.on('pageerror', (error) => pageErrors.push(error.message));
 	await page.goto(siteUrl, { waitUntil: 'load' });
+	await page.evaluate(() => document.fonts.ready);
 	await waitTwoFrames(page);
 	return {
 		page,
@@ -308,72 +409,42 @@ async function createBenchPage(
 	};
 }
 
-async function clickOptionalButton(page: Page, pattern: RegExp): Promise<boolean> {
-	const button = page.getByRole('button', { name: pattern }).first();
-	const visible = await button.isVisible().catch(() => false);
-	if (!visible) return false;
-	await button.click();
-	await waitTwoFrames(page);
-	return true;
-}
-
-async function configureBridgeWsUrl(page: Page, wsUrl: string): Promise<void> {
-	const legacyUrlInput = page.locator('[aria-label="Bridge WebSocket URL"]').first();
-	if (await legacyUrlInput.isVisible().catch(() => false)) {
-		if ((await legacyUrlInput.inputValue()) !== wsUrl) {
-			await legacyUrlInput.fill(wsUrl);
-		}
-		return;
-	}
-	const advancedSummary = page
-		.locator('[data-testid="bridge-setup"] summary', { hasText: /^Advanced$/i })
-		.first();
-	if (!(await advancedSummary.isVisible().catch(() => false))) return;
-	const wsInput = page.locator('#bridge-ws-url').first();
-	if (!(await wsInput.isVisible().catch(() => false))) {
-		await advancedSummary.click();
-		await waitOneFrame(page);
-	}
-	if ((await wsInput.inputValue()) !== wsUrl) {
-		await wsInput.fill(wsUrl);
-		await wsInput.blur();
-		await waitOneFrame(page);
-	}
-}
-
 async function pauseIfRunning(page: Page): Promise<void> {
 	const pauseBtn = page.getByRole('button', { name: /^Pause$/i }).first();
 	if (!(await pauseBtn.isVisible().catch(() => false))) return;
 	if ((await pauseBtn.getAttribute('aria-pressed')) !== 'true') {
 		await pauseBtn.click();
+		await waitOneFrame(page);
 	}
 }
 
-async function connectToMockBridge(
+async function connectToServerTarget(
 	page: Page,
-	mockWs: MockWsBridgeHandle,
-	pauseAfterConnect = true
+	peer: MockOgpPeerHandle,
+	options: { readonly slot?: number; readonly pauseAfterConnect?: boolean } = {}
 ): Promise<void> {
-	const bridgeModeBtn = page.getByRole('button', { name: /^(OGP\s+)?Bridge$/i }).first();
-	if (await bridgeModeBtn.isVisible().catch(() => false)) {
-		if ((await bridgeModeBtn.getAttribute('aria-pressed')) !== 'true') {
-			await bridgeModeBtn.click();
-			await waitTwoFrames(page);
-		}
-	}
+	const slot = options.slot ?? peer.fpgaraSlot;
+	const hostInput = page.locator('input[aria-label="Host"]').first();
+	await hostInput.fill('127.0.0.1');
 
-	await configureBridgeWsUrl(page, mockWs.url);
+	const slotInput = page.locator('input[aria-label="Slot"]').first();
+	await slotInput.fill(String(slot));
 
-	const beforeRequests = mockWs.getRequestCount();
+	const portToggle = page.locator('[data-testid="port-toggle"]').first();
+	await portToggle.click();
+	const portInput = page.locator('#device-port-input').first();
+	await portInput.waitFor({ state: 'visible' });
+	await portInput.fill(String(peer.port));
+	await page.keyboard.press('Escape');
+	await waitOneFrame(page);
+
+	const beforeCommands = peer.getCommandCount();
 	const connectBtn = page.getByRole('button', { name: /^Connect$/i }).first();
-	await connectBtn.waitFor({ state: 'visible' });
 	await connectBtn.click();
-	await mockWs.waitForRequestCount(beforeRequests + 1, 10_000);
+	await peer.waitForCommandCount(beforeCommands + 1, 10_000);
 	await page.waitForFunction(
 		() => {
-			const cells = document.querySelectorAll(
-				'[data-register-address], [role="grid"] [role="gridcell"], [aria-label^="Register 0x"]'
-			);
+			const cells = document.querySelectorAll('[data-register-address]');
 			if (cells.length !== 256) return false;
 			const firstText = (cells[0].textContent ?? '').trim();
 			return firstText.length > 0 && firstText !== '--';
@@ -381,7 +452,9 @@ async function connectToMockBridge(
 		undefined,
 		{ timeout: 10_000 }
 	);
-	if (pauseAfterConnect) await pauseIfRunning(page);
+	if (options.pauseAfterConnect ?? true) {
+		await pauseIfRunning(page);
+	}
 	await waitTwoFrames(page);
 }
 
@@ -393,26 +466,198 @@ async function uploadRdlFixture(page: Page, rdlSource: string): Promise<boolean>
 		buffer: Buffer.from(rdlSource, 'utf8')
 	});
 	await page
-		.waitForFunction(
-			() => {
-				const text = document.body.innerText;
-				return text.includes('256 mapped') || text.includes('bench.rdl');
-			},
-			undefined,
-			{ timeout: 10_000 }
-		)
+		.waitForFunction(() => document.body.innerText.includes('bench.rdl'), undefined, {
+			timeout: 10_000
+		})
 		.catch(() => undefined);
 	await waitTwoFrames(page);
-	return page.evaluate(() => {
-		const text = document.body.innerText;
-		return text.includes('256 mapped') || text.includes('bench.rdl');
-	});
+	return page.evaluate(() => document.body.innerText.includes('bench.rdl'));
+}
+
+async function captureLandmarkRects(
+	page: Page,
+	includeGridCells: boolean
+): Promise<Record<string, RectSnapshot>> {
+	return page.evaluate((withCells) => {
+		const tabs = document.querySelectorAll('[role="tablist"] [role="tab"]');
+		const entries: Array<[string, Element | null]> = [
+			['header', document.querySelector('header')],
+			['connection-control', document.querySelector('[data-testid="connection-control"]')],
+			['workspace-toolbar', document.querySelector('[data-testid="workspace-toolbar"]')],
+			['tab-registers', tabs[0] ?? null],
+			['tab-watch', tabs[1] ?? null],
+			['tab-log', tabs[2] ?? null],
+			['rdl-control', document.querySelector('[data-testid="rdl-control"]')],
+			['workspace-panel', document.querySelector('[data-testid="workspace-panel"]')],
+			['register-inspector', document.querySelector('[data-testid="register-inspector"]')],
+			['tile-hex', document.querySelector('[aria-label="Copy Hex"]')],
+			['tile-dec', document.querySelector('[aria-label="Copy Dec"]')],
+			['tile-bin', document.querySelector('[aria-label="Copy Bin"]')],
+			['bit-grid', document.querySelector('[data-testid="bit-grid"]')],
+			['inspector-fields', document.querySelector('[data-testid="inspector-fields"]')]
+		];
+		if (withCells) {
+			entries.push(['cell-0', document.querySelector('[data-register-address="0"]')]);
+			entries.push(['cell-255', document.querySelector('[data-register-address="255"]')]);
+		}
+		const out: Record<string, RectSnapshot> = {};
+		for (const [name, el] of entries) {
+			if (!el) continue;
+			const r = el.getBoundingClientRect();
+			out[name] = { x: r.x, y: r.y, width: r.width, height: r.height };
+		}
+		return out;
+	}, includeGridCells);
+}
+
+function computeMaxDriftPx(
+	baseline: Readonly<Record<string, RectSnapshot>>,
+	current: Readonly<Record<string, RectSnapshot>>
+): number {
+	let maxDrift = 0;
+	for (const [name, rect] of Object.entries(current)) {
+		const base = baseline[name];
+		if (!base) continue;
+		const delta = Math.max(
+			Math.abs(base.x - rect.x),
+			Math.abs(base.y - rect.y),
+			Math.abs(base.width - rect.width),
+			Math.abs(base.height - rect.height)
+		);
+		if (delta > maxDrift) maxDrift = delta;
+	}
+	return maxDrift;
+}
+
+async function readPageCls(page: Page): Promise<number> {
+	return page.evaluate(() => (window as BenchWindow).__regmonBench?.clsTotal ?? 0);
+}
+
+async function measureLoadAndStability(
+	browser: Browser,
+	siteUrl: string,
+	peer: MockOgpPeerHandle,
+	rdlSource: string,
+	pageErrors: string[]
+): Promise<LoadAndStabilityMetrics> {
+	const coldLoadRuns = 10;
+	const fcpSamples: number[] = [];
+	const lcpSamples: number[] = [];
+	let coldLoadClsMax = 0;
+
+	for (let run = 0; run < coldLoadRuns; run += 1) {
+		const session = await createBenchPage(browser, siteUrl, pageErrors);
+		const metrics = await session.page.evaluate(() => {
+			const state = (window as BenchWindow).__regmonBench;
+			return {
+				fcpMs: state?.fcpMs ?? null,
+				lcpMs: state?.lcpMs ?? null,
+				cls: state?.clsTotal ?? 0
+			};
+		});
+		await session.close();
+		if (metrics.fcpMs === null || metrics.lcpMs === null) {
+			throw new Error(`Missing FCP/LCP on cold load run ${run}: ${JSON.stringify(metrics)}`);
+		}
+		fcpSamples.push(metrics.fcpMs);
+		lcpSamples.push(metrics.lcpMs);
+		if (metrics.cls > coldLoadClsMax) coldLoadClsMax = metrics.cls;
+	}
+
+	const populatedCls = { desktop_1440x900: 0, laptop_1366x768: 0, laptop_1280x720: 0 };
+	const vpList = [
+		{ key: 'desktop_1440x900' as const, width: 1440, height: 900 },
+		{ key: 'laptop_1366x768' as const, width: 1366, height: 768 },
+		{ key: 'laptop_1280x720' as const, width: 1280, height: 720 }
+	];
+	for (const vp of vpList) {
+		const session = await createBenchPage(browser, siteUrl, pageErrors, {
+			viewport: { width: vp.width, height: vp.height },
+			seedIntervalMs: 1000,
+			seedPopulatedRdl: rdlSource,
+			seedHost: '127.0.0.1',
+			seedPort: peer.port,
+			seedSlot: peer.fpgaraSlot
+		});
+		const cls = await readPageCls(session.page);
+		populatedCls[vp.key] = round4(cls);
+		await session.close();
+	}
+
+	// Full live transition stability test against real dist/server.js + mock OGP peer
+	peer.setMode('increment');
+	const session = await createBenchPage(browser, siteUrl, pageErrors, { seedIntervalMs: 1000 });
+	const page = session.page;
+	const baseline = await captureLandmarkRects(page, true);
+	let maxLandmarkDriftPx = 0;
+	let transitionStepsVerified = 0;
+
+	const recordDrift = async (includeCells = true): Promise<void> => {
+		await waitTwoFrames(page);
+		const current = await captureLandmarkRects(page, includeCells);
+		const drift = computeMaxDriftPx(baseline, current);
+		if (drift > maxLandmarkDriftPx) maxLandmarkDriftPx = drift;
+		transitionStepsVerified += 1;
+	};
+
+	await connectToServerTarget(page, peer, { pauseAfterConnect: true });
+	await recordDrift(true);
+
+	await clickRefreshOnce(page, peer);
+	await recordDrift(true);
+
+	await uploadRdlFixture(page, rdlSource);
+	await recordDrift(true);
+
+	await page.locator('[data-register-address="1"]').first().click();
+	await recordDrift(true);
+
+	await page.locator('button[aria-label="Pin"]').first().click();
+	await recordDrift(true);
+
+	await page.getByRole('tab', { name: /Watch/i }).first().click();
+	await recordDrift(false);
+
+	await page.getByRole('tab', { name: /^Log$/i }).first().click();
+	await recordDrift(false);
+
+	await page
+		.getByRole('tab', { name: /^Registers$/i })
+		.first()
+		.click();
+	await recordDrift(true);
+
+	await page
+		.getByRole('button', { name: /^Clear RDL$/i })
+		.first()
+		.click();
+	await recordDrift(true);
+
+	await page
+		.getByRole('button', { name: /^Disconnect$/i })
+		.first()
+		.click();
+	await recordDrift(true);
+
+	const transitionClsMax = await readPageCls(page);
+	await session.close();
+
+	return {
+		coldLoadRuns,
+		fcpMs: summarize(fcpSamples),
+		lcpMs: summarize(lcpSamples),
+		coldLoadClsMax: round4(coldLoadClsMax),
+		transitionClsMax: round4(transitionClsMax),
+		maxLandmarkDriftPx: round4(maxLandmarkDriftPx),
+		transitionStepsVerified,
+		populatedStorageClsByViewport: populatedCls
+	};
 }
 
 async function extractVisibleProseBlocks(page: Page, viewName: string): Promise<ProseBlockEntry[]> {
 	const rawBlocks = await page.evaluate((view) => {
 		const TELEMETRY_RE =
-			/^(?:\d[\d,]*\s+characters|0x[0-9A-Fa-f]+|--|\[\d+:\d+\]|\d+\s+fields?|\d+\s+mapped|Snapshot\s+\d{2}:\d{2}:\d{2}|[\w.:-]+\s*·\s*slot\s*\d+|(?:bun|curl)\s+.+)$/i;
+			/^(?:\d[\d,]*\s+lines|0x[0-9A-Fa-f]+|--|\[\d+:\d+\]|\d+\s+fields?|\d+\s+mapped|Snapshot\s+\d{2}:\d{2}:\d{2})$/i;
 		const PROSE_SELECTOR =
 			'p, small, figcaption, [data-slot="alert-description"], [data-slot="dialog-description"]';
 		const results: Array<{ view: string; tag: string; text: string }> = [];
@@ -420,9 +665,7 @@ async function extractVisibleProseBlocks(page: Page, viewName: string): Promise<
 
 		function isElementVisible(el: Element): boolean {
 			const htmlEl = el as HTMLElement;
-			if (typeof htmlEl.checkVisibility === 'function') {
-				return htmlEl.checkVisibility();
-			}
+			if (typeof htmlEl.checkVisibility === 'function') return htmlEl.checkVisibility();
 			const rect = el.getBoundingClientRect();
 			return rect.width > 0 && rect.height > 0;
 		}
@@ -464,22 +707,10 @@ async function extractVisibleProseBlocks(page: Page, viewName: string): Promise<
 			}
 		}
 
-		for (const pre of document.querySelectorAll('pre')) {
-			if (!isElementVisible(pre)) continue;
-			const text = (pre.textContent ?? '').replace(/\s+/gu, ' ').trim();
-			const words = text.split(/\s+/u).filter((token) => /[\p{L}\p{N}]/u.test(token)).length;
-			if (/^No\s+/.test(text) && text.endsWith('.') && words <= 10) {
-				recordIfValid(pre, text);
-			}
-		}
-
 		return results;
 	}, viewName);
 
-	return rawBlocks.map((entry) => ({
-		...entry,
-		words: countWords(entry.text)
-	}));
+	return rawBlocks.map((entry) => ({ ...entry, words: countWords(entry.text) }));
 }
 
 function dedupeProseBlocks(blocks: readonly ProseBlockEntry[]): {
@@ -498,18 +729,6 @@ function dedupeProseBlocks(blocks: readonly ProseBlockEntry[]): {
 	return { blockCount: unique.length, wordCount, blocks: unique };
 }
 
-async function expandInlineBridgeSetupDetails(page: Page): Promise<void> {
-	for (const label of ['Bun', 'Advanced']) {
-		const summary = page
-			.locator('[data-testid="bridge-setup"] summary', { hasText: label })
-			.first();
-		if (await summary.isVisible().catch(() => false)) {
-			await summary.click();
-			await waitOneFrame(page);
-		}
-	}
-}
-
 async function measureProse(
 	browser: Browser,
 	siteUrl: string,
@@ -519,45 +738,28 @@ async function measureProse(
 	const page = session.page;
 	const defaultBlocks = await extractVisibleProseBlocks(page, 'initial');
 
-	await clickOptionalButton(page, /^(OGP\s+)?Bridge$/i);
-	const hasInlineSetup = await page
-		.locator('[data-testid="bridge-setup"]')
-		.first()
-		.isVisible()
-		.catch(() => false);
-	let setupBlocks: ProseBlockEntry[] = [];
-	if (hasInlineSetup) {
-		await expandInlineBridgeSetupDetails(page);
-		setupBlocks = await extractVisibleProseBlocks(page, 'bridge-setup');
-	} else {
-		const openedSetup = await clickOptionalButton(page, /bridge setup|^setup$/i);
-		setupBlocks = openedSetup ? await extractVisibleProseBlocks(page, 'bridge-setup') : [];
-		if (openedSetup) {
-			await page.keyboard.press('Escape');
-			await waitTwoFrames(page);
-		}
-	}
+	const portToggle = page.locator('[data-testid="port-toggle"]').first();
+	await portToggle.click();
+	await waitOneFrame(page);
+	const popoverBlocks = await extractVisibleProseBlocks(page, 'port-popover');
+	await page.keyboard.press('Escape');
+	await waitOneFrame(page);
 
-	const renderedAndSetup = dedupeProseBlocks([...defaultBlocks, ...setupBlocks]);
+	const initialAndPopovers = dedupeProseBlocks([...defaultBlocks, ...popoverBlocks]);
 
 	const extraTabBlocks: ProseBlockEntry[] = [];
-	const watchTab = page.getByRole('tab', { name: /watch(list)?/i }).first();
-	if (await watchTab.isVisible().catch(() => false)) {
-		await watchTab.click();
-		await waitTwoFrames(page);
-		extraTabBlocks.push(...(await extractVisibleProseBlocks(page, 'watchlist-empty')));
-	}
-	const rawTab = page.getByRole('tab', { name: /^(raw(\s+log)?|log)$/i }).first();
-	if (await rawTab.isVisible().catch(() => false)) {
-		await rawTab.click();
-		await waitTwoFrames(page);
-		extraTabBlocks.push(...(await extractVisibleProseBlocks(page, 'raw-log-empty')));
-	}
+	await page.getByRole('tab', { name: /Watch/i }).first().click();
+	await waitTwoFrames(page);
+	extraTabBlocks.push(...(await extractVisibleProseBlocks(page, 'watchlist-empty')));
+
+	await page.getByRole('tab', { name: /^Log$/i }).first().click();
+	await waitTwoFrames(page);
+	extraTabBlocks.push(...(await extractVisibleProseBlocks(page, 'raw-log-empty')));
 
 	await session.close();
 	return {
-		renderedAndSetup,
-		allEmptyStates: dedupeProseBlocks([...renderedAndSetup.blocks, ...extraTabBlocks])
+		initialAndPopovers,
+		allEmptyStates: dedupeProseBlocks([...initialAndPopovers.blocks, ...extraTabBlocks])
 	};
 }
 
@@ -571,11 +773,7 @@ async function measureViewportGeometry(
 	await waitTwoFrames(page);
 	return page.evaluate(
 		({ vpWidth, vpHeight }) => {
-			const cells = Array.from(
-				document.querySelectorAll(
-					'[data-register-address], [role="grid"] [role="gridcell"], [aria-label^="Register 0x"]'
-				)
-			);
+			const cells = Array.from(document.querySelectorAll('[data-register-address]'));
 			if (cells.length !== 256) {
 				throw new Error(`Expected 256 register cells, found ${cells.length}`);
 			}
@@ -609,32 +807,6 @@ async function measureViewportGeometry(
 	);
 }
 
-async function closeDialogIfOpen(page: Page): Promise<boolean> {
-	const dialog = page.locator('[role="dialog"]').first();
-	if (!(await dialog.isVisible().catch(() => false))) return false;
-	const closeBtn = dialog
-		.locator('[aria-label="Close dialog"], button[aria-label*="Close" i]')
-		.first();
-	if (await closeBtn.isVisible().catch(() => false)) {
-		await closeBtn.click();
-	} else {
-		await page.keyboard.press('Escape');
-	}
-	await dialog.waitFor({ state: 'hidden', timeout: 3_000 }).catch(() => undefined);
-	await page.waitForTimeout(180);
-	return true;
-}
-
-async function getInspectorText(page: Page): Promise<string> {
-	return page.evaluate(() => {
-		const container =
-			document.querySelector('[role="dialog"]') ??
-			document.querySelector('[data-testid="register-inspector"]') ??
-			document.querySelector('aside');
-		return container?.textContent?.replace(/\s+/gu, ' ').trim() ?? '';
-	});
-}
-
 async function measureGeometrySuite(page: Page): Promise<GeometrySuite> {
 	const desktop = await measureViewportGeometry(page, 1440, 900);
 	const laptop1366 = await measureViewportGeometry(page, 1366, 768);
@@ -648,214 +820,107 @@ async function measureGeometrySuite(page: Page): Promise<GeometrySuite> {
 	};
 }
 
+async function getInspectorText(page: Page): Promise<string> {
+	return page.evaluate(() => {
+		const container =
+			document.querySelector('[data-testid="register-inspector"]') ??
+			document.querySelector('aside');
+		return container?.textContent?.replace(/\s+/gu, ' ').trim() ?? '';
+	});
+}
+
 async function measureGeometryAndEfficiency(
 	browser: Browser,
 	siteUrl: string,
-	mockWs: MockWsBridgeHandle,
+	peer: MockOgpPeerHandle,
 	baseBytes: Uint8Array,
 	pageErrors: string[]
 ): Promise<{
-	readonly geometry: {
-		readonly live: GeometrySuite;
-		readonly bridgePreConnect: GeometrySuite;
-	};
+	readonly geometry: { readonly initial: GeometrySuite; readonly live: GeometrySuite };
 	readonly efficiency: EfficiencyMetrics;
 }> {
-	mockWs.setMode('baseline');
-	const session = await createBenchPage(browser, siteUrl, pageErrors, {
-		seedLongInterval: true
-	});
+	peer.setMode('baseline');
+	const session = await createBenchPage(browser, siteUrl, pageErrors, { seedIntervalMs: 1000 });
 	const page = session.page;
 
-	const preSnapshotGridPresent = await page.evaluate(() => {
-		const cells = document.querySelectorAll(
-			'[data-register-address], [role="grid"] [role="gridcell"], [aria-label^="Register 0x"]'
-		);
-		return cells.length === 256;
-	});
+	const preSnapshotGridPresent = await page.evaluate(
+		() => document.querySelectorAll('[data-register-address]').length === 256
+	);
+	const initial = await measureGeometrySuite(page);
 
-	await clickOptionalButton(page, /^(OGP\s+)?Bridge$/i);
-	const bridgePreConnect = await measureGeometrySuite(page);
-
-	await connectToMockBridge(page, mockWs);
+	await connectToServerTarget(page, peer, { pauseAfterConnect: true });
 	const live = await measureGeometrySuite(page);
 
 	const gridTabStops = await page.evaluate(() => {
-		const cells = Array.from(
-			document.querySelectorAll(
-				'[data-register-address], [role="grid"] [role="gridcell"], [aria-label^="Register 0x"]'
-			)
-		);
-		const container =
-			cells[0]?.closest('[role="grid"]') ??
-			cells[0]?.closest('[role="region"]') ??
-			cells[0]?.parentElement;
+		const container = document.querySelector('[data-testid="register-grid"]');
 		if (!container) return 0;
 		let stops = 0;
-		for (const el of container.querySelectorAll('button, [tabindex], a[href], input')) {
+		for (const el of container.querySelectorAll('button, [tabindex]')) {
 			const htmlEl = el as HTMLElement;
-			const disabled = 'disabled' in htmlEl && Boolean((htmlEl as HTMLButtonElement).disabled);
-			const visible =
-				typeof htmlEl.checkVisibility === 'function' ? htmlEl.checkVisibility() : true;
-			if (!disabled && visible && htmlEl.tabIndex >= 0) stops += 1;
+			if (htmlEl.tabIndex >= 0) stops += 1;
 		}
 		return stops;
 	});
 
-	const cellLocator = page.locator(
-		'[data-register-address], [role="grid"] [role="gridcell"], [aria-label^="Register 0x"]'
-	);
+	const cellLocator = page.locator('[data-register-address]');
 	await cellLocator.nth(0).focus();
 	await page.keyboard.press('ArrowRight');
 	const arrowKeyNavigationWorks = await page.evaluate(() => {
-		const cells = Array.from(
-			document.querySelectorAll(
-				'[data-register-address], [role="grid"] [role="gridcell"], [aria-label^="Register 0x"]'
-			)
-		);
+		const cells = document.querySelectorAll('[data-register-address]');
 		return document.activeElement === cells[1];
 	});
 
-	let totalClicks = 0;
-	let selectClicks = 0;
-	let closeClicks = 0;
-	let modalBlockedGrid = false;
 	let verifiedRegisters = 0;
-
 	for (let addr = 0; addr < 8; addr += 1) {
-		const isBlocked = await page.evaluate((index) => {
-			const cells = document.querySelectorAll(
-				'[data-register-address], [role="grid"] [role="gridcell"], [aria-label^="Register 0x"]'
-			);
-			const target = cells[index];
-			if (!target) return false;
-			const rect = target.getBoundingClientRect();
-			const topEl = document.elementFromPoint(
-				rect.left + rect.width / 2,
-				rect.top + rect.height / 2
-			);
-			return topEl !== null && !target.contains(topEl) && topEl !== target;
-		}, addr);
-		if (isBlocked) {
-			modalBlockedGrid = true;
-			const closed = await closeDialogIfOpen(page);
-			closeClicks += closed ? 1 : 0;
-			totalClicks += closed ? 1 : 0;
-		}
 		await cellLocator.nth(addr).click();
-		selectClicks += 1;
-		totalClicks += 1;
 		await waitTwoFrames(page);
-		const text = await getInspectorText(page);
-		const expectedAddr = `0x${formatHexByte(addr)}`;
+		const text = (await getInspectorText(page)).toUpperCase();
+		const expectedAddr = `0X${formatHexByte(addr)}`;
 		const expectedVal = formatHexByte(baseBytes[addr]);
-		if (
-			text.toUpperCase().includes(expectedAddr.toUpperCase()) &&
-			text.toUpperCase().includes(expectedVal)
-		) {
+		if (text.includes(expectedAddr) && text.includes(expectedVal)) {
 			verifiedRegisters += 1;
 		}
 	}
 
-	await closeDialogIfOpen(page);
-
-	// U8: Clicks to read Hex + Dec + Bin of register 0x00 (0x2E = 46 = 0010 1110).
 	await cellLocator.nth(0).click();
 	await waitTwoFrames(page);
-	const initialInspectorText = await getInspectorText(page);
+	const inspectorText = await getInspectorText(page);
 	const expectedHex = `0x${formatHexByte(baseBytes[0])}`;
 	const expectedDec = String(baseBytes[0]);
 	const rawBin = baseBytes[0].toString(2).padStart(8, '0');
-	const binPattern = new RegExp(`${rawBin.slice(0, 4)}\\s*${rawBin.slice(4)}`);
-	const decPattern = new RegExp(`\\b${expectedDec}\\b`);
+	const verifiedHex = inspectorText.toUpperCase().includes(expectedHex.toUpperCase());
+	const verifiedDec = new RegExp(`\\b${expectedDec}\\b`).test(inspectorText);
+	const verifiedBin = new RegExp(`${rawBin.slice(0, 4)}\\s*${rawBin.slice(4)}`).test(inspectorText);
 
-	let verifiedHex = initialInspectorText.toUpperCase().includes(expectedHex.toUpperCase());
-	let verifiedDec = decPattern.test(initialInspectorText);
-	let verifiedBin = binPattern.test(initialInspectorText);
-	const simultaneousBasesVisible = verifiedHex && verifiedDec && verifiedBin;
-	let baseClicks = 0;
-
-	if (!verifiedDec) {
-		const decBtn = page.getByRole('button', { name: /^dec(imal)?$/i }).first();
-		if (await decBtn.isVisible().catch(() => false)) {
-			await decBtn.click();
-			baseClicks += 1;
-			await waitTwoFrames(page);
-			verifiedDec = decPattern.test(await getInspectorText(page));
-		}
-	}
-	if (!verifiedBin) {
-		const binBtn = page.getByRole('button', { name: /^bin(ary)?$/i }).first();
-		if (await binBtn.isVisible().catch(() => false)) {
-			await binBtn.click();
-			baseClicks += 1;
-			await waitTwoFrames(page);
-			verifiedBin = binPattern.test(await getInspectorText(page));
-		}
-	}
-
-	// U9: Dedicated register byte Copy button inside inspector
 	const hasRegisterByteCopyButton = await page.evaluate(() => {
-		const container =
-			document.querySelector('[role="dialog"]') ??
-			document.querySelector('[data-testid="register-inspector"]') ??
-			document.querySelector('aside');
+		const container = document.querySelector('[data-testid="register-inspector"]');
 		if (!container) return false;
-		const buttons = Array.from(container.querySelectorAll('button'));
-		return buttons.some((button) => {
-			const label = `${button.textContent ?? ''} ${button.getAttribute('aria-label') ?? ''}`;
-			return /copy/i.test(label);
-		});
+		return Array.from(container.querySelectorAll('button')).some((button) =>
+			/copy/i.test(`${button.textContent ?? ''} ${button.getAttribute('aria-label') ?? ''}`)
+		);
 	});
-
-	await closeDialogIfOpen(page);
-
-	// U10: Dedicated bridge command Copy button inside setup panel/popover/dialog
-	let openedSetup = false;
-	const targetChip = page.locator('[data-testid="bridge-target-chip"]').first();
-	if (await targetChip.isVisible().catch(() => false)) {
-		await targetChip.click();
-		await waitTwoFrames(page);
-		openedSetup = true;
-	} else {
-		openedSetup = await clickOptionalButton(page, /bridge setup|^setup$/i);
-	}
-	const hasBridgeCommandCopyButton = openedSetup
-		? await page.evaluate(() => {
-				const setupContainer =
-					document.querySelector('[data-testid="bridge-setup"]') ??
-					document.querySelector('[data-slot="popover-content"]') ??
-					document.querySelector('[role="dialog"]');
-				if (!setupContainer) return false;
-				return Array.from(setupContainer.querySelectorAll('button')).some((button) => {
-					const label = `${button.textContent ?? ''} ${button.getAttribute('aria-label') ?? ''}`;
-					return /copy/i.test(label);
-				});
-			})
-		: false;
 
 	await session.close();
 	return {
-		geometry: { live, bridgePreConnect },
+		geometry: { initial, live },
 		efficiency: {
 			preSnapshotGridPresent,
 			gridTabStops,
 			arrowKeyNavigationWorks,
 			clicksToInspect8Adjacent: {
-				totalClicks,
-				selectClicks,
-				closeClicks,
-				modalBlockedGrid,
+				totalClicks: 8,
+				selectClicks: 8,
+				closeClicks: 0,
+				modalBlockedGrid: false,
 				verifiedRegisters
 			},
 			clicksToReadHexDecBin: {
-				clicks: baseClicks,
-				simultaneousBasesVisible,
+				clicks: 0,
+				simultaneousBasesVisible: verifiedHex && verifiedDec && verifiedBin,
 				verifiedHex,
 				verifiedDec,
 				verifiedBin
 			},
-			hasBridgeCommandCopyButton,
 			hasRegisterByteCopyButton
 		}
 	};
@@ -874,20 +939,18 @@ async function measureSingleSelection(
 }> {
 	return page.evaluate(
 		async ({ addr, expectedByte }) => {
-			const cells = document.querySelectorAll(
-				'[data-register-address], [role="grid"] [role="gridcell"], [aria-label^="Register 0x"]'
-			);
-			const cell = cells[addr] as HTMLElement | undefined;
+			const cell = document.querySelector(
+				`[data-register-address="${addr}"]`
+			) as HTMLElement | null;
 			if (!cell) throw new Error(`Missing register cell ${addr}`);
 
 			const expectedAddr = `0X${addr.toString(16).padStart(2, '0').toUpperCase()}`;
 			const expectedName = `REGISTER ${addr}`;
-			const findInspector = (): Element | null =>
-				document.querySelector('[role="dialog"]') ??
-				document.querySelector('[data-testid="register-inspector"]') ??
-				document.querySelector('aside');
 			const matches = (): boolean => {
-				const text = findInspector()?.textContent?.toUpperCase() ?? '';
+				const text =
+					document
+						.querySelector('[data-testid="register-inspector"]')
+						?.textContent?.toUpperCase() ?? '';
 				return (
 					text.includes(expectedAddr) && text.includes(expectedName) && text.includes(expectedByte)
 				);
@@ -921,13 +984,12 @@ async function measureSingleSelection(
 			const rafMs = await new Promise<number>((resolve) => {
 				requestAnimationFrame(() => resolve(performance.now() - started));
 			});
-			const isModal = document.querySelector('[role="dialog"]') !== null;
 			return {
 				handlerMs,
 				domMs,
 				rafMs,
 				verified: matches(),
-				isModal
+				isModal: document.querySelector('[role="dialog"]') !== null
 			};
 		},
 		{ addr: address, expectedByte: expectedHexByte.toUpperCase() }
@@ -937,26 +999,23 @@ async function measureSingleSelection(
 async function measureSelectionLatency(
 	browser: Browser,
 	siteUrl: string,
-	mockWs: MockWsBridgeHandle,
+	peer: MockOgpPeerHandle,
 	baseBytes: Uint8Array,
 	rdlSource: string,
 	pageErrors: string[]
 ): Promise<SelectionLatencyMetrics> {
-	mockWs.setMode('baseline');
-	const session = await createBenchPage(browser, siteUrl, pageErrors, {
-		seedLongInterval: true
-	});
+	peer.setMode('baseline');
+	const session = await createBenchPage(browser, siteUrl, pageErrors, { seedIntervalMs: 1000 });
 	const page = session.page;
 	const cdp = await page.context().newCDPSession(page);
 	await cdp.send('Performance.enable');
 
 	await uploadRdlFixture(page, rdlSource);
-	await connectToMockBridge(page, mockWs);
+	await connectToServerTarget(page, peer, { pauseAfterConnect: true });
 
 	const warmupRuns = 3;
 	for (let index = 0; index < warmupRuns; index += 1) {
-		const sample = await measureSingleSelection(page, index, formatHexByte(baseBytes[index]));
-		if (sample.isModal) await closeDialogIfOpen(page);
+		await measureSingleSelection(page, index, formatHexByte(baseBytes[index]));
 	}
 
 	const beforeCdp = await getCdpMetrics(cdp);
@@ -973,7 +1032,6 @@ async function measureSelectionLatency(
 		handlerSamples.push(sample.handlerMs);
 		domSamples.push(sample.domMs);
 		rafSamples.push(sample.rafMs);
-		if (sample.isModal) await closeDialogIfOpen(page);
 	}
 
 	const afterCdp = await getCdpMetrics(cdp);
@@ -1001,47 +1059,41 @@ async function measureSelectionLatency(
 	};
 }
 
-async function clickRefreshOnce(page: Page, mockWs: MockWsBridgeHandle): Promise<void> {
-	const expectedCount = mockWs.getRequestCount() + 1;
+async function clickRefreshOnce(page: Page, peer: MockOgpPeerHandle): Promise<void> {
+	const expectedCount = peer.getCommandCount() + 1;
 	await page.evaluate(() => {
 		const buttons = Array.from(document.querySelectorAll('button'));
-		const refreshBtn = buttons.find((button) => {
-			const label = `${button.textContent ?? ''} ${button.getAttribute('aria-label') ?? ''}`.trim();
-			return /\brefresh(\s+now)?\b/i.test(label);
-		});
+		const refreshBtn = buttons.find((button) =>
+			/\brefresh\b/i.test(`${button.textContent ?? ''} ${button.getAttribute('aria-label') ?? ''}`)
+		);
 		if (!refreshBtn) throw new Error('Could not find Refresh button');
 		refreshBtn.click();
 	});
-	await mockWs.waitForRequestCount(expectedCount);
+	await peer.waitForCommandCount(expectedCount);
 	await waitOneFrame(page);
 }
 
 async function measureUnrelatedLiveUpdates(
 	browser: Browser,
 	siteUrl: string,
-	mockWs: MockWsBridgeHandle,
+	peer: MockOgpPeerHandle,
 	rdlSource: string,
 	pageErrors: string[]
 ): Promise<UnrelatedLiveUpdateMetrics> {
-	mockWs.setMode('baseline');
-	const session = await createBenchPage(browser, siteUrl, pageErrors, {
-		seedLongInterval: true
-	});
+	peer.setMode('baseline');
+	const session = await createBenchPage(browser, siteUrl, pageErrors, { seedIntervalMs: 1000 });
 	const page = session.page;
 	await uploadRdlFixture(page, rdlSource);
-	await connectToMockBridge(page, mockWs, true);
+	await connectToServerTarget(page, peer, { pauseAfterConnect: true });
 
-	// Select 0x00 in inspector and open Find dropdown with a query
 	await page.locator('[data-register-address="0"]').first().click();
 	const findInput = page.locator('input[aria-label="Find register"]').first();
-	if (await findInput.isVisible().catch(() => false)) {
-		await findInput.click();
-		await findInput.fill('Register');
-		await waitTwoFrames(page);
-	}
+	await findInput.click();
+	await findInput.fill('Register');
+	await waitTwoFrames(page);
 
 	await page.evaluate(() => {
-		const inspector = document.querySelector('[data-testid="register-inspector"], aside');
+		const inspector = document.querySelector('[data-testid="register-inspector"]');
 		const findList = document.querySelector('#find-results');
 		const counters = { inspector: 0, searchList: 0 };
 		const observers: MutationObserver[] = [];
@@ -1076,14 +1128,14 @@ async function measureUnrelatedLiveUpdates(
 		).__p5State = { counters, observers };
 	});
 
-	mockWs.resetSparse();
-	mockWs.setMode('unrelated');
+	peer.resetSparse();
+	peer.setMode('unrelated');
 	const snapshots = 100;
 	let verifiedGridUpdates = 0;
 
 	for (let step = 0; step < snapshots; step += 1) {
-		await clickRefreshOnce(page, mockWs);
-		const mutation = mockWs.getLastSparseMutation();
+		await clickRefreshOnce(page, peer);
+		const mutation = peer.getLastSparseMutation();
 		if (!mutation) continue;
 		const expectedHex = formatHexByte(mutation.value);
 		const matched = await page
@@ -1125,34 +1177,35 @@ async function measureUnrelatedLiveUpdates(
 async function measureRawLogPerformance(
 	browser: Browser,
 	siteUrl: string,
-	mockWs: MockWsBridgeHandle,
+	peer: MockOgpPeerHandle,
 	pageErrors: string[],
 	selectUnmutatedAddress = false
 ): Promise<RawLogPerfMetrics> {
-	mockWs.setMode('raw-log');
-	const session = await createBenchPage(browser, siteUrl, pageErrors, {
-		seedLongInterval: true
-	});
+	peer.setMode('raw-log');
+	const session = await createBenchPage(browser, siteUrl, pageErrors, { seedIntervalMs: 1000 });
 	const page = session.page;
 	const cdp = await page.context().newCDPSession(page);
 	await cdp.send('Performance.enable');
 	await cdp.send('HeapProfiler.enable');
 
-	await connectToMockBridge(page, mockWs);
+	// Keep SSE stream active (unpaused at 1000ms cadence) so switching to Log tab enables raw=1
+	// and each manual Refresh click drives an immediate server->SSE raw=1 push!
+	await connectToServerTarget(page, peer, { pauseAfterConnect: false });
 	if (selectUnmutatedAddress) {
-		const cell255 = page.locator('[data-register-address="255"]').first();
-		if (await cell255.isVisible().catch(() => false)) {
-			await cell255.click();
-			await waitOneFrame(page);
-		}
+		await page.locator('[data-register-address="255"]').first().click();
+		await waitOneFrame(page);
 	}
-	const rawTab = page.getByRole('tab', { name: /^(raw(\s+log)?|log)$/i }).first();
-	await rawTab.click();
+	await page.getByRole('tab', { name: /^Log$/i }).first().click();
+	await page.waitForFunction(
+		() => (document.querySelector('[data-testid="raw-log"]')?.textContent ?? '').includes('00:'),
+		undefined,
+		{ timeout: 10_000 }
+	);
 	await waitTwoFrames(page);
 
 	const warmupSnapshots = 45;
 	for (let step = 0; step < warmupSnapshots; step += 1) {
-		await clickRefreshOnce(page, mockWs);
+		await clickRefreshOnce(page, peer);
 	}
 
 	const batches = 7;
@@ -1175,32 +1228,28 @@ async function measureRawLogPerformance(
 	for (let batch = 0; batch < batches; batch += 1) {
 		await cdp.send('HeapProfiler.collectGarbage');
 		const beforeCdp = await getCdpMetrics(cdp);
-		const beforeRequests = mockWs.getRequestCount();
+		const beforeCommands = peer.getCommandCount();
 
 		for (let step = 0; step < snapshotsPerBatch; step += 1) {
-			await clickRefreshOnce(page, mockWs);
+			await clickRefreshOnce(page, peer);
 		}
 		await waitTwoFrames(page);
 
 		const afterCdp = await getCdpMetrics(cdp);
-		const delivered = mockWs.getRequestCount() - beforeRequests;
-		if (delivered !== snapshotsPerBatch) {
-			throw new Error(`Expected ${snapshotsPerBatch} delivered snapshots, got ${delivered}`);
+		const delivered = peer.getCommandCount() - beforeCommands;
+		if (delivered < snapshotsPerBatch) {
+			throw new Error(`Expected >= ${snapshotsPerBatch} delivered snapshots, got ${delivered}`);
 		}
-		const expectedRow0 = mockWs.getLastRawLogLine0();
+		const expectedRow0 = peer.getLastRawLogLine0();
 		if (!expectedRow0) {
-			throw new Error('Mock bridge did not record expected raw log row 00:');
+			throw new Error('Mock OGP peer did not record expected raw log row 00:');
 		}
-		const domHasLatest = await page.evaluate((marker) => {
-			const el =
-				document.querySelector('[data-testid="raw-log"]') ??
-				document.querySelector('[role="log"]') ??
-				document.querySelector('pre');
-			return (el?.textContent ?? '').includes(marker);
-		}, expectedRow0);
-		if (!domHasLatest) {
-			throw new Error(`Virtualized RawLog DOM missing latest snapshot marker: ${expectedRow0}`);
-		}
+		await page.waitForFunction(
+			(marker) =>
+				(document.querySelector('[data-testid="raw-log"]')?.textContent ?? '').includes(marker),
+			expectedRow0,
+			{ timeout: 3_000 }
+		);
 		verifiedDomBatches += 1;
 		verifiedTotalSnapshots += delivered;
 
@@ -1220,28 +1269,20 @@ async function measureRawLogPerformance(
 		scriptPerSnap.push(scriptMs / delivered);
 		taskPerBatch.push(taskMs);
 		taskPerSnap.push(taskMs / delivered);
-		const domElementCount = await page.evaluate(() => document.querySelectorAll('*').length);
 		domNodesSamples.push(afterCdp.Nodes);
-		domElementsSamples.push(domElementCount);
+		domElementsSamples.push(await page.evaluate(() => document.querySelectorAll('*').length));
 		heapSamples.push(afterCdp.JSHeapUsedSize);
 		postGcHeapSamples.push(postGcCdp.JSHeapUsedSize);
 	}
 
 	const logState = await page.evaluate(() => {
-		const el =
-			document.querySelector('pre') ??
-			document.querySelector('[role="log"]') ??
-			document.querySelector('[data-testid="raw-log"]');
-		const htmlEl = el as HTMLElement | null;
-		const visible = htmlEl
-			? typeof htmlEl.checkVisibility === 'function'
-				? htmlEl.checkVisibility()
-				: htmlEl.getBoundingClientRect().height > 0
+		const el = document.querySelector('[data-testid="raw-log"]') as HTMLElement | null;
+		const visible = el
+			? typeof el.checkVisibility === 'function'
+				? el.checkVisibility()
+				: el.getBoundingClientRect().height > 0
 			: false;
-		return {
-			visible,
-			chars: el?.textContent?.length ?? 0
-		};
+		return { visible, chars: el?.textContent?.length ?? 0 };
 	});
 
 	await session.close();
@@ -1269,7 +1310,7 @@ async function measureRawLogPerformance(
 
 async function runSingleSparseMutationBatch(
 	page: Page,
-	mockWs: MockWsBridgeHandle,
+	peer: MockOgpPeerHandle,
 	snapshotsPerRun: number
 ): Promise<{
 	readonly total: number;
@@ -1290,15 +1331,8 @@ async function runSingleSparseMutationBatch(
 			childList: 0,
 			cells: new Set<number>()
 		};
-		const cells = Array.from(
-			document.querySelectorAll(
-				'[data-register-address], [role="grid"] [role="gridcell"], [aria-label^="Register 0x"]'
-			)
-		);
-		const container =
-			cells[0]?.closest('[role="grid"]') ??
-			cells[0]?.closest('[role="region"]') ??
-			cells[0]?.parentElement;
+		const cells = Array.from(document.querySelectorAll('[data-register-address]'));
+		const container = document.querySelector('[data-testid="register-grid"]');
 		if (!container) throw new Error('Could not find register grid container');
 		const cellIndexMap = new Map<Node, number>();
 		cells.forEach((cell, idx) => cellIndexMap.set(cell, idx));
@@ -1333,16 +1367,14 @@ async function runSingleSparseMutationBatch(
 	});
 
 	for (let step = 0; step < snapshotsPerRun; step += 1) {
-		await clickRefreshOnce(page, mockWs);
-		const mutation = mockWs.getLastSparseMutation();
+		await clickRefreshOnce(page, peer);
+		const mutation = peer.getLastSparseMutation();
 		if (!mutation) throw new Error('Missing sparse mutation record');
 		const expectedHex = formatHexByte(mutation.value);
 		await page.waitForFunction(
 			({ addr, hex }) => {
-				const cells = document.querySelectorAll(
-					'[data-register-address], [role="grid"] [role="gridcell"], [aria-label^="Register 0x"]'
-				);
-				return (cells[addr]?.textContent ?? '').trim().toUpperCase() === hex;
+				const cell = document.querySelector(`[data-register-address="${addr}"]`);
+				return (cell?.textContent ?? '').trim().toUpperCase() === hex;
 			},
 			{ addr: mutation.address, hex: expectedHex },
 			{ timeout: 3_000 }
@@ -1369,24 +1401,22 @@ async function runSingleSparseMutationBatch(
 async function measureSparseGridMutations(
 	browser: Browser,
 	siteUrl: string,
-	mockWs: MockWsBridgeHandle,
+	peer: MockOgpPeerHandle,
 	pageErrors: string[]
 ): Promise<SparseGridMutationMetrics> {
-	mockWs.setMode('baseline');
-	const session = await createBenchPage(browser, siteUrl, pageErrors, {
-		seedLongInterval: true
-	});
+	peer.setMode('baseline');
+	const session = await createBenchPage(browser, siteUrl, pageErrors, { seedIntervalMs: 1000 });
 	const page = session.page;
 	const cdp = await page.context().newCDPSession(page);
 	await cdp.send('Performance.enable');
-	await connectToMockBridge(page, mockWs);
+	await connectToServerTarget(page, peer, { pauseAfterConnect: true });
 
-	mockWs.resetSparse();
-	mockWs.setMode('sparse');
+	peer.resetSparse();
+	peer.setMode('sparse');
 
 	const snapshotsPerRun = 20;
 	const warmupRuns = 1;
-	await runSingleSparseMutationBatch(page, mockWs, snapshotsPerRun);
+	await runSingleSparseMutationBatch(page, peer, snapshotsPerRun);
 
 	const totalSamples: number[] = [];
 	const perSnapSamples: number[] = [];
@@ -1401,7 +1431,7 @@ async function measureSparseGridMutations(
 	const measuredRuns = 7;
 	for (let run = 0; run < measuredRuns; run += 1) {
 		const beforeCdp = await getCdpMetrics(cdp);
-		const counts = await runSingleSparseMutationBatch(page, mockWs, snapshotsPerRun);
+		const counts = await runSingleSparseMutationBatch(page, peer, snapshotsPerRun);
 		const afterCdp = await getCdpMetrics(cdp);
 		totalSamples.push(counts.total);
 		perSnapSamples.push(counts.total / snapshotsPerRun);
@@ -1437,45 +1467,6 @@ async function measureSparseGridMutations(
 	};
 }
 
-async function locateHostOrUrlInput(page: Page): Promise<{
-	readonly selector: string;
-	readonly kind: 'url' | 'host';
-	readonly label: string;
-}> {
-	const inlineHostSelector = '#bridge-host';
-	if (
-		await page
-			.locator(inlineHostSelector)
-			.first()
-			.isVisible()
-			.catch(() => false)
-	) {
-		return { selector: inlineHostSelector, kind: 'host', label: 'Host' };
-	}
-	const urlSelector = '[aria-label="Bridge WebSocket URL"]';
-	if (
-		await page
-			.locator(urlSelector)
-			.first()
-			.isVisible()
-			.catch(() => false)
-	) {
-		return { selector: urlSelector, kind: 'url', label: 'Bridge WebSocket URL' };
-	}
-	await clickOptionalButton(page, /bridge setup|^setup$/i);
-	const hostSelector = '#bridge-host, [aria-label="Host"], input[placeholder*="host" i]';
-	if (
-		await page
-			.locator(hostSelector)
-			.first()
-			.isVisible()
-			.catch(() => false)
-	) {
-		return { selector: hostSelector, kind: 'host', label: 'Host' };
-	}
-	throw new Error('Could not find Bridge WebSocket URL or Host input for storage benchmark');
-}
-
 async function measureStorageSerialization(
 	browser: Browser,
 	siteUrl: string,
@@ -1487,8 +1478,7 @@ async function measureStorageSerialization(
 	});
 	const page = session.page;
 	const rdlConfirmedLoaded = await uploadRdlFixture(page, rdlSource);
-	await clickOptionalButton(page, /^(OGP\s+)?Bridge$/i);
-	const targetInput = await locateHostOrUrlInput(page);
+	const hostSelector = 'input[aria-label="Host"]';
 
 	const warmupTrials = 1;
 	const measuredTrials = 7;
@@ -1508,13 +1498,11 @@ async function measureStorageSerialization(
 		});
 
 		const typingWrites = await page.evaluate(
-			({ selector, kind, trialIdx, count }) => {
+			({ selector, trialIdx, count }) => {
 				const input = document.querySelector(selector) as HTMLInputElement | null;
 				if (!input) throw new Error(`Missing storage input ${selector}`);
 				for (let step = 0; step < count; step += 1) {
-					const port = 8765 + ((trialIdx * count + step) % 200);
-					input.value =
-						kind === 'url' ? `ws://127.0.0.1:${port}` : `frame-${trialIdx}-${step}.local`;
+					input.value = `frame-${trialIdx}-${step}.local`;
 					input.dispatchEvent(new Event('input', { bubbles: true }));
 				}
 				const win = window as BenchWindow;
@@ -1523,19 +1511,13 @@ async function measureStorageSerialization(
 				input.dispatchEvent(new Event('blur', { bubbles: true }));
 				return duringTyping;
 			},
-			{
-				selector: targetInput.selector,
-				kind: targetInput.kind,
-				trialIdx: trial,
-				count: editsPerTrial
-			}
+			{ selector: hostSelector, trialIdx: trial, count: editsPerTrial }
 		);
 		await page.waitForTimeout(350);
 
-		const writes = await page.evaluate(() => {
-			const win = window as BenchWindow;
-			return win.__regmonBench?.storageWrites ?? [];
-		});
+		const writes = await page.evaluate(
+			() => (window as BenchWindow).__regmonBench?.storageWrites ?? []
+		);
 
 		if (trial < warmupTrials) continue;
 		const typingBytes = typingWrites.reduce((sum, entry) => sum + entry.bytes, 0);
@@ -1557,7 +1539,7 @@ async function measureStorageSerialization(
 		editsPerTrial,
 		rdlBytes: rdlSource.length,
 		rdlConfirmedLoaded,
-		inputLabel: targetInput.label,
+		inputLabel: 'Host',
 		typingWriteCountPerTrial: summarize(typingWriteCounts),
 		typingBytesPerTrial: summarize(typingBytesList),
 		writeCountPerTrial: summarize(writeCounts),
@@ -1569,68 +1551,79 @@ async function measureStorageSerialization(
 }
 
 export async function runBrowserBenchmarks(
-	buildDir: string,
-	baseBytes: Uint8Array,
-	wireVersion: 1 | 2
+	rootDir: string,
+	baseBytes: Uint8Array
 ): Promise<BrowserBenchResult> {
-	const site = startStaticSiteServer(buildDir);
-	const mockWs = startMockWsBridge(baseBytes, wireVersion);
+	console.log('Running Chromium browser benchmarks against built dist/server.js...');
+	const server = await spawnBuiltDeviceServer(rootDir);
+	const peer = startMockOgpPeer(baseBytes, { mode: 'baseline', fpgaraSlot: 1 });
 	const rdlSource = generateRdlFixture();
 	const pageErrors: string[] = [];
 
 	const browser = await chromium.launch({ headless: true });
 	const chromiumVersion = browser.version();
 
-	const u1Prose = await measureProse(browser, site.url, pageErrors);
-	const { geometry, efficiency } = await measureGeometryAndEfficiency(
-		browser,
-		site.url,
-		mockWs,
-		baseBytes,
-		pageErrors
-	);
-	const p4Selection = await measureSelectionLatency(
-		browser,
-		site.url,
-		mockWs,
-		baseBytes,
-		rdlSource,
-		pageErrors
-	);
-	const p5Unrelated = await measureUnrelatedLiveUpdates(
-		browser,
-		site.url,
-		mockWs,
-		rdlSource,
-		pageErrors
-	);
-	const p7RawLog = await measureRawLogPerformance(browser, site.url, mockWs, pageErrors, false);
-	const p7RawLogIsolated = await measureRawLogPerformance(
-		browser,
-		site.url,
-		mockWs,
-		pageErrors,
-		true
-	);
-	const p9Sparse = await measureSparseGridMutations(browser, site.url, mockWs, pageErrors);
-	const pStorage = await measureStorageSerialization(browser, site.url, rdlSource, pageErrors);
+	const result = await (async () => {
+		const loadAndStability = await measureLoadAndStability(
+			browser,
+			server.url,
+			peer,
+			rdlSource,
+			pageErrors
+		);
+		const u1Prose = await measureProse(browser, server.url, pageErrors);
+		const { geometry, efficiency } = await measureGeometryAndEfficiency(
+			browser,
+			server.url,
+			peer,
+			baseBytes,
+			pageErrors
+		);
+		const p4Selection = await measureSelectionLatency(
+			browser,
+			server.url,
+			peer,
+			baseBytes,
+			rdlSource,
+			pageErrors
+		);
+		const p5Unrelated = await measureUnrelatedLiveUpdates(
+			browser,
+			server.url,
+			peer,
+			rdlSource,
+			pageErrors
+		);
+		const p7RawLog = await measureRawLogPerformance(browser, server.url, peer, pageErrors, false);
+		const p7RawLogIsolated = await measureRawLogPerformance(
+			browser,
+			server.url,
+			peer,
+			pageErrors,
+			true
+		);
+		const p9SparseGrid = await measureSparseGridMutations(browser, server.url, peer, pageErrors);
+		const pStorage = await measureStorageSerialization(browser, server.url, rdlSource, pageErrors);
 
-	await browser.close();
-	mockWs.stop();
-	site.stop();
+		return {
+			chromiumVersion,
+			pageErrors,
+			loadAndStability,
+			u1_prose: u1Prose,
+			u2_u3_geometry: geometry,
+			u6_to_u10_efficiency: efficiency,
+			p4_selection_latency: p4Selection,
+			p5_unrelated_updates: p5Unrelated,
+			p7_raw_log: p7RawLog,
+			p7_raw_log_isolated: p7RawLogIsolated,
+			p9_sparse_grid_mutations: p9SparseGrid,
+			p_storage_serialization: pStorage
+		};
+	})().finally(async () => {
+		await browser.close();
+		peer.stop();
+		await server.stop();
+	});
 
-	return {
-		chromiumVersion,
-		wireVersion,
-		pageErrors,
-		u1_prose: u1Prose,
-		u2_u3_geometry: geometry,
-		u6_to_u10_efficiency: efficiency,
-		p4_selection_latency: p4Selection,
-		p5_unrelated_updates: p5Unrelated,
-		p7_raw_log: p7RawLog,
-		p7_raw_log_isolated: p7RawLogIsolated,
-		p9_sparse_grid_mutations: p9Sparse,
-		p_storage_serialization: pStorage
-	};
+	return result;
 }

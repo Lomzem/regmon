@@ -1,202 +1,218 @@
-import { existsSync } from 'node:fs';
-import { extname, join, normalize } from 'node:path';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import { Effect, Either } from 'effect';
-import { bytesToHex, formatFpgaraDump, mutateSingleByte } from './stats';
 
-export type MockBridgePayloadMode = 'baseline' | 'raw-log' | 'sparse' | 'unrelated';
+export interface BuildArtifactInfo {
+	readonly buildDir: string;
+	readonly serverBundlePath: string;
+	readonly indexHtmlBytes: number;
+	readonly indexBrBytes: number;
+	readonly serverBundleBytes: number;
+	readonly totalBuildBytes: number;
+	readonly totalDeployBytes: number;
+}
 
-export interface StaticSiteHandle {
+export interface SpawnServerOptions {
+	readonly staticDir?: string | null;
+	readonly idleTimeoutMs?: number;
+	readonly timeoutMs?: number;
+	readonly sseHeartbeatMs?: number;
+}
+
+export interface BuiltServerProcess {
+	readonly pid: number;
+	readonly port: number;
 	readonly url: string;
-	readonly stop: () => void;
+	readonly readyMs: number;
+	readonly stop: () => Promise<void>;
 }
 
-export interface SparseMutationState {
-	readonly address: number;
-	readonly value: number;
-	readonly sequence: number;
+export interface ProcCpuSample {
+	readonly ticks: number;
+	readonly timestampMs: number;
 }
 
-export interface MockWsBridgeHandle {
-	readonly url: string;
-	readonly wireVersion: 1 | 2;
-	readonly setMode: (mode: MockBridgePayloadMode) => void;
-	readonly resetSparse: () => void;
-	readonly getRequestCount: () => number;
-	readonly getLastSparseMutation: () => SparseMutationState | null;
-	readonly getLastRawLogLine0: () => string | null;
-	readonly waitForRequestCount: (target: number, timeoutMs?: number) => Promise<void>;
-	readonly stop: () => void;
-}
+const READY_LINE_RE = /^READY\s+(http:\/\/127\.0\.0\.1:\d+)/m;
+const VMRSS_RE = /^VmRSS:\s+(\d+)\s+kB$/m;
+const LINUX_CLK_TCK = 100;
 
-const MIME_TYPES: Readonly<Record<string, string>> = {
-	'.html': 'text/html; charset=utf-8',
-	'.js': 'text/javascript; charset=utf-8',
-	'.css': 'text/css; charset=utf-8',
-	'.json': 'application/json; charset=utf-8',
-	'.txt': 'text/plain; charset=utf-8',
-	'.svg': 'image/svg+xml',
-	'.woff2': 'font/woff2'
-};
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function decodeTextFrame(raw: string | Buffer<ArrayBuffer>): string {
-	return typeof raw === 'string' ? raw : new TextDecoder().decode(raw);
-}
-
-function parseRequestId(raw: string): string | null {
-	const parsed = Effect.runSync(Effect.either(Effect.try(() => JSON.parse(raw) as unknown)));
-	if (Either.isLeft(parsed) || !isRecord(parsed.right)) return null;
-	if (parsed.right.type !== 'snapshot' || typeof parsed.right.id !== 'string') return null;
-	return parsed.right.id;
-}
-
-export function startStaticSiteServer(buildDir: string): StaticSiteHandle {
-	const server = Bun.serve({
-		hostname: '127.0.0.1',
-		port: 0,
-		fetch(request) {
-			const pathname = new URL(request.url).pathname;
-			const relative = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
-			const safeRelative = normalize(relative).replace(/^(\.\.(\/|\\|$))+/, '');
-			const candidate = join(buildDir, safeRelative);
-			const filePath = existsSync(candidate) ? candidate : join(buildDir, 'index.html');
-			const contentType = MIME_TYPES[extname(filePath)] ?? 'application/octet-stream';
-			return new Response(Bun.file(filePath), {
-				headers: { 'Content-Type': contentType }
-			});
+function computeDirectoryBytes(dirPath: string): number {
+	let total = 0;
+	for (const entry of readdirSync(dirPath, { withFileTypes: true })) {
+		const fullPath = join(dirPath, entry.name);
+		if (entry.isDirectory()) {
+			total += computeDirectoryBytes(fullPath);
+		} else if (entry.isFile()) {
+			total += statSync(fullPath).size;
 		}
-	});
+	}
+	return total;
+}
+
+export function ensureBuiltArtifacts(rootDir: string, forceRebuild: boolean): BuildArtifactInfo {
+	const buildDir = join(rootDir, 'build');
+	const serverBundlePath = join(rootDir, 'dist', 'server.js');
+	const indexHtmlPath = join(buildDir, 'index.html');
+	const indexBrPath = join(buildDir, 'index.html.br');
+
+	const needsBuild =
+		forceRebuild ||
+		!existsSync(serverBundlePath) ||
+		!existsSync(indexHtmlPath) ||
+		!existsSync(indexBrPath);
+
+	if (needsBuild) {
+		console.log('Building production site and server bundle (`bun run build`)...');
+		const proc = Bun.spawnSync([process.execPath, 'run', 'build'], {
+			cwd: rootDir,
+			stdout: 'pipe',
+			stderr: 'pipe'
+		});
+		if (proc.exitCode !== 0) {
+			throw new Error(`bun run build failed:\n${new TextDecoder().decode(proc.stderr)}`);
+		}
+	}
+
+	const indexHtmlBytes = statSync(indexHtmlPath).size;
+	const indexBrBytes = statSync(indexBrPath).size;
+	const serverBundleBytes = statSync(serverBundlePath).size;
+	const totalBuildBytes = computeDirectoryBytes(buildDir);
+
 	return {
-		url: `http://127.0.0.1:${server.port}`,
-		stop: () => {
-			void server.stop(true);
+		buildDir,
+		serverBundlePath,
+		indexHtmlBytes,
+		indexBrBytes,
+		serverBundleBytes,
+		totalBuildBytes,
+		totalDeployBytes: totalBuildBytes + serverBundleBytes
+	};
+}
+
+async function readReadyUrl(
+	stream: ReadableStream<Uint8Array>,
+	timeoutMs = 10_000
+): Promise<string> {
+	const reader = stream.getReader();
+	const decoder = new TextDecoder();
+	let buffer = '';
+	const timer = setTimeout(() => {
+		void reader.cancel();
+	}, timeoutMs);
+
+	for (;;) {
+		const step = await reader.read();
+		if (step.done) break;
+		buffer += decoder.decode(step.value, { stream: true });
+		const match = READY_LINE_RE.exec(buffer);
+		if (match) {
+			clearTimeout(timer);
+			void reader.cancel();
+			return match[1];
+		}
+	}
+
+	clearTimeout(timer);
+	throw new Error(`Server did not emit READY URL; output=${JSON.stringify(buffer)}`);
+}
+
+function buildServerArgs(
+	serverBundlePath: string,
+	buildDir: string,
+	options: SpawnServerOptions
+): string[] {
+	const args = [process.execPath, serverBundlePath, '--host', '127.0.0.1', '--port', '0'];
+	if (options.staticDir === null) {
+		args.push('--no-static');
+	} else {
+		args.push('--static-dir', options.staticDir ?? buildDir);
+	}
+	if (options.idleTimeoutMs !== undefined) {
+		args.push('--idle-ms', String(options.idleTimeoutMs));
+	}
+	if (options.timeoutMs !== undefined) {
+		args.push('--timeout', String(options.timeoutMs));
+	}
+	if (options.sseHeartbeatMs !== undefined) {
+		args.push('--sse-heartbeat-ms', String(options.sseHeartbeatMs));
+	}
+	return args;
+}
+
+export async function spawnBuiltDeviceServer(
+	rootDir: string,
+	options: SpawnServerOptions = {}
+): Promise<BuiltServerProcess> {
+	const buildDir = join(rootDir, 'build');
+	const serverBundlePath = join(rootDir, 'dist', 'server.js');
+	const args = buildServerArgs(serverBundlePath, buildDir, options);
+
+	const startedAt = performance.now();
+	const child = Bun.spawn(args, {
+		cwd: rootDir,
+		stdin: 'ignore',
+		stdout: 'pipe',
+		stderr: 'pipe'
+	});
+
+	const url = await readReadyUrl(child.stdout).catch(async (error: unknown) => {
+		if (child.exitCode === null) {
+			child.kill('SIGTERM');
+			await child.exited;
+		}
+		throw error;
+	});
+	const readyMs = performance.now() - startedAt;
+	const port = Number.parseInt(new URL(url).port, 10);
+
+	return {
+		pid: child.pid,
+		port,
+		url,
+		readyMs,
+		stop: async () => {
+			if (child.exitCode !== null) return;
+			child.kill('SIGTERM');
+			await child.exited;
 		}
 	};
 }
 
-export function startMockWsBridge(baseBytes: Uint8Array, wireVersion: 1 | 2): MockWsBridgeHandle {
-	let mode: MockBridgePayloadMode = 'baseline';
-	let requestCount = 0;
-	let rawSeq = 0;
-	let sparseIndex = 0;
-	let sparseBytes: Uint8Array = baseBytes.slice();
-	let lastSparseMutation: SparseMutationState | null = null;
-	let lastRawLogLine0: string | null = null;
-	const waiters = new Set<() => void>();
+export function readProcVmRssBytes(pid: number): number {
+	const raw = Effect.runSync(
+		Effect.either(Effect.try(() => readFileSync(`/proc/${pid}/status`, 'utf8')))
+	);
+	if (Either.isLeft(raw)) return 0;
+	const match = VMRSS_RE.exec(raw.right);
+	if (!match) return 0;
+	return Number.parseInt(match[1], 10) * 1024;
+}
 
-	function notifyWaiters(): void {
-		for (const wake of waiters) {
-			wake();
-		}
-	}
-
-	function nextSnapshotBytes(): Uint8Array {
-		if (mode === 'baseline') {
-			return baseBytes.slice();
-		}
-		if (mode === 'raw-log') {
-			rawSeq += 1;
-			return mutateSingleByte(baseBytes, 0, rawSeq);
-		}
-		if (mode === 'unrelated') {
-			const address = 0x10 + (sparseIndex % 100);
-			sparseIndex += 1;
-			sparseBytes = mutateSingleByte(sparseBytes, address, 1);
-			lastSparseMutation = {
-				address,
-				value: sparseBytes[address],
-				sequence: sparseIndex
-			};
-			return sparseBytes.slice();
-		}
-		const address = sparseIndex & 0xff;
-		sparseIndex += 1;
-		sparseBytes = mutateSingleByte(sparseBytes, address, 1);
-		lastSparseMutation = {
-			address,
-			value: sparseBytes[address],
-			sequence: sparseIndex
-		};
-		return sparseBytes.slice();
-	}
-
-	function sendReadyFrame(ws: Bun.ServerWebSocket<undefined>): void {
-		const target = { host: '127.0.0.1', port: 5253, slot: 2 };
-		const frame =
-			wireVersion === 2 ? { v: 2, type: 'ready', target } : { version: 1, type: 'ready', target };
-		ws.send(JSON.stringify(frame));
-	}
-
-	function sendSnapshotFrames(ws: Bun.ServerWebSocket<undefined>, id: string): void {
-		const bytes = nextSnapshotBytes();
-		const text = formatFpgaraDump(bytes);
-		const row0Match = /^00:\s+.+$/m.exec(text);
-		lastRawLogLine0 = row0Match ? row0Match[0].trim() : null;
-		requestCount += 1;
-		if (wireVersion === 2) {
-			ws.send(JSON.stringify({ v: 2, type: 'snapshot', id, bytes: bytesToHex(bytes), raw: text }));
-			notifyWaiters();
-			return;
-		}
-		ws.send(JSON.stringify({ version: 1, type: 'chunk', id, text }));
-		ws.send(JSON.stringify({ version: 1, type: 'done', id }));
-		notifyWaiters();
-	}
-
-	const server = Bun.serve<undefined>({
-		hostname: '127.0.0.1',
-		port: 0,
-		fetch(request, bunServer) {
-			if (bunServer.upgrade(request, { data: undefined })) return undefined;
-			return new Response('WebSocket upgrade required', { status: 426 });
-		},
-		websocket: {
-			open(ws) {
-				sendReadyFrame(ws);
-			},
-			message(ws, raw) {
-				const id = parseRequestId(decodeTextFrame(raw));
-				if (!id) return;
-				sendSnapshotFrames(ws, id);
-			}
-		}
-	});
-
+export function readProcCpuSample(pid: number): ProcCpuSample {
+	const now = performance.now();
+	const raw = Effect.runSync(
+		Effect.either(Effect.try(() => readFileSync(`/proc/${pid}/stat`, 'utf8')))
+	);
+	if (Either.isLeft(raw)) return { ticks: 0, timestampMs: now };
+	const closeParen = raw.right.lastIndexOf(')');
+	if (closeParen === -1) return { ticks: 0, timestampMs: now };
+	const fields = raw.right
+		.slice(closeParen + 2)
+		.trim()
+		.split(/\s+/);
+	const utime = Number.parseInt(fields[11] ?? '0', 10);
+	const stime = Number.parseInt(fields[12] ?? '0', 10);
 	return {
-		url: `ws://127.0.0.1:${server.port}`,
-		wireVersion,
-		setMode: (nextMode) => {
-			mode = nextMode;
-		},
-		resetSparse: () => {
-			sparseIndex = 0;
-			sparseBytes = baseBytes.slice();
-			lastSparseMutation = null;
-		},
-		getRequestCount: () => requestCount,
-		getLastSparseMutation: () => lastSparseMutation,
-		getLastRawLogLine0: () => lastRawLogLine0,
-		waitForRequestCount: (target, timeoutMs = 5_000) => {
-			if (requestCount >= target) return Promise.resolve();
-			return new Promise<void>((resolve, reject) => {
-				const timer = setTimeout(() => {
-					waiters.delete(check);
-					reject(new Error(`Timed out waiting for mock WS request ${target} (at ${requestCount})`));
-				}, timeoutMs);
-				const check = (): void => {
-					if (requestCount < target) return;
-					clearTimeout(timer);
-					waiters.delete(check);
-					resolve();
-				};
-				waiters.add(check);
-			});
-		},
-		stop: () => {
-			void server.stop(true);
-		}
+		ticks: (Number.isFinite(utime) ? utime : 0) + (Number.isFinite(stime) ? stime : 0),
+		timestampMs: now
 	};
+}
+
+export function computeCpuPercent(before: ProcCpuSample, after: ProcCpuSample): number {
+	const wallMs = after.timestampMs - before.timestampMs;
+	if (wallMs <= 0) return 0;
+	const deltaTicks = Math.max(0, after.ticks - before.ticks);
+	const cpuSeconds = deltaTicks / LINUX_CLK_TCK;
+	const wallSeconds = wallMs / 1000;
+	return Math.round((cpuSeconds / wallSeconds) * 1000) / 10;
 }
