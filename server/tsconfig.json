@@ -11,7 +11,7 @@
 	"include": [
 		"./**/*.ts",
 		"../src/lib/contracts/**/*.ts",
-		"../src/lib/features/bridge-service/**/*.ts"
+		"../src/lib/features/device-server/**/*.ts"
 	],
 	"exclude": ["../src/**/*.spec.ts"]
 }

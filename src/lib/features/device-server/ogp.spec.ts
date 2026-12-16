@@ -1,0 +1,612 @@
+import { spawn } from 'node:child_process';
+import { createServer, type AddressInfo, type Server, type Socket } from 'node:net';
+import { resolve } from 'node:path';
+import { Either } from 'effect';
+import { afterEach, describe, expect, it } from 'vitest';
+import { bytesToHex } from '../../contracts/register-values';
+import {
+	OGP_CONTROLLER_ADDR,
+	OGP_KIND_ADMISSION_REQ,
+	OGP_KIND_ADMISSION_RES,
+	OGP_KIND_COMMAND_ACK,
+	OGP_KIND_COMMAND_REQ,
+	OGP_KIND_PRINT,
+	OGP_SYNC,
+	OgpFrameDecoder,
+	decodePrintPayload,
+	encodeCommandFrame,
+	encodeHandshakeFrame,
+	encodeOgpFrame,
+	encodeRegReadCommand,
+	isAdmissionResponse,
+	isUnsupportedFpgaraPrint,
+	parseAckPayload,
+	parseRegReadPrint,
+	validateHandshakePayload,
+	type OgpMessage
+} from './ogp';
+
+const OGP_MODULE_PATH = resolve(process.cwd(), 'src/lib/features/device-server/ogp.ts');
+
+const REAL_HARDWARE_DUMP_FRAMES = [
+	'    00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f \n----------------------------------------------------',
+	'00: 2e 00 07 00 00 40 00 43 00 00 00 00 00 00 0a 00 \n 10: 93 00 00 00 00 10 10 00 34 21 aa 9b 96 19 fc 08 ',
+	'20: ac 8a 08 39 13 3d 42 40 e8 03 05 00 e8 03 90 01 \n 30: 40 05 43 12 00 00 00 00 00 01 00 00 00 00 00 00 ',
+	'40: 00 00 00 00 00 00 00 00 11 00 00 00 20 20 04 12 \n 50: c3 0c a0 ff 00 00 30 00 e3 0c f8 50 00 00 00 00 ',
+	'60: 37 0c e3 0c f8 50 a0 00 00 00 00 00 00 00 00 00 \n 70: c0 00 30 8c 00 00 00 00 00 00 00 28 4e 01 00 e4 ',
+	'80: 90 00 00 00 23 00 00 22 04 20 01 22 04 50 0c 23 \n 90: 00 00 28 11 41 84 49 00 01 00 0f 00 00 20 20 12 ',
+	'a0: c3 25 1b 98 3a 30 75 4c 1d b8 0b 00 7d 74 40 13 \n b0: 3d 42 40 e8 03 05 00 e8 03 90 01 00 00 1b 03 34 ',
+	'c0: 21 aa 9b 96 19 fc 08 ac 8a 08 39 13 3d 42 40 e8 \n d0: 03 05 00 e8 03 90 01 00 00 00 22 04 10 01 43 08 ',
+	'e0: 00 00 23 03 40 05 c3 00 00 00 00 00 00 00 00 00 \n f0: 00 5a 02 3c 0a 00 00 00 00 00 00 00 00 00 00 00 '
+] as const;
+
+const REAL_HARDWARE_EXPECTED_HEX = [
+	'2e000700004000430000000000000a00',
+	'93000000001010003421aa9b9619fc08',
+	'ac8a0839133d4240e8030500e8039001',
+	'40054312000000000001000000000000',
+	'00000000000000001100000020200412',
+	'c30ca0ff00003000e30cf85000000000',
+	'370ce30cf850a0000000000000000000',
+	'c000308c00000000000000284e0100e4',
+	'90000000230000220420012204500c23',
+	'000028114184490001000f0000202012',
+	'c3251b983a30754c1db80b007d744013',
+	'3d4240e8030500e803900100001b0334',
+	'21aa9b9619fc08ac8a0839133d4240e8',
+	'030500e8039001000000220410014308',
+	'000023034005c3000000000000000000',
+	'005a023c0a0000000000000000000000'
+]
+	.join('')
+	.toUpperCase();
+
+interface MockPeerCommand {
+	readonly socket: Socket;
+	readonly connectionIndex: number;
+	readonly commandText: string;
+	readonly slot: number;
+}
+
+interface MockOgpPeer {
+	readonly port: number;
+	readonly commands: string[];
+	readonly dropAllSockets: () => void;
+	readonly connectionCount: () => number;
+	readonly close: () => Promise<void>;
+}
+
+const activePeers: MockOgpPeer[] = [];
+
+afterEach(async () => {
+	while (activePeers.length > 0) {
+		const peer = activePeers.pop();
+		if (peer) await peer.close();
+	}
+});
+
+function peerFrame(source: number, kind: number, payload: Uint8Array): Uint8Array {
+	const frame = Either.getOrThrow(encodeOgpFrame(1, kind, payload));
+	frame[4] = source & 0xff;
+	return frame;
+}
+
+function printFrame(slot: number, text: string): Uint8Array {
+	const body = new TextEncoder().encode(text);
+	const payload = new Uint8Array(body.length + 1);
+	payload.set(body, 0);
+	return peerFrame(OGP_CONTROLLER_ADDR + slot, OGP_KIND_PRINT, payload);
+}
+
+function ackFrame(slot: number, code = 0): Uint8Array {
+	return peerFrame(OGP_CONTROLLER_ADDR + slot, OGP_KIND_COMMAND_ACK, new Uint8Array([code]));
+}
+
+function admissionOkFrame(): Uint8Array {
+	return peerFrame(
+		OGP_CONTROLLER_ADDR,
+		OGP_KIND_ADMISSION_RES,
+		new Uint8Array([0, 0xff, 3, 2, 0, 1])
+	);
+}
+
+function decodeCommandText(payload: Uint8Array): string {
+	const end = payload[payload.length - 1] === 0 ? -1 : undefined;
+	return new TextDecoder().decode(payload.slice(0, end));
+}
+
+function createMockOgpPeer(
+	slot: number,
+	onCommand: (cmd: MockPeerCommand) => void
+): Promise<MockOgpPeer> {
+	return new Promise((resolvePeer, rejectPeer) => {
+		const sockets = new Set<Socket>();
+		const commands: string[] = [];
+		let connections = 0;
+
+		const handleMessage = (socket: Socket, connectionIndex: number, message: OgpMessage): void => {
+			if (message.kind === OGP_KIND_ADMISSION_REQ) {
+				socket.write(admissionOkFrame());
+				return;
+			}
+			if (message.kind !== OGP_KIND_COMMAND_REQ) return;
+			const commandText = decodeCommandText(message.payload);
+			commands.push(commandText);
+			onCommand({ socket, connectionIndex, commandText, slot });
+		};
+
+		const server: Server = createServer((socket) => {
+			socket.setNoDelay(true);
+			connections += 1;
+			const connectionIndex = connections;
+			sockets.add(socket);
+			const decoder = new OgpFrameDecoder();
+
+			socket.on('data', (chunk: Buffer) => {
+				const decoded = decoder.push(new Uint8Array(chunk));
+				if (Either.isLeft(decoded)) return;
+				for (const message of decoded.right) {
+					handleMessage(socket, connectionIndex, message);
+				}
+			});
+			socket.on('error', () => undefined);
+			socket.on('close', () => {
+				sockets.delete(socket);
+			});
+		});
+
+		server.once('error', rejectPeer);
+		server.listen(0, '127.0.0.1', () => {
+			const address = server.address() as AddressInfo;
+			const peer: MockOgpPeer = {
+				port: address.port,
+				commands,
+				dropAllSockets: () => {
+					for (const socket of sockets) socket.destroy();
+				},
+				connectionCount: () => connections,
+				close: () =>
+					new Promise<void>((resolveClose) => {
+						for (const socket of sockets) socket.destroy();
+						sockets.clear();
+						server.close(() => resolveClose());
+					})
+			};
+			activePeers.push(peer);
+			resolvePeer(peer);
+		});
+	});
+}
+
+interface BunCaptureReport {
+	readonly ok: boolean;
+	readonly hex?: string;
+	readonly raw?: string;
+	readonly code?: string;
+	readonly elapsedMs: number;
+}
+
+interface BunRunResult {
+	readonly results: readonly BunCaptureReport[];
+}
+
+function runBunClientCaptures(params: {
+	readonly port: number;
+	readonly slot: number;
+	readonly timeoutMs: number;
+	readonly regReadConcurrency?: number;
+	readonly captures: readonly { readonly includeRaw?: boolean; readonly delayBeforeMs?: number }[];
+	readonly onAfterFirstCapture?: () => void;
+}): Promise<BunRunResult> {
+	const script = `
+		import { Either } from 'effect';
+		import { OgpTargetClient } from ${JSON.stringify(OGP_MODULE_PATH)};
+		import { bytesToHex } from ${JSON.stringify(resolve(process.cwd(), 'src/lib/contracts/register-values.ts'))};
+
+		const cfg = JSON.parse(process.env.REGMON_TEST_CFG);
+		const client = new OgpTargetClient({
+			host: '127.0.0.1',
+			port: cfg.port,
+			slot: cfg.slot,
+			force: true,
+			timeoutMs: cfg.timeoutMs,
+			regReadConcurrency: cfg.regReadConcurrency
+		});
+
+		const results = [];
+		for (let i = 0; i < cfg.captures.length; i += 1) {
+			const step = cfg.captures[i];
+			if (step.delayBeforeMs) await Bun.sleep(step.delayBeforeMs);
+			const start = performance.now();
+			const res = await client.captureSnapshot({ includeRaw: step.includeRaw });
+			const elapsedMs = Math.round(performance.now() - start);
+			if (Either.isRight(res)) {
+				results.push({ ok: true, hex: bytesToHex(res.right.bytes), raw: res.right.raw, elapsedMs });
+			} else {
+				results.push({ ok: false, code: res.left.code, elapsedMs });
+			}
+			if (i === 0) process.stderr.write('FIRST_DONE\\n');
+		}
+		client.close();
+		process.stdout.write(JSON.stringify({ results }));
+	`;
+
+	return new Promise((resolveRun, rejectRun) => {
+		const child = spawn('bun', ['-e', script], {
+			cwd: process.cwd(),
+			env: {
+				...process.env,
+				REGMON_TEST_CFG: JSON.stringify({
+					port: params.port,
+					slot: params.slot,
+					timeoutMs: params.timeoutMs,
+					regReadConcurrency: params.regReadConcurrency,
+					captures: params.captures
+				})
+			},
+			stdio: ['ignore', 'pipe', 'pipe']
+		});
+
+		let stdout = '';
+		let stderr = '';
+		let firstNotified = false;
+
+		child.stdout.on('data', (chunk: Buffer) => {
+			stdout += chunk.toString('utf8');
+		});
+		child.stderr.on('data', (chunk: Buffer) => {
+			stderr += chunk.toString('utf8');
+			if (!firstNotified && stderr.includes('FIRST_DONE')) {
+				firstNotified = true;
+				params.onAfterFirstCapture?.();
+			}
+		});
+		child.once('error', rejectRun);
+		child.once('close', (code) => {
+			if (code !== 0) {
+				rejectRun(new Error(`Bun test runner exited ${String(code)}: ${stderr}`));
+				return;
+			}
+			resolveRun(JSON.parse(stdout) as BunRunResult);
+		});
+	});
+}
+
+describe('OGP binary codec and reg-read parser', () => {
+	it('encodes admission handshake, dump command, and fpgarr commands with exact wire bytes', () => {
+		for (const force of [false, true]) {
+			const handshake = encodeHandshakeFrame(force);
+			expect(Array.from(handshake.slice(0, 4))).toEqual(Array.from(OGP_SYNC));
+			expect(Array.from(handshake.slice(4))).toEqual([
+				0,
+				OGP_CONTROLLER_ADDR,
+				OGP_KIND_ADMISSION_REQ,
+				0,
+				6,
+				0,
+				0xff,
+				0x03,
+				2,
+				0,
+				force ? 1 : 0
+			]);
+		}
+
+		expect(encodeRegReadCommand(0x0)).toBe('fpgarr 0x0');
+		expect(encodeRegReadCommand(0x43)).toBe('fpgarr 0x43');
+		expect(encodeRegReadCommand(0xff)).toBe('fpgarr 0xff');
+		expect(encodeRegReadCommand(0x123456)).toBe('fpgarr 0x123456');
+		expect(() => encodeRegReadCommand(-1)).toThrow(RangeError);
+		expect(() => encodeRegReadCommand(0x1_00_00_00)).toThrow(RangeError);
+
+		const regReadFrame = Either.getOrThrow(encodeCommandFrame(14, encodeRegReadCommand(0x43)));
+		expect(Array.from(regReadFrame)).toEqual([
+			0xba, 0xd2, 0xac, 0xe5, 0x00, 0x1e, 0x44, 0x00, 0x0c, 0x66, 0x70, 0x67, 0x61, 0x72, 0x72,
+			0x20, 0x30, 0x78, 0x34, 0x33, 0x00
+		]);
+	});
+
+	it('parses Register print lines strictly matching ogreg rules', () => {
+		expect(parseRegReadPrint('Register 0x43 = 0x00')).toEqual({ address: 0x43, value: 0x00 });
+		expect(parseRegReadPrint('  Register 0x123456 = 0x0a\r\n')).toEqual({
+			address: 0x123456,
+			value: 0x0a
+		});
+		expect(parseRegReadPrint('Register 0x000000 = 0x00ff\n')).toEqual({
+			address: 0x00,
+			value: 0xff
+		});
+
+		for (const invalid of [
+			'register 0x43 = 0x00',
+			'Register 0X43 = 0x00',
+			'Register 0x43 = 0X00',
+			'Register 0x43 = 0x100',
+			'Register 0x1000000 = 0x00',
+			'Register 0x43=0x00',
+			'Register 0x43 = 0x00 extra',
+			'type "help" for list of available commands',
+			'Unrecognized input: fpgara'
+		]) {
+			expect(parseRegReadPrint(invalid)).toBeNull();
+		}
+
+		expect(isUnsupportedFpgaraPrint('Unrecognized input: fpgara')).toBe(true);
+		expect(isUnsupportedFpgaraPrint('  Unrecognized input: fpgara\r\n')).toBe(true);
+		expect(isUnsupportedFpgaraPrint('type "help" for list of available commands')).toBe(false);
+		expect(isUnsupportedFpgaraPrint('Unrecognized input: other')).toBe(false);
+	});
+
+	it('preserves frame boundaries across every byte split and joined frames', () => {
+		const first = peerFrame(0x13, OGP_KIND_PRINT, new TextEncoder().encode('value\0'));
+		const second = peerFrame(0x13, OGP_KIND_COMMAND_ACK, new Uint8Array([0]));
+
+		for (let split = 0; split < first.length; split += 1) {
+			const decoder = new OgpFrameDecoder();
+			expect(Either.getOrThrow(decoder.push(first.slice(0, split)))).toEqual([]);
+
+			const tailAndSecond = new Uint8Array(first.length - split + second.length);
+			tailAndSecond.set(first.slice(split), 0);
+			tailAndSecond.set(second, first.length - split);
+
+			const decoded = Either.getOrThrow(decoder.push(tailAndSecond));
+			expect(decoded).toHaveLength(2);
+			expect(decoded[0].kind).toBe(OGP_KIND_PRINT);
+			expect(decoded[1].kind).toBe(OGP_KIND_COMMAND_ACK);
+		}
+	});
+
+	it('validates admission handshake, revocation, ACK codes, and PRINT NUL/UTF-8 rules', () => {
+		const okPayload = new Uint8Array([0, 0xff, 3, 2, 0, 1]);
+		expect(
+			isAdmissionResponse({
+				source: OGP_CONTROLLER_ADDR,
+				kind: OGP_KIND_ADMISSION_RES,
+				payload: okPayload
+			})
+		).toBe(true);
+		expect(Either.isRight(validateHandshakePayload(okPayload))).toBe(true);
+
+		const refusal = new Uint8Array([0, 0xff, 3, 6, 0, 0, 0, 0, 0, 0]);
+		const refused = validateHandshakePayload(refusal, false);
+		expect(Either.isLeft(refused) && refused.left.code).toBe('refused');
+		const revoked = validateHandshakePayload(refusal, true);
+		expect(Either.isLeft(revoked) && revoked.left.code).toBe('revoked');
+
+		expect(Either.isRight(parseAckPayload(new Uint8Array([0])))).toBe(true);
+		const unsupportedAck = parseAckPayload(new Uint8Array([1]));
+		expect(Either.isLeft(unsupportedAck) && unsupportedAck.left.code).toBe('unsupported');
+		const otherAck = parseAckPayload(new Uint8Array([7]));
+		expect(Either.isLeft(otherAck) && otherAck.left.code).toBe('protocol');
+
+		expect(Either.getOrThrow(decodePrintPayload(new TextEncoder().encode('hello\0')))).toBe(
+			'hello'
+		);
+		for (const bad of [
+			new TextEncoder().encode('no-nul'),
+			new TextEncoder().encode('a\0b\0'),
+			new Uint8Array([0xff, 0x00])
+		]) {
+			const res = decodePrintPayload(bad);
+			expect(Either.isLeft(res) && res.left.code).toBe('protocol');
+		}
+	});
+});
+
+describe('OgpTargetClient acquisition behavior', () => {
+	it('falls back immediately on Unrecognized input: fpgara, caches reg-read, and resets on disconnect', async () => {
+		const cardMemory = Uint8Array.from({ length: 256 }, (_, addr) => (addr * 5 + 3) & 0xff);
+		const expectedHex = bytesToHex(cardMemory);
+
+		let fpgaraReceivedAt = 0;
+		let firstRegReadAt = 0;
+
+		const peer = await createMockOgpPeer(14, ({ socket, commandText, slot }) => {
+			if (commandText === 'fpgara') {
+				fpgaraReceivedAt = performance.now();
+				socket.write(ackFrame(slot, 0));
+				socket.write(printFrame(slot, 'Unrecognized input: fpgara'));
+				socket.write(printFrame(slot, 'type "help" for list of available commands'));
+				return;
+			}
+			const match = /^fpgarr 0x([0-9a-f]+)$/.exec(commandText);
+			if (!match) return;
+			const addr = Number.parseInt(match[1], 16);
+			if (firstRegReadAt === 0 && addr === 0) firstRegReadAt = performance.now();
+			const valueHex = cardMemory[addr].toString(16).padStart(2, '0');
+			const print = printFrame(slot, `Register 0x${addr.toString(16)} = 0x${valueHex}\r\n`);
+			const ack = ackFrame(slot, 0);
+			// Exercise both PRINT-before-ACK and ACK-before-PRINT ordering
+			if (addr % 2 === 0) {
+				socket.write(print);
+				socket.write(ack);
+			} else {
+				socket.write(ack);
+				socket.write(print);
+			}
+		});
+
+		const run = await runBunClientCaptures({
+			port: peer.port,
+			slot: 14,
+			timeoutMs: 2000,
+			captures: [
+				{ includeRaw: false },
+				{ includeRaw: true },
+				{ delayBeforeMs: 40, includeRaw: false }
+			],
+			onAfterFirstCapture: () => {
+				// Let second capture finish on warm socket, then wait? No: drop socket after second capture below
+			}
+		});
+
+		expect(run.results).toHaveLength(3);
+		expect(run.results[0].ok).toBe(true);
+		expect(run.results[0].hex).toBe(expectedHex);
+		expect(run.results[0].raw).toBe('');
+		expect(firstRegReadAt - fpgaraReceivedAt).toBeLessThan(100);
+		expect(run.results[0].elapsedMs).toBeLessThan(1000);
+
+		expect(run.results[1].ok).toBe(true);
+		expect(run.results[1].hex).toBe(expectedHex);
+		expect(run.results[1].raw).toContain('Register 0x0 = 0x03');
+		expect(run.results[1].raw).toContain('Register 0xff = 0xfe');
+
+		// Exactly 1 fpgara probe across all 3 captures on the same warm TCP connection
+		expect(peer.commands.filter((cmd) => cmd === 'fpgara')).toHaveLength(1);
+		expect(peer.commands.filter((cmd) => cmd.startsWith('fpgarr '))).toHaveLength(256 * 3);
+		expect(peer.connectionCount()).toBe(1);
+
+		// Now test disconnect resets strategy so the next capture re-probes fpgara
+		let dropDone = false;
+		const peer2 = await createMockOgpPeer(14, ({ socket, commandText, slot }) => {
+			if (commandText === 'fpgara') {
+				socket.write(printFrame(slot, 'Unrecognized input: fpgara'));
+				socket.write(ackFrame(slot, 0));
+				return;
+			}
+			const match = /^fpgarr 0x([0-9a-f]+)$/.exec(commandText);
+			if (!match) return;
+			const addr = Number.parseInt(match[1], 16);
+			socket.write(
+				printFrame(
+					slot,
+					`Register 0x${addr.toString(16)} = 0x${cardMemory[addr].toString(16).padStart(2, '0')}`
+				)
+			);
+			socket.write(ackFrame(slot, 0));
+		});
+
+		const runAfterDisconnect = await runBunClientCaptures({
+			port: peer2.port,
+			slot: 14,
+			timeoutMs: 2000,
+			captures: [{}, { delayBeforeMs: 50 }],
+			onAfterFirstCapture: () => {
+				if (dropDone) return;
+				dropDone = true;
+				peer2.dropAllSockets();
+			}
+		});
+
+		expect(runAfterDisconnect.results[0].ok).toBe(true);
+		expect(runAfterDisconnect.results[1].ok).toBe(true);
+		expect(peer2.connectionCount()).toBe(2);
+		expect(peer2.commands.filter((cmd) => cmd === 'fpgara')).toHaveLength(2);
+	});
+
+	it('reconnects cleanly when Unrecognized input: fpgara arrives without a command ACK', async () => {
+		const cardMemory = Uint8Array.from({ length: 256 }, (_, addr) => (addr * 11 + 7) & 0xff);
+		const peer = await createMockOgpPeer(14, ({ socket, commandText, slot }) => {
+			if (commandText === 'fpgara') {
+				// Deliberately omit command ACK to exercise the 50ms drain + clean reconnect path
+				socket.write(printFrame(slot, 'Unrecognized input: fpgara'));
+				return;
+			}
+			const match = /^fpgarr 0x([0-9a-f]+)$/.exec(commandText);
+			if (!match) return;
+			const addr = Number.parseInt(match[1], 16);
+			const valueHex = cardMemory[addr].toString(16).padStart(2, '0');
+			socket.write(printFrame(slot, `Register 0x${addr.toString(16)} = 0x${valueHex}`));
+			socket.write(ackFrame(slot, 0));
+		});
+
+		const run = await runBunClientCaptures({
+			port: peer.port,
+			slot: 14,
+			timeoutMs: 2000,
+			captures: [{ includeRaw: false }, { includeRaw: false }]
+		});
+
+		expect(run.results).toHaveLength(2);
+		expect(run.results[0].ok).toBe(true);
+		expect(run.results[0].hex).toBe(bytesToHex(cardMemory));
+		expect(run.results[0].elapsedMs).toBeLessThan(300);
+		expect(run.results[1].ok).toBe(true);
+		expect(run.results[1].hex).toBe(bytesToHex(cardMemory));
+		// Reconnected cleanly once after missing fpgara ACK, then stayed warm for second capture
+		expect(peer.connectionCount()).toBe(2);
+		expect(peer.commands.filter((cmd) => cmd === 'fpgara')).toHaveLength(1);
+	});
+
+	it('returns unsupported on command-interface NACK (code 1) without attempting reg-read', async () => {
+		const peer = await createMockOgpPeer(1, ({ socket, slot }) => {
+			socket.write(ackFrame(slot, 1));
+		});
+
+		const run = await runBunClientCaptures({
+			port: peer.port,
+			slot: 1,
+			timeoutMs: 1000,
+			captures: [{}]
+		});
+
+		expect(run.results).toHaveLength(1);
+		expect(run.results[0].ok).toBe(false);
+		expect(run.results[0].code).toBe('unsupported');
+		expect(peer.commands).toEqual(['fpgara']);
+	});
+
+	it('normalizes multi-row real-hardware PRINT frames and resets deadline on command ACK', async () => {
+		const peer = await createMockOgpPeer(3, ({ socket, slot }) => {
+			setTimeout(() => {
+				socket.write(ackFrame(slot, 0));
+			}, 60);
+			setTimeout(() => {
+				for (const frameText of REAL_HARDWARE_DUMP_FRAMES) {
+					socket.write(printFrame(slot, frameText));
+				}
+			}, 115);
+		});
+
+		const run = await runBunClientCaptures({
+			port: peer.port,
+			slot: 3,
+			timeoutMs: 130,
+			captures: [{ includeRaw: true }]
+		});
+
+		expect(run.results).toHaveLength(1);
+		expect(run.results[0].ok).toBe(true);
+		expect(run.results[0].hex).toBe(REAL_HARDWARE_EXPECTED_HEX);
+		expect(run.results[0].raw).toContain('00: 2e 00 07');
+	});
+
+	it('completes 256-register sweep with bounded concurrency window even when replies arrive out of order', async () => {
+		const cardMemory = Uint8Array.from({ length: 256 }, (_, addr) => (255 - addr) & 0xff);
+		const pendingBatch: number[] = [];
+
+		const peer = await createMockOgpPeer(5, ({ socket, commandText, slot }) => {
+			if (commandText === 'fpgara') {
+				socket.write(ackFrame(slot, 0));
+				socket.write(printFrame(slot, 'Unrecognized input: fpgara'));
+				return;
+			}
+			const match = /^fpgarr 0x([0-9a-f]+)$/.exec(commandText);
+			if (!match) return;
+			pendingBatch.push(Number.parseInt(match[1], 16));
+			if (pendingBatch.length < 4) return;
+			// Flush batch in reverse order to prove out-of-order correlation
+			while (pendingBatch.length > 0) {
+				const addr = pendingBatch.pop();
+				if (addr === undefined) break;
+				const val = cardMemory[addr].toString(16).padStart(2, '0');
+				socket.write(printFrame(slot, `Register 0x${addr.toString(16)} = 0x${val}`));
+				socket.write(ackFrame(slot, 0));
+			}
+		});
+
+		const run = await runBunClientCaptures({
+			port: peer.port,
+			slot: 5,
+			timeoutMs: 2000,
+			regReadConcurrency: 4,
+			captures: [{}]
+		});
+
+		expect(run.results).toHaveLength(1);
+		expect(run.results[0].ok).toBe(true);
+		expect(run.results[0].hex).toBe(bytesToHex(cardMemory));
+		expect(peer.commands.filter((cmd) => cmd.startsWith('fpgarr '))).toHaveLength(256);
+	});
+});

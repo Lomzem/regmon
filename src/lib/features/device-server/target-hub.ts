@@ -1,0 +1,428 @@
+import { Either } from 'effect';
+import {
+	POLL_INTERVAL_MAX_MS,
+	POLL_INTERVAL_MIN_MS,
+	canonicalTargetKey,
+	encodeSnapshotBase64,
+	type DeviceErrorPayload,
+	type DeviceTarget,
+	type StreamEvent
+} from '../../contracts/device-api';
+import { type RegisterSnapshot } from '../../contracts/register-values';
+import { OgpTargetClient, type OgpError, type OgpSnapshotResult } from './ogp';
+
+const BASE_ERROR_BACKOFF_MS = 1000;
+const MAX_ERROR_BACKOFF_MS = 4000;
+const INCOMPLETE_DETAIL_RE = /^(?:1[0-6]|[0-9])\/16$/;
+const SAFE_DETAIL_RE = /^[a-z0-9][a-z0-9._:/-]{0,31}$/;
+
+export interface TargetHubConfig {
+	readonly timeoutMs: number;
+	readonly idleTimeoutMs: number;
+	readonly force: boolean;
+	readonly regReadConcurrency: number;
+	readonly debug?: boolean;
+}
+
+export interface TargetSnapshot {
+	readonly bytes: RegisterSnapshot;
+	readonly base64: string;
+	readonly seq: number;
+	readonly capturedAt: number;
+	readonly etag: string;
+	readonly raw?: string;
+}
+
+export interface SnapshotQueryOptions {
+	readonly fresh?: boolean;
+}
+
+export interface SubscribeOptions {
+	readonly intervalMs: number;
+	readonly includeRaw: boolean;
+	readonly onEvent: (event: StreamEvent) => void;
+}
+
+interface TargetSubscriber {
+	readonly intervalMs: number;
+	readonly includeRaw: boolean;
+	readonly onEvent: (event: StreamEvent) => void;
+	hasSentInitial: boolean;
+	hasSentRaw: boolean;
+}
+
+interface TargetEntry {
+	readonly key: string;
+	readonly target: DeviceTarget;
+	readonly client: OgpTargetClient;
+	readonly subscribers: Set<TargetSubscriber>;
+	latestSnapshot: TargetSnapshot | null;
+	latestError: DeviceErrorPayload | null;
+	seq: number;
+	dataVersion: number;
+	consecutiveErrors: number;
+	inFlight: Promise<Either.Either<TargetSnapshot, DeviceErrorPayload>> | null;
+	pollTimer: ReturnType<typeof setTimeout> | null;
+	pollDueAt: number | null;
+	idleTimer: ReturnType<typeof setTimeout> | null;
+}
+
+function clampInterval(intervalMs: number): number {
+	if (!Number.isFinite(intervalMs)) return POLL_INTERVAL_MIN_MS;
+	return Math.min(POLL_INTERVAL_MAX_MS, Math.max(POLL_INTERVAL_MIN_MS, Math.trunc(intervalMs)));
+}
+
+function bytesEqual(left: Uint8Array | undefined, right: Uint8Array): boolean {
+	if (left === undefined || left.length !== right.length) return false;
+	for (let index = 0; index < left.length; index += 1) {
+		if (left[index] !== right[index]) return false;
+	}
+	return true;
+}
+
+function sanitizeErrorDetail(
+	code: DeviceErrorPayload['code'],
+	detail: string | undefined
+): string | undefined {
+	if (detail === undefined) return undefined;
+	if (code === 'incomplete') return INCOMPLETE_DETAIL_RE.test(detail) ? detail : undefined;
+	return SAFE_DETAIL_RE.test(detail) ? detail : undefined;
+}
+
+function toDeviceErrorPayload(error: OgpError): DeviceErrorPayload {
+	const detail = sanitizeErrorDetail(error.code, error.detail);
+	return {
+		code: error.code,
+		...(detail !== undefined ? { detail } : {}),
+		...(error.raw !== undefined && error.raw.length > 0 ? { raw: error.raw } : {})
+	};
+}
+
+function computeCadenceMs(entry: TargetEntry): number {
+	let fastest = POLL_INTERVAL_MAX_MS;
+	for (const sub of entry.subscribers) {
+		if (sub.intervalMs < fastest) fastest = sub.intervalMs;
+	}
+	return fastest;
+}
+
+function anySubscriberNeedsRaw(entry: TargetEntry): boolean {
+	for (const sub of entry.subscribers) {
+		if (sub.includeRaw) return true;
+	}
+	return false;
+}
+
+function buildSnapshotEvent(snapshot: TargetSnapshot, includeRaw: boolean): StreamEvent {
+	return {
+		type: 'snapshot',
+		seq: snapshot.seq,
+		capturedAt: snapshot.capturedAt,
+		data: snapshot.base64,
+		...(includeRaw && snapshot.raw !== undefined ? { raw: snapshot.raw } : {})
+	};
+}
+
+function computeBackoffMs(consecutiveErrors: number): number {
+	const exponent = Math.max(0, consecutiveErrors - 1);
+	return Math.min(MAX_ERROR_BACKOFF_MS, BASE_ERROR_BACKOFF_MS * 2 ** exponent);
+}
+
+export class TargetHub {
+	private readonly config: TargetHubConfig;
+	private readonly entries = new Map<string, TargetEntry>();
+	private stopped = false;
+
+	constructor(config: TargetHubConfig) {
+		this.config = config;
+	}
+
+	getSnapshot(
+		target: DeviceTarget,
+		options: SnapshotQueryOptions = {}
+	): Promise<Either.Either<TargetSnapshot, DeviceErrorPayload>> {
+		if (this.stopped) {
+			return Promise.resolve(Either.left({ code: 'server-error' }));
+		}
+
+		const entry = this.getOrCreateEntry(target);
+		this.clearIdleTimer(entry);
+
+		if (!options.fresh && entry.latestSnapshot !== null && entry.latestError === null) {
+			if (entry.subscribers.size === 0) this.scheduleIdleEviction(entry);
+			return Promise.resolve(Either.right(entry.latestSnapshot));
+		}
+
+		entry.consecutiveErrors = 0;
+		return this.acquire(entry, anySubscriberNeedsRaw(entry));
+	}
+
+	subscribe(target: DeviceTarget, options: SubscribeOptions): () => void {
+		if (this.stopped) return () => undefined;
+
+		const entry = this.getOrCreateEntry(target);
+		this.clearIdleTimer(entry);
+
+		const subscriber: TargetSubscriber = {
+			intervalMs: clampInterval(options.intervalMs),
+			includeRaw: options.includeRaw,
+			onEvent: options.onEvent,
+			hasSentInitial: false,
+			hasSentRaw: false
+		};
+		entry.subscribers.add(subscriber);
+
+		if (entry.latestSnapshot !== null) {
+			this.deliverSnapshotToSubscriber(subscriber, entry.latestSnapshot);
+		}
+
+		this.ensurePolling(entry);
+
+		return () => {
+			this.unsubscribe(entry, subscriber);
+		};
+	}
+
+	activeTargetCount(): number {
+		return this.entries.size;
+	}
+
+	shutdown(): void {
+		if (this.stopped) return;
+		this.stopped = true;
+		for (const entry of this.entries.values()) {
+			this.clearPollTimer(entry);
+			this.clearIdleTimer(entry);
+			entry.subscribers.clear();
+			entry.client.close();
+		}
+		this.entries.clear();
+	}
+
+	private getOrCreateEntry(target: DeviceTarget): TargetEntry {
+		const key = canonicalTargetKey(target);
+		const existing = this.entries.get(key);
+		if (existing !== undefined) return existing;
+
+		const entry: TargetEntry = {
+			key,
+			target,
+			client: new OgpTargetClient({
+				host: target.host,
+				port: target.port,
+				slot: target.slot,
+				force: this.config.force,
+				timeoutMs: this.config.timeoutMs,
+				regReadConcurrency: this.config.regReadConcurrency,
+				debug: this.config.debug
+			}),
+			subscribers: new Set<TargetSubscriber>(),
+			latestSnapshot: null,
+			latestError: null,
+			seq: 0,
+			dataVersion: 0,
+			consecutiveErrors: 0,
+			inFlight: null,
+			pollTimer: null,
+			pollDueAt: null,
+			idleTimer: null
+		};
+		this.entries.set(key, entry);
+		return entry;
+	}
+
+	private deliverSnapshotToSubscriber(
+		subscriber: TargetSubscriber,
+		snapshot: TargetSnapshot
+	): void {
+		const hasRaw = subscriber.includeRaw && snapshot.raw !== undefined;
+		subscriber.hasSentInitial = true;
+		if (hasRaw) subscriber.hasSentRaw = true;
+		subscriber.onEvent(buildSnapshotEvent(snapshot, subscriber.includeRaw));
+	}
+
+	private ensurePolling(entry: TargetEntry): void {
+		if (entry.inFlight !== null) return;
+		if (entry.latestSnapshot === null) {
+			this.clearPollTimer(entry);
+			void this.acquire(entry, anySubscriberNeedsRaw(entry));
+			return;
+		}
+		const cadence = computeCadenceMs(entry);
+		const elapsed = Date.now() - entry.latestSnapshot.capturedAt;
+		const desiredDelay = Math.max(0, cadence - elapsed);
+		const desiredDueAt = Date.now() + desiredDelay;
+		if (entry.pollDueAt !== null && entry.pollDueAt <= desiredDueAt) return;
+		this.schedulePoll(entry, desiredDelay);
+	}
+
+	private unsubscribe(entry: TargetEntry, subscriber: TargetSubscriber): void {
+		if (!entry.subscribers.delete(subscriber)) return;
+		if (entry.subscribers.size === 0) {
+			this.clearPollTimer(entry);
+			if (entry.inFlight === null) this.scheduleIdleEviction(entry);
+			return;
+		}
+		if (entry.pollTimer !== null) {
+			this.schedulePoll(entry, computeCadenceMs(entry));
+		}
+	}
+
+	private acquire(
+		entry: TargetEntry,
+		includeRaw: boolean
+	): Promise<Either.Either<TargetSnapshot, DeviceErrorPayload>> {
+		if (entry.inFlight !== null) return entry.inFlight;
+		this.clearPollTimer(entry);
+
+		const promise = entry.client
+			.captureSnapshot({ includeRaw })
+			.then((result) => this.handleAcquisitionResult(entry, result));
+
+		entry.inFlight = promise;
+		return promise;
+	}
+
+	private handleAcquisitionResult(
+		entry: TargetEntry,
+		result: Either.Either<OgpSnapshotResult, OgpError>
+	): Either.Either<TargetSnapshot, DeviceErrorPayload> {
+		entry.inFlight = null;
+		if (this.stopped) return Either.left({ code: 'server-error' });
+
+		if (Either.isLeft(result)) {
+			return this.handleAcquisitionError(entry, result.left);
+		}
+		return this.handleAcquisitionSuccess(entry, result.right);
+	}
+
+	private handleAcquisitionSuccess(
+		entry: TargetEntry,
+		captured: OgpSnapshotResult
+	): Either.Either<TargetSnapshot, DeviceErrorPayload> {
+		const previous = entry.latestSnapshot;
+		const changed = !bytesEqual(previous?.bytes, captured.bytes);
+		const capturedAt = Date.now();
+		entry.seq += 1;
+		entry.consecutiveErrors = 0;
+		entry.latestError = null;
+
+		const snapshot = this.buildNextSnapshot(entry, previous, captured, changed, capturedAt);
+		entry.latestSnapshot = snapshot;
+
+		this.broadcastSnapshot(entry, snapshot, changed);
+		this.scheduleAfterAcquisition(entry, false);
+		return Either.right(snapshot);
+	}
+
+	private buildNextSnapshot(
+		entry: TargetEntry,
+		previous: TargetSnapshot | null,
+		captured: OgpSnapshotResult,
+		changed: boolean,
+		capturedAt: number
+	): TargetSnapshot {
+		const raw = captured.raw.length > 0 ? captured.raw : undefined;
+		if (changed || previous === null) {
+			entry.dataVersion += 1;
+			return {
+				bytes: captured.bytes,
+				base64: encodeSnapshotBase64(captured.bytes),
+				seq: entry.seq,
+				capturedAt,
+				etag: `"r${entry.dataVersion}"`,
+				...(raw !== undefined ? { raw } : {})
+			};
+		}
+		const mergedRaw = raw ?? previous.raw;
+		return {
+			bytes: previous.bytes,
+			base64: previous.base64,
+			seq: entry.seq,
+			capturedAt,
+			etag: previous.etag,
+			...(mergedRaw !== undefined ? { raw: mergedRaw } : {})
+		};
+	}
+
+	private broadcastSnapshot(entry: TargetEntry, snapshot: TargetSnapshot, changed: boolean): void {
+		for (const sub of Array.from(entry.subscribers)) {
+			const needsRawDelivery = sub.includeRaw && !sub.hasSentRaw && snapshot.raw !== undefined;
+			if (!sub.hasSentInitial || changed || needsRawDelivery) {
+				this.deliverSnapshotToSubscriber(sub, snapshot);
+				continue;
+			}
+			sub.onEvent({
+				type: 'tick',
+				seq: snapshot.seq,
+				capturedAt: snapshot.capturedAt
+			});
+		}
+	}
+
+	private handleAcquisitionError(
+		entry: TargetEntry,
+		error: OgpError
+	): Either.Either<TargetSnapshot, DeviceErrorPayload> {
+		const payload = toDeviceErrorPayload(error);
+		entry.consecutiveErrors += 1;
+		entry.latestError = payload;
+
+		const event: StreamEvent = {
+			type: 'error',
+			code: payload.code,
+			...(payload.detail !== undefined ? { detail: payload.detail } : {}),
+			...(payload.raw !== undefined ? { raw: payload.raw } : {})
+		};
+		for (const sub of Array.from(entry.subscribers)) {
+			sub.onEvent(event);
+		}
+
+		this.scheduleAfterAcquisition(entry, true);
+		return Either.left(payload);
+	}
+
+	private scheduleAfterAcquisition(entry: TargetEntry, failed: boolean): void {
+		if (entry.subscribers.size === 0) {
+			this.scheduleIdleEviction(entry);
+			return;
+		}
+		const delay = failed ? computeBackoffMs(entry.consecutiveErrors) : computeCadenceMs(entry);
+		this.schedulePoll(entry, delay);
+	}
+
+	private schedulePoll(entry: TargetEntry, delayMs: number): void {
+		this.clearPollTimer(entry);
+		entry.pollDueAt = Date.now() + delayMs;
+		entry.pollTimer = setTimeout(() => {
+			entry.pollTimer = null;
+			entry.pollDueAt = null;
+			if (this.stopped || entry.subscribers.size === 0) return;
+			void this.acquire(entry, anySubscriberNeedsRaw(entry));
+		}, delayMs);
+	}
+
+	private clearPollTimer(entry: TargetEntry): void {
+		if (entry.pollTimer !== null) {
+			clearTimeout(entry.pollTimer);
+			entry.pollTimer = null;
+		}
+		entry.pollDueAt = null;
+	}
+
+	private scheduleIdleEviction(entry: TargetEntry): void {
+		this.clearIdleTimer(entry);
+		entry.idleTimer = setTimeout(() => {
+			entry.idleTimer = null;
+			if (this.stopped || entry.subscribers.size > 0 || entry.inFlight !== null) return;
+			entry.client.close();
+			this.entries.delete(entry.key);
+		}, this.config.idleTimeoutMs);
+	}
+
+	private clearIdleTimer(entry: TargetEntry): void {
+		if (entry.idleTimer === null) return;
+		clearTimeout(entry.idleTimer);
+		entry.idleTimer = null;
+	}
+}

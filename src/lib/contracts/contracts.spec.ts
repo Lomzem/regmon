@@ -3,15 +3,24 @@ import { resolve } from 'node:path';
 import { Effect, Either } from 'effect';
 import { describe, expect, it } from 'vitest';
 import {
-	BRIDGE_ERROR_CODES,
-	BRIDGE_PROTOCOL_VERSION,
-	DEFAULT_ALLOWED_ORIGIN,
-	decodeBridgeClientMessage,
-	decodeBridgeServerMessage,
-	encodeBridgeClientMessage,
-	encodeBridgeServerMessage,
-	isDefaultAllowedOrigin
-} from './bridge-wire';
+	DEFAULT_OGP_PORT,
+	DEVICE_ERROR_CODES,
+	HEADER_SNAPSHOT_CAPTURED_AT,
+	HEADER_SNAPSHOT_SEQ,
+	POLL_INTERVAL_MAX_MS,
+	POLL_INTERVAL_MIN_MS,
+	canonicalTargetKey,
+	decodeDeviceErrorPayload,
+	decodeSnapshotBase64,
+	decodeSseEvent,
+	encodeSnapshotBase64,
+	encodeSseEvent,
+	normalizeDeviceHost,
+	parseDevicePort,
+	parseDeviceSlot,
+	parsePollIntervalMs,
+	validateDeviceTarget
+} from './device-api';
 import {
 	MAX_PENDING_LINE_LENGTH,
 	RegisterDumpAssembler,
@@ -190,181 +199,163 @@ describe('register-dump contract', () => {
 	});
 });
 
-describe('bridge-wire v2 contract', () => {
-	const validHex = bytesToHex(Uint8Array.from({ length: 256 }, (_, index) => index));
+describe('device-api contract', () => {
+	it('normalizes and validates device targets, ports, slots, and poll intervals', () => {
+		expect(HEADER_SNAPSHOT_SEQ).toBe('x-regmon-seq');
+		expect(HEADER_SNAPSHOT_CAPTURED_AT).toBe('x-regmon-captured-at');
 
-	it('decodes valid v2 client and server messages', () => {
-		const snapshotReq = Effect.runSync(
-			decodeBridgeClientMessage(
-				encodeBridgeClientMessage({ v: BRIDGE_PROTOCOL_VERSION, type: 'snapshot', id: 'req-1' })
-			)
-		);
-		expect(snapshotReq).toEqual({ v: 2, type: 'snapshot', id: 'req-1' });
+		expect(normalizeDeviceHost('  Frame-01.Lab.Local  ')).toBe('frame-01.lab.local');
+		expect(normalizeDeviceHost('192.0.2.10')).toBe('192.0.2.10');
+		expect(normalizeDeviceHost('::1')).toBe('::1');
+		expect(normalizeDeviceHost('fe80::1')).toBe('fe80::1');
 
-		const cancelReq = Effect.runSync(
-			decodeBridgeClientMessage(
-				encodeBridgeClientMessage({ v: BRIDGE_PROTOCOL_VERSION, type: 'cancel', id: 'req-1' })
-			)
-		);
-		expect(cancelReq).toEqual({ v: 2, type: 'cancel', id: 'req-1' });
-
-		const readyMsg = Effect.runSync(
-			decodeBridgeServerMessage(
-				encodeBridgeServerMessage({
-					v: BRIDGE_PROTOCOL_VERSION,
-					type: 'ready',
-					target: { host: '192.0.2.10', port: 5253, slot: 3 }
-				})
-			)
-		);
-		expect(readyMsg).toEqual({
-			v: 2,
-			type: 'ready',
-			target: { host: '192.0.2.10', port: 5253, slot: 3 }
-		});
-
-		const snapshotMsg = Effect.runSync(
-			decodeBridgeServerMessage(
-				encodeBridgeServerMessage({
-					v: BRIDGE_PROTOCOL_VERSION,
-					type: 'snapshot',
-					id: 'req-1',
-					bytes: validHex,
-					raw: '00: 00 ...'
-				})
-			)
-		);
-		expect(snapshotMsg).toEqual({
-			v: 2,
-			type: 'snapshot',
-			id: 'req-1',
-			bytes: validHex,
-			raw: '00: 00 ...'
-		});
-
-		for (const code of BRIDGE_ERROR_CODES) {
-			const errorMsg = Effect.runSync(
-				decodeBridgeServerMessage(
-					encodeBridgeServerMessage({
-						v: BRIDGE_PROTOCOL_VERSION,
-						type: 'error',
-						id: 'req-1',
-						code,
-						message: `error:${code}`
-					})
-				)
-			);
-			expect(errorMsg).toEqual({
-				v: 2,
-				type: 'error',
-				id: 'req-1',
-				code,
-				message: `error:${code}`
-			});
+		for (const badHost of [
+			'',
+			'   ',
+			'-flag',
+			'bad host',
+			'host;rm -rf /',
+			'host\nname',
+			'...',
+			'a'.repeat(254)
+		]) {
+			expect(normalizeDeviceHost(badHost)).toBeNull();
 		}
+
+		expect(parseDevicePort(5253)).toBe(5253);
+		expect(parseDevicePort(' 65535 ')).toBe(65535);
+		expect(parseDevicePort(0)).toBeNull();
+		expect(parseDevicePort(65536)).toBeNull();
+		expect(parseDevicePort('5253abc')).toBeNull();
+		expect(parseDevicePort(12.5)).toBeNull();
+
+		expect(parseDeviceSlot(1)).toBe(1);
+		expect(parseDeviceSlot('20')).toBe(20);
+		expect(parseDeviceSlot(0)).toBeNull();
+		expect(parseDeviceSlot(21)).toBeNull();
+		expect(parseDeviceSlot('3x')).toBeNull();
+
+		expect(parsePollIntervalMs(POLL_INTERVAL_MIN_MS)).toBe(100);
+		expect(parsePollIntervalMs(POLL_INTERVAL_MAX_MS)).toBe(1000);
+		expect(parsePollIntervalMs(99)).toBeNull();
+		expect(parsePollIntervalMs(1001)).toBeNull();
+
+		const defaulted = validateDeviceTarget({ host: 'FRAME-A', slot: '3' });
+		expect(defaulted).toEqual({ host: 'frame-a', port: DEFAULT_OGP_PORT, slot: 3 });
+		if (defaulted !== null) {
+			expect(canonicalTargetKey(defaulted)).toBe('frame-a:5253:3');
+		}
+		expect(canonicalTargetKey({ host: 'FRAME-B.Local', port: 6000, slot: 14 })).toBe(
+			'frame-b.local:6000:14'
+		);
+
+		expect(validateDeviceTarget({ host: '127.0.0.1', port: '', slot: 4 })).toEqual({
+			host: '127.0.0.1',
+			port: DEFAULT_OGP_PORT,
+			slot: 4
+		});
+		expect(validateDeviceTarget({ host: '127.0.0.1', port: '0', slot: 4 })).toBeNull();
+		expect(validateDeviceTarget({ host: '127.0.0.1', slot: 21 })).toBeNull();
+		expect(validateDeviceTarget({ host: '', slot: 1 })).toBeNull();
 	});
 
-	it('rejects v1 frames, bad hex lengths, invalid targets, and unknown error codes', () => {
-		const invalidClientFrames = [
-			'{not-json',
-			JSON.stringify({ version: 1, type: 'snapshot', id: 'req-1' }),
-			JSON.stringify({ v: 1, type: 'snapshot', id: 'req-1' }),
-			JSON.stringify({ v: 2, type: 'snapshot', id: '   ' }),
-			JSON.stringify({ v: 2, type: 'ping', id: 'req-1' })
-		];
-		for (const raw of invalidClientFrames) {
-			expect(Either.isLeft(Effect.runSync(Effect.either(decodeBridgeClientMessage(raw))))).toBe(
-				true
-			);
-		}
+	it('round-trips 256-byte snapshots through canonical base64 and rejects malformed encodings', () => {
+		const sample = Uint8Array.from({ length: 256 }, (_, index) => (index * 73 + 19) & 0xff);
+		const encoded = encodeSnapshotBase64(sample);
+		expect(encoded).toHaveLength(344);
+		expect(encoded.endsWith('==')).toBe(true);
+		expect(encoded).toBe(Buffer.from(sample).toString('base64'));
+		expect(decodeSnapshotBase64(encoded)).toEqual(sample);
 
-		const invalidServerFrames = [
-			'{not-json',
-			JSON.stringify({ version: 1, type: 'done', id: 'req-1' }),
-			JSON.stringify({ v: 1, type: 'ready', target: { host: '127.0.0.1', port: 5253, slot: 3 } }),
-			JSON.stringify({
-				v: 2,
-				type: 'ready',
-				target: { host: 'bad host!', port: 5253, slot: 3 }
-			}),
-			JSON.stringify({
-				v: 2,
-				type: 'ready',
-				target: { host: '127.0.0.1', port: 5253, slot: 21 }
-			}),
-			JSON.stringify({
-				v: 2,
-				type: 'snapshot',
-				id: 'req-1',
-				bytes: validHex.slice(0, 510),
-				raw: ''
-			}),
-			JSON.stringify({
-				v: 2,
-				type: 'snapshot',
-				id: 'req-1',
-				bytes: `GG${validHex.slice(2)}`,
-				raw: ''
-			}),
-			JSON.stringify({
-				v: 2,
-				type: 'error',
-				id: 'req-1',
-				code: 'unknown',
-				message: 'boom'
-			}),
-			JSON.stringify({
-				v: 2,
-				type: 'error',
-				id: 'req-1',
-				code: 'incomplete',
-				message: 'incomplete dump',
-				detail: 'Connect your FPGA device now'
-			}),
-			JSON.stringify({
-				v: 2,
-				type: 'error',
-				id: 'req-1',
-				code: 'incomplete',
-				message: 'incomplete dump',
-				detail: '10/32'
-			})
-		];
-		for (const raw of invalidServerFrames) {
-			expect(Either.isLeft(Effect.runSync(Effect.either(decodeBridgeServerMessage(raw))))).toBe(
-				true
-			);
-		}
-		const detailedError = Effect.runSync(
-			decodeBridgeServerMessage(
-				encodeBridgeServerMessage({
-					v: BRIDGE_PROTOCOL_VERSION,
-					type: 'error',
-					id: 'req-2',
-					code: 'incomplete',
-					message: 'incomplete dump',
-					detail: '10/16',
-					raw: '00: 00 01\n'
-				})
-			)
-		);
-		expect(detailedError).toEqual({
-			v: 2,
-			type: 'error',
-			id: 'req-2',
-			code: 'incomplete',
-			message: 'incomplete dump',
-			detail: '10/16',
+		expect(() => encodeSnapshotBase64(new Uint8Array(255))).toThrow(RangeError);
+		expect(() => encodeSnapshotBase64(new Uint8Array(257))).toThrow(RangeError);
+
+		// Mutate trailing padding bits to non-canonical value
+		const nonCanonical = `${encoded.slice(0, 341)}B==`;
+		expect(decodeSnapshotBase64(nonCanonical)).toBeNull();
+		expect(decodeSnapshotBase64('')).toBeNull();
+		expect(decodeSnapshotBase64(encoded.slice(0, 340))).toBeNull();
+		expect(decodeSnapshotBase64(`${encoded}AAAA`)).toBeNull();
+		expect(decodeSnapshotBase64(`!${encoded.slice(1)}`)).toBeNull();
+		expect(decodeSnapshotBase64(`${encoded.slice(0, 342)}A=`)).toBeNull();
+	});
+
+	it('encodes and decodes SSE snapshot, tick, and error events with strict validation', () => {
+		const data = encodeSnapshotBase64(Uint8Array.from({ length: 256 }, (_, index) => index));
+
+		const snapshotWire = encodeSseEvent({
+			type: 'snapshot',
+			seq: 7,
+			capturedAt: 1_700_000_000_000,
+			data,
 			raw: '00: 00 01\n'
 		});
-	});
+		expect(snapshotWire.startsWith('event: snapshot\ndata: ')).toBe(true);
+		expect(snapshotWire.endsWith('\n\n')).toBe(true);
+		const snapshotData = snapshotWire.split('\n')[1].slice('data: '.length);
+		expect(Effect.runSync(decodeSseEvent('snapshot', snapshotData))).toEqual({
+			type: 'snapshot',
+			seq: 7,
+			capturedAt: 1_700_000_000_000,
+			data,
+			raw: '00: 00 01\n'
+		});
 
-	it('exposes shared default allowed origin checks', () => {
-		expect(DEFAULT_ALLOWED_ORIGIN).toBe('https://lomzem.github.io');
-		expect(isDefaultAllowedOrigin(DEFAULT_ALLOWED_ORIGIN)).toBe(true);
-		expect(isDefaultAllowedOrigin('http://localhost:5173')).toBe(true);
-		expect(isDefaultAllowedOrigin('http://127.0.0.1:4173')).toBe(true);
-		expect(isDefaultAllowedOrigin('https://evil.example')).toBe(false);
-		expect(isDefaultAllowedOrigin('http://localhost:5173/path')).toBe(false);
+		const tickWire = encodeSseEvent({ type: 'tick', seq: 8, capturedAt: 1_700_000_000_250 });
+		const tickData = tickWire.split('\n')[1].slice('data: '.length);
+		expect(Effect.runSync(decodeSseEvent('tick', tickData))).toEqual({
+			type: 'tick',
+			seq: 8,
+			capturedAt: 1_700_000_000_250
+		});
+
+		for (const code of DEVICE_ERROR_CODES) {
+			const wire = encodeSseEvent({ type: 'error', code });
+			const payload = wire.split('\n')[1].slice('data: '.length);
+			expect(Effect.runSync(decodeSseEvent('error', payload))).toEqual({ type: 'error', code });
+			expect(Effect.runSync(decodeDeviceErrorPayload(JSON.stringify({ code })))).toEqual({ code });
+		}
+
+		expect(
+			Effect.runSync(
+				decodeDeviceErrorPayload(JSON.stringify({ code: 'incomplete', detail: '10/16' }))
+			)
+		).toEqual({ code: 'incomplete', detail: '10/16' });
+
+		const invalidEvents: ReadonlyArray<readonly [string, string]> = [
+			['tick', snapshotData],
+			['snapshot', '{not-json'],
+			['snapshot', JSON.stringify({ type: 'snapshot', seq: -1, capturedAt: 1, data })],
+			['snapshot', JSON.stringify({ type: 'snapshot', seq: 1, capturedAt: 1, data: 'AAAA' })],
+			['error', JSON.stringify({ type: 'error', code: 'unknown' })],
+			['error', JSON.stringify({ type: 'error', code: 'incomplete', detail: '17/16' })],
+			[
+				'error',
+				JSON.stringify({
+					type: 'error',
+					code: 'incomplete',
+					detail: 'Error: stack trace at line 1'
+				})
+			],
+			[
+				'error',
+				JSON.stringify({ type: 'error', code: 'protocol', detail: 'stack trace with spaces' })
+			]
+		];
+		for (const [eventName, raw] of invalidEvents) {
+			expect(Either.isLeft(Effect.runSync(Effect.either(decodeSseEvent(eventName, raw))))).toBe(
+				true
+			);
+		}
+
+		expect(
+			Either.isLeft(
+				Effect.runSync(
+					Effect.either(
+						decodeDeviceErrorPayload(JSON.stringify({ code: 'incomplete', detail: '10/32' }))
+					)
+				)
+			)
+		).toBe(true);
 	});
 });
