@@ -1,4 +1,4 @@
-import { Data, Effect, ParseResult, Schema } from 'effect';
+import { Data, Effect, Either, ParseResult, Schema } from 'effect';
 
 export const BRIDGE_PROTOCOL_VERSION = 2 as const;
 export const DEFAULT_BRIDGE_URL = 'ws://127.0.0.1:8765';
@@ -10,9 +10,27 @@ export const BRIDGE_TIMEOUT_MAX_MS = 30_000;
 export const BRIDGE_SLOT_MIN = 1;
 export const BRIDGE_SLOT_MAX = 20;
 export const BRIDGE_HOST_PATTERN = /^[A-Za-z0-9.:-]+$/;
-export const DEFAULT_BRIDGE_ALLOW_ORIGINS = ['https://lomzem.github.io'] as const;
+export const DEFAULT_ALLOWED_ORIGIN = 'https://lomzem.github.io';
+export const DEFAULT_BRIDGE_ALLOW_ORIGINS = [DEFAULT_ALLOWED_ORIGIN] as const;
 
 const SNAPSHOT_HEX_PATTERN = /^[0-9a-fA-F]{512}$/;
+const INCOMPLETE_DETAIL_PATTERN = /^\d{1,2}\/16$/;
+
+export function isDefaultAllowedOrigin(origin: string): boolean {
+	const parsed = Effect.runSync(Effect.either(Effect.try(() => new URL(origin))));
+	if (Either.isLeft(parsed)) return false;
+	const url = parsed.right;
+	const isBareOrigin =
+		url.pathname === '/' &&
+		url.search === '' &&
+		url.hash === '' &&
+		url.username === '' &&
+		url.password === '' &&
+		origin.toLowerCase() === url.origin;
+	if (!isBareOrigin) return false;
+	if (url.origin === DEFAULT_ALLOWED_ORIGIN) return true;
+	return url.protocol === 'http:' && (url.hostname === 'localhost' || url.hostname === '127.0.0.1');
+}
 
 const NonEmptyString = Schema.String.pipe(
 	Schema.filter((value) => value.trim().length > 0, {
@@ -27,6 +45,8 @@ const BridgePortSchema = Schema.Int.pipe(Schema.between(1, 65_535));
 const BridgeSlotSchema = Schema.Int.pipe(Schema.between(BRIDGE_SLOT_MIN, BRIDGE_SLOT_MAX));
 
 const SnapshotHexSchema = Schema.String.pipe(Schema.pattern(SNAPSHOT_HEX_PATTERN));
+
+const IncompleteDetailSchema = Schema.String.pipe(Schema.pattern(INCOMPLETE_DETAIL_PATTERN));
 
 export const BridgeTargetSchema = Schema.Struct({
 	host: BridgeHostSchema,
@@ -98,7 +118,7 @@ export const BridgeErrorMessageSchema = Schema.Struct({
 	id: Schema.optional(NonEmptyString),
 	code: BridgeErrorCodeSchema,
 	message: NonEmptyString,
-	detail: Schema.optional(NonEmptyString)
+	detail: Schema.optional(IncompleteDetailSchema)
 });
 
 export type BridgeErrorMessage = Schema.Schema.Type<typeof BridgeErrorMessageSchema>;

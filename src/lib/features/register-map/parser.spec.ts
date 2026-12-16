@@ -245,6 +245,21 @@ addrmap root {
 		}
 	});
 
+	it('rejects duplicate enum member names inside an enum block', () => {
+		const source = `addrmap map {
+  enum mode_e {
+    IDLE = 0;
+    IDLE = 1;
+  };
+  reg { field { encode = mode_e; } MODE[1:0]; } CTRL @ 0x00;
+};`;
+		const result = Effect.runSync(Effect.either(parseRdl(source)));
+		expect(Either.isLeft(result)).toBe(true);
+		if (Either.isLeft(result)) {
+			expect(result.left).toMatchObject({ _tag: 'ParseError', line: 4 });
+		}
+	});
+
 	it.each(['0x10GG', '12junk', '0b102', "8'b102", "8'q12", "1'b11", "1'hFF", "4'd16", "0'b0"])(
 		'rejects malformed or out-of-width numeric literal %s',
 		(literal) => {

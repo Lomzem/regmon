@@ -187,5 +187,27 @@ describe('feature-boundaries', () => {
 		expect(checkFeatureBoundaries(templateDynamicImportRoot).join('\n')).toContain(
 			'Non-literal dynamic import()'
 		);
+
+		const bareTlsRoot = createFixtureWorkspace({
+			'src/lib/utils.ts': "import tls from 'tls';\nexport const t = tls;\n"
+		});
+		expect(checkFeatureBoundaries(bareTlsRoot).join('\n')).toContain(
+			'Browser code cannot import server runtime "tls"'
+		);
+
+		const bareZlibRoot = createFixtureWorkspace({
+			'src/lib/utils.ts': "import { gzipSync } from 'zlib';\nexport const z = gzipSync;\n"
+		});
+		expect(checkFeatureBoundaries(bareZlibRoot).join('\n')).toContain(
+			'Browser code cannot import server runtime "zlib"'
+		);
+
+		const leadingSlashPrivateRoot = createFixtureWorkspace({
+			'src/lib/features/monitor/Monitor.ts':
+				"import { session } from '/src/lib/features/device-session/session';\nexport const Monitor = session;\n"
+		});
+		expect(checkFeatureBoundaries(leadingSlashPrivateRoot).join('\n')).toContain(
+			'must target public entry'
+		);
 	});
 });

@@ -1,4 +1,5 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { builtinModules } from 'node:module';
 import { dirname, join, normalize, relative } from 'node:path';
 import { Effect, Either } from 'effect';
 import { parse as parseSvelte } from 'svelte/compiler';
@@ -45,8 +46,11 @@ type Zone =
 	| { readonly kind: 'other' };
 
 const SOURCE_EXTENSIONS = ['.ts', '.svelte.ts', '.js', '.svelte', '.mjs', '.mts'] as const;
-const SERVER_ONLY_EXTERNAL_RE =
-	/^(?:bun(?::|$)|node:|(?:fs|net|http|https|path|os|crypto|child_process|stream|url|util|events|buffer|worker_threads|ws)(?:\/|$))/;
+const SERVER_ONLY_MODULES = new Set<string>([
+	'bun',
+	'ws',
+	...builtinModules.map((mod) => (mod.startsWith('node:') ? mod.slice('node:'.length) : mod))
+]);
 const SERVER_FILE_RE = /\.server\.[a-z]+$/;
 const TEST_FILE_RE = /\.(?:spec|test)\.[a-z]+$/;
 const SKIPPED_AST_KEYS = new Set(['type', 'start', 'end', 'loc', 'parent']);
@@ -231,7 +235,31 @@ function extractFileImports(
 }
 
 function isLocalSpecifier(specifier: string): boolean {
-	return specifier.startsWith('./') || specifier.startsWith('../') || specifier.startsWith('$lib/');
+	return (
+		specifier.startsWith('./') ||
+		specifier.startsWith('../') ||
+		specifier.startsWith('$lib/') ||
+		specifier.startsWith('/src/')
+	);
+}
+
+function isServerOnlyExternal(specifier: string): boolean {
+	if (specifier === 'bun' || specifier.startsWith('bun:') || specifier.startsWith('node:')) {
+		return true;
+	}
+	if (SERVER_ONLY_MODULES.has(specifier)) return true;
+	const root = specifier.split('/')[0];
+	return SERVER_ONLY_MODULES.has(root);
+}
+
+function resolveLocalBasePath(rootDir: string, fromRelPath: string, specifier: string): string {
+	if (specifier.startsWith('$lib/')) {
+		return join(rootDir, 'src', 'lib', specifier.slice('$lib/'.length));
+	}
+	if (specifier.startsWith('/src/')) {
+		return normalize(join(rootDir, specifier.slice(1)));
+	}
+	return normalize(join(rootDir, dirname(fromRelPath), specifier));
 }
 
 function buildResolutionCandidates(basePath: string): string[] {
@@ -256,9 +284,7 @@ function resolveLocalImport(
 	fromRelPath: string,
 	specifier: string
 ): string | null {
-	const basePath = specifier.startsWith('$lib/')
-		? join(rootDir, 'src', 'lib', specifier.slice('$lib/'.length))
-		: normalize(join(rootDir, dirname(fromRelPath), specifier));
+	const basePath = resolveLocalBasePath(rootDir, fromRelPath, specifier);
 
 	for (const candidate of buildResolutionCandidates(basePath)) {
 		if (isFile(candidate)) {
@@ -280,7 +306,7 @@ function checkBrowserImport(
 	resolvedTarget: string | null
 ): string | null {
 	if (!isBrowserZone(relPath)) return null;
-	if (SERVER_ONLY_EXTERNAL_RE.test(specifier)) {
+	if (isServerOnlyExternal(specifier)) {
 		return `${relPath}:${line}: Browser code cannot import server runtime "${specifier}"`;
 	}
 	if (!resolvedTarget) return null;

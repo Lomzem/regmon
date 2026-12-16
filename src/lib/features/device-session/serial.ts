@@ -346,35 +346,72 @@ function createManagedSerialConnection(
 				yield* releaseReader();
 				yield* Effect.promise(() => raceWithTimeout(() => writer.abort(), TEARDOWN_TIMEOUT_MS));
 				yield* Effect.ignore(Effect.try(() => writer.releaseLock()));
-				yield* Effect.promise(() => raceWithTimeout(() => port.close(), TEARDOWN_TIMEOUT_MS));
+				yield* closePortBounded(port);
 			});
 		}
 	};
 }
 
-function openPortConnection(
+function closePortBounded(port: SerialPort): Effect.Effect<void> {
+	return Effect.promise(() => raceWithTimeout(() => port.close(), TEARDOWN_TIMEOUT_MS));
+}
+
+function openPortInterruptibly(port: SerialPort): Effect.Effect<void, SerialOpenError> {
+	return Effect.async<void, SerialOpenError>((resume) => {
+		let cancelled = false;
+		let settled = false;
+		Promise.resolve()
+			.then(() => port.open(SERIAL_OPTIONS))
+			.then(
+				() => {
+					if (cancelled) {
+						void raceWithTimeout(() => port.close(), TEARDOWN_TIMEOUT_MS);
+						return;
+					}
+					settled = true;
+					resume(Effect.void);
+				},
+				(cause: unknown) => {
+					if (cancelled) return;
+					settled = true;
+					resume(
+						Effect.fail(
+							new SerialOpenError({
+								message: `Open serial port failed: ${errorMessage(cause)}`,
+								cause
+							})
+						)
+					);
+				}
+			);
+		return Effect.sync(() => {
+			if (!settled) cancelled = true;
+		});
+	});
+}
+
+function attachPortStreams(
 	port: SerialPort
 ): Effect.Effect<ManagedSerialConnection, SerialOpenError> {
-	return Effect.gen(function* () {
-		yield* Effect.tryPromise({
-			try: () => port.open(SERIAL_OPTIONS),
-			catch: (cause) =>
-				new SerialOpenError({ message: `Open serial port failed: ${errorMessage(cause)}`, cause })
-		});
-
-		return yield* Effect.try({
-			try: () => {
-				if (!port.readable || !port.writable) throw new Error('Port streams unavailable');
-				return createManagedSerialConnection(port, port.writable.getWriter());
-			},
-			catch: (cause) =>
-				new SerialOpenError({ message: `Open serial port failed: ${errorMessage(cause)}`, cause })
-		}).pipe(Effect.tapError(() => Effect.ignore(Effect.tryPromise(() => port.close()))));
-	});
+	return Effect.try({
+		try: () => {
+			if (!port.readable || !port.writable) throw new Error('Port streams unavailable');
+			return createManagedSerialConnection(port, port.writable.getWriter());
+		},
+		catch: (cause) =>
+			new SerialOpenError({ message: `Open serial port failed: ${errorMessage(cause)}`, cause })
+	}).pipe(Effect.tapError(() => closePortBounded(port)));
 }
 
 export function openSerialPort(
 	port: SerialPort
 ): Effect.Effect<SerialConnection, SerialOpenError, Scope.Scope> {
-	return Effect.acquireRelease(openPortConnection(port), (connection) => connection.release());
+	return Effect.uninterruptibleMask((restore) =>
+		Effect.gen(function* () {
+			yield* restore(openPortInterruptibly(port));
+			return yield* Effect.acquireRelease(attachPortStreams(port), (connection) =>
+				connection.release()
+			);
+		})
+	);
 }

@@ -8,7 +8,8 @@ import {
 	DEFAULT_BRIDGE_ALLOW_ORIGINS,
 	DEFAULT_BRIDGE_LISTEN_PORT,
 	DEFAULT_BRIDGE_PORT,
-	DEFAULT_BRIDGE_TIMEOUT_MS
+	DEFAULT_BRIDGE_TIMEOUT_MS,
+	isDefaultAllowedOrigin
 } from '../../contracts/bridge-wire';
 
 export interface BridgeServerConfig {
@@ -222,5 +223,5 @@ export function isAllowedOrigin(
 	if (!bareOrigin) return false;
 
 	if (allowOrigins.includes(url.origin)) return true;
-	return url.protocol === 'http:' && (url.hostname === 'localhost' || url.hostname === '127.0.0.1');
+	return isDefaultAllowedOrigin(url.origin);
 }

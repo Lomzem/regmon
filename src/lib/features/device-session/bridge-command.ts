@@ -3,8 +3,8 @@ import {
 	BRIDGE_HOST_PATTERN,
 	BRIDGE_SLOT_MAX,
 	BRIDGE_SLOT_MIN,
-	DEFAULT_BRIDGE_ALLOW_ORIGINS,
-	DEFAULT_BRIDGE_URL
+	DEFAULT_BRIDGE_URL,
+	isDefaultAllowedOrigin
 } from '$lib/contracts/bridge-wire';
 
 export const DEFAULT_BRIDGE_WS_URL = DEFAULT_BRIDGE_URL;
@@ -42,15 +42,8 @@ function deriveBasePath(pathname: string): string {
 	return trimmed;
 }
 
-function isDefaultAllowedOrigin(url: URL): boolean {
-	if (DEFAULT_BRIDGE_ALLOW_ORIGINS.some((origin) => origin === url.origin)) {
-		return true;
-	}
-	return url.protocol === 'http:' && (url.hostname === 'localhost' || url.hostname === '127.0.0.1');
-}
-
 function formatAllowOriginFlag(url: URL | null): string {
-	if (url === null || isDefaultAllowedOrigin(url)) return '';
+	if (url === null || isDefaultAllowedOrigin(url.origin)) return '';
 	return ` --allow-origin ${url.origin}`;
 }
 

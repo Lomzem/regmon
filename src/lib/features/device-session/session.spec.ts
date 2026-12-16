@@ -637,4 +637,62 @@ describe('DeviceSession serial 1-click connect', () => {
 		await waitFor(() => requestPortCalls === 1 && session.status.kind === 'idle');
 		expect(portAOpens).toBe(0);
 	});
+
+	it('keeps selectedPortIndex cleared across a second refreshPorts after port loss so connect requests a port', async () => {
+		const portA = makeFakeSerialPort(0x11);
+		let portBOpens = 0;
+		const portB = makeFakeSerialPort(0x22);
+		const origPortBOpen = portB.open.bind(portB);
+		portB.open = async (opts: SerialOptions) => {
+			portBOpens += 1;
+			return origPortBOpen(opts);
+		};
+
+		let authorized: SerialPort[] = [portA, portB];
+		let requestPortCalls = 0;
+		const listeners = new Map<string, Set<() => void>>();
+
+		const serial = {
+			getPorts: async () => authorized,
+			requestPort: async () => {
+				requestPortCalls += 1;
+				return Promise.reject(new DOMException('cancelled', 'AbortError'));
+			},
+			addEventListener: (event: string, fn: () => void) => {
+				const set = listeners.get(event) ?? new Set<() => void>();
+				set.add(fn);
+				listeners.set(event, set);
+			},
+			removeEventListener: (event: string, fn: () => void) => {
+				listeners.get(event)?.delete(fn);
+			}
+		} as unknown as Serial;
+
+		const session = createDeviceSession({ initialMode: 'serial', serial });
+		activeSessions.push(session);
+		await session.refreshPorts();
+		expect(session.ports).toHaveLength(2);
+
+		session.selectPort(0);
+		session.connect();
+		await waitFor(() => session.status.kind === 'live');
+		expect(session.frame.read(0)).toBe(0x11);
+		expect(portBOpens).toBe(0);
+
+		authorized = [portB];
+		for (const fn of listeners.get('disconnect') ?? []) fn();
+		await waitFor(() => session.status.kind === 'error');
+		expect(session.status).toEqual({ kind: 'error', error: { code: 'port-lost' } });
+		expect(session.selectedPortIndex).toBe(-1);
+
+		await session.refreshPorts();
+		expect(session.selectedPortIndex).toBe(-1);
+
+		session.connect();
+		await waitFor(() => requestPortCalls === 1 && session.status.kind === 'idle');
+		expect(portBOpens).toBe(0);
+
+		session.selectPort(0);
+		expect(session.selectedPortIndex).toBe(0);
+	});
 });

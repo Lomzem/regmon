@@ -185,6 +185,19 @@ function migrateLegacyStorage(storage: Storage, rawLegacy: string): LoadedPrefer
 	return migrated;
 }
 
+function recoverLegacyRdl(storage: Storage, rawLegacy: string): PersistedRegisterMap | null {
+	const legacyRecord = parseJsonRecord(rawLegacy);
+	const legacyRdl = legacyRecord ? decodeLegacy(legacyRecord).rdl : null;
+	if (!legacyRdl) {
+		removeStorageItem(storage, LEGACY_STORAGE_KEY);
+		return null;
+	}
+	if (writeStorageItem(storage, RDL_STORAGE_KEY, JSON.stringify(legacyRdl))) {
+		removeStorageItem(storage, LEGACY_STORAGE_KEY);
+	}
+	return legacyRdl;
+}
+
 export function loadMonitorPreferences(storageArg?: Storage | null): LoadedPreferences {
 	const storage = storageArg === undefined ? defaultStorage() : storageArg;
 	if (!storage) return { settings: DEFAULT_SETTINGS, rdl: null };
@@ -197,15 +210,21 @@ export function loadMonitorPreferences(storageArg?: Storage | null): LoadedPrefe
 		return migrateLegacyStorage(storage, rawLegacy);
 	}
 
-	if (rawLegacy !== null) {
-		removeStorageItem(storage, LEGACY_STORAGE_KEY);
-	}
-
 	const settingsRecord = parseJsonRecord(rawSettings);
 	const rdlRecord = parseJsonRecord(rawRdl);
+	let rdl = rdlRecord ? decodeRdl(rdlRecord) : null;
+
+	if (rawLegacy !== null) {
+		if (rawRdl === null) {
+			rdl = recoverLegacyRdl(storage, rawLegacy);
+		} else {
+			removeStorageItem(storage, LEGACY_STORAGE_KEY);
+		}
+	}
+
 	return {
 		settings: settingsRecord ? decodeSettings(settingsRecord) : DEFAULT_SETTINGS,
-		rdl: rdlRecord ? decodeRdl(rdlRecord) : null
+		rdl
 	};
 }
 

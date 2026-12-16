@@ -5,10 +5,12 @@ import { describe, expect, it } from 'vitest';
 import {
 	BRIDGE_ERROR_CODES,
 	BRIDGE_PROTOCOL_VERSION,
+	DEFAULT_ALLOWED_ORIGIN,
 	decodeBridgeClientMessage,
 	decodeBridgeServerMessage,
 	encodeBridgeClientMessage,
-	encodeBridgeServerMessage
+	encodeBridgeServerMessage,
+	isDefaultAllowedOrigin
 } from './bridge-wire';
 import {
 	MAX_PENDING_LINE_LENGTH,
@@ -289,6 +291,22 @@ describe('bridge-wire v2 contract', () => {
 				id: 'req-1',
 				code: 'unknown',
 				message: 'boom'
+			}),
+			JSON.stringify({
+				v: 2,
+				type: 'error',
+				id: 'req-1',
+				code: 'incomplete',
+				message: 'incomplete dump',
+				detail: 'Connect your FPGA device now'
+			}),
+			JSON.stringify({
+				v: 2,
+				type: 'error',
+				id: 'req-1',
+				code: 'incomplete',
+				message: 'incomplete dump',
+				detail: '10/32'
 			})
 		];
 		for (const raw of invalidServerFrames) {
@@ -316,5 +334,14 @@ describe('bridge-wire v2 contract', () => {
 			message: 'incomplete dump',
 			detail: '10/16'
 		});
+	});
+
+	it('exposes shared default allowed origin checks', () => {
+		expect(DEFAULT_ALLOWED_ORIGIN).toBe('https://lomzem.github.io');
+		expect(isDefaultAllowedOrigin(DEFAULT_ALLOWED_ORIGIN)).toBe(true);
+		expect(isDefaultAllowedOrigin('http://localhost:5173')).toBe(true);
+		expect(isDefaultAllowedOrigin('http://127.0.0.1:4173')).toBe(true);
+		expect(isDefaultAllowedOrigin('https://evil.example')).toBe(false);
+		expect(isDefaultAllowedOrigin('http://localhost:5173/path')).toBe(false);
 	});
 });

@@ -160,6 +160,60 @@ describe('monitor preferences', () => {
 		expect(backing.getItem(RDL_STORAGE_KEY)).toContain('quota.rdl');
 	});
 
+	it('preserves unmigrated legacy RDL when settings are saved before RDL migration succeeds', () => {
+		const backing = new MemoryStorage();
+		let failRdlWrites = true;
+		const quotaStorage: Storage = {
+			get length() {
+				return backing.length;
+			},
+			clear: () => backing.clear(),
+			getItem: (key) => backing.getItem(key),
+			key: (index) => backing.key(index),
+			removeItem: (key) => backing.removeItem(key),
+			setItem: (key, value) => {
+				if (failRdlWrites && key === RDL_STORAGE_KEY) {
+					throw new DOMException('quota exceeded', 'QuotaExceededError');
+				}
+				backing.setItem(key, value);
+			}
+		};
+
+		const legacyRdl = 'addrmap board { reg { field {} F[0:0]; } R @ 0x00; };';
+		backing.setItem(
+			LEGACY_STORAGE_KEY,
+			JSON.stringify({
+				transportMode: 'bridge',
+				intervalMs: 250,
+				host: 'frame.local',
+				slot: 4,
+				rdlSource: legacyRdl,
+				rdlFileName: 'preserved.rdl'
+			})
+		);
+
+		const firstLoad = loadMonitorPreferences(quotaStorage);
+		expect(firstLoad.rdl).toEqual({ source: legacyRdl, fileName: 'preserved.rdl' });
+		expect(backing.getItem(LEGACY_STORAGE_KEY)).not.toBeNull();
+
+		const writer = createPreferencesWriter(quotaStorage, 50);
+		writer.saveSettingsNow({ ...firstLoad.settings, bridgeHost: 'updated.local' });
+		expect(backing.getItem(SETTINGS_STORAGE_KEY)).toContain('updated.local');
+		expect(backing.getItem(RDL_STORAGE_KEY)).toBeNull();
+
+		const reloadWhileFull = loadMonitorPreferences(quotaStorage);
+		expect(reloadWhileFull.settings.bridgeHost).toBe('updated.local');
+		expect(reloadWhileFull.rdl).toEqual({ source: legacyRdl, fileName: 'preserved.rdl' });
+		expect(backing.getItem(LEGACY_STORAGE_KEY)).not.toBeNull();
+
+		failRdlWrites = false;
+		const reloadAfterSpace = loadMonitorPreferences(quotaStorage);
+		expect(reloadAfterSpace.settings.bridgeHost).toBe('updated.local');
+		expect(reloadAfterSpace.rdl).toEqual({ source: legacyRdl, fileName: 'preserved.rdl' });
+		expect(backing.getItem(LEGACY_STORAGE_KEY)).toBeNull();
+		expect(backing.getItem(RDL_STORAGE_KEY)).toContain('preserved.rdl');
+	});
+
 	it('debounces settings bursts and flushes on demand', () => {
 		vi.useFakeTimers();
 		const storage = new MemoryStorage();

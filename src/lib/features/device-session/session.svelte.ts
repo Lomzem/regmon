@@ -127,6 +127,7 @@ export class DeviceSession {
 	private readonly onConfigCommit?: (config: DeviceSessionConfig) => void;
 	private activeTransport: ActiveTransport | null = null;
 	private activeSerialPort: SerialPort | null = null;
+	private suppressAutoPortSelect = false;
 	private connectionFiber: Fiber.RuntimeFiber<void, never> | undefined;
 	private pollFiber: Fiber.RuntimeFiber<void, never> | undefined;
 	private pollTimer: ReturnType<typeof setTimeout> | undefined;
@@ -226,6 +227,7 @@ export class DeviceSession {
 		if (this.disposed || this.connected || this.status.kind === 'connecting') return;
 		this.selectedPortIndex = index >= 0 && index < this.ports.length ? index : -1;
 		this.activeSerialPort = null;
+		this.suppressAutoPortSelect = false;
 	}
 
 	async refreshPorts(): Promise<void> {
@@ -247,6 +249,7 @@ export class DeviceSession {
 			if (error) this.status = { kind: 'error', error };
 			return;
 		}
+		this.suppressAutoPortSelect = false;
 		await this.refreshPorts();
 		const index = this.ports.findIndex((entry) => entry.port === exit.value);
 		if (index >= 0) {
@@ -329,8 +332,11 @@ export class DeviceSession {
 		if (trackedPort !== null && matched === -1) {
 			this.selectedPortIndex = -1;
 			this.activeSerialPort = null;
+			this.suppressAutoPortSelect = true;
+		} else if (matched >= 0) {
+			this.selectedPortIndex = matched;
 		} else {
-			this.selectedPortIndex = matched >= 0 ? matched : found.length > 0 ? 0 : -1;
+			this.selectedPortIndex = !this.suppressAutoPortSelect && found.length > 0 ? 0 : -1;
 		}
 
 		if (
@@ -404,6 +410,7 @@ export class DeviceSession {
 			function* () {
 				const port = existingPort ?? (yield* choosePort(serial));
 				if (!existingPort) {
+					this.suppressAutoPortSelect = false;
 					yield* Effect.promise(() => this.refreshPorts());
 					const index = this.ports.findIndex((entry) => entry.port === port);
 					if (index >= 0) this.selectedPortIndex = index;

@@ -1,4 +1,4 @@
-import { Effect, Either } from 'effect';
+import { Effect, Either, Fiber } from 'effect';
 import { describe, expect, it } from 'vitest';
 import {
 	classifySerialError,
@@ -256,6 +256,67 @@ describe('openSerialPort and requestSerialSnapshot', () => {
 		expect(closeCalled).toBe(true);
 		expect(writable.locked).toBe(false);
 		expect(elapsedMs).toBeLessThan(450);
+	});
+
+	it('bounds stalled port.close() when stream setup fails after port.open()', async () => {
+		let closeCalled = false;
+		const port = {
+			readable: null,
+			writable: null,
+			open: async () => undefined,
+			close: () => {
+				closeCalled = true;
+				return new Promise<void>(() => undefined);
+			}
+		} as unknown as SerialPort;
+
+		const startedAt = Date.now();
+		const result = await Effect.runPromise(Effect.either(Effect.scoped(openSerialPort(port))));
+		const elapsedMs = Date.now() - startedAt;
+
+		expect(Either.isLeft(result)).toBe(true);
+		if (Either.isLeft(result)) {
+			expect(result.left._tag).toBe('SerialOpenError');
+		}
+		expect(closeCalled).toBe(true);
+		expect(elapsedMs).toBeLessThan(350);
+	});
+
+	it('interrupts a stalled port.open() promptly on cancel and closes if open resolves late', async () => {
+		let resolveOpen!: () => void;
+		let openStarted!: () => void;
+		const opened = new Promise<void>((resolve) => {
+			openStarted = resolve;
+		});
+		let closeCount = 0;
+
+		const port = {
+			readable: new ReadableStream<Uint8Array>({}),
+			writable: new WritableStream<Uint8Array>(),
+			open: () => {
+				openStarted();
+				return new Promise<void>((resolve) => {
+					resolveOpen = resolve;
+				});
+			},
+			close: async () => {
+				closeCount += 1;
+			}
+		} as unknown as SerialPort;
+
+		const fiber = Effect.runFork(Effect.scoped(openSerialPort(port)));
+		await opened;
+
+		const startedAt = Date.now();
+		await Effect.runPromise(Fiber.interrupt(fiber));
+		const elapsedMs = Date.now() - startedAt;
+
+		expect(elapsedMs).toBeLessThan(150);
+		expect(closeCount).toBe(0);
+
+		resolveOpen();
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(closeCount).toBe(1);
 	});
 
 	it('reports received row count on incomplete dump timeout', async () => {

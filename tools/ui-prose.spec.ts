@@ -127,6 +127,21 @@ describe('regmon/no-ui-prose', () => {
 				source:
 					'<script>let hide = false;</script><div class={hide ? "sr-only" : ""}>Connect your FPGA frame over the bridge</div>',
 				expectedRule: 'ui-prose'
+			},
+			{
+				name: 'svelte:element with banned p tag',
+				source: '<svelte:element this="p">8-bit register console</svelte:element>',
+				expectedRule: 'banned-prose-element'
+			},
+			{
+				name: '{@render} prose string argument',
+				source: '{@render badge("Connect your FPGA device now")}',
+				expectedRule: 'script-prose'
+			},
+			{
+				name: 'submit input value prose',
+				source: '<input type="submit" value="Connect your FPGA device now" />',
+				expectedRule: 'ui-prose'
 			}
 		];
 

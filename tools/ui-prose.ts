@@ -29,6 +29,7 @@ const BANNED_PROSE_ELEMENTS = new Set([
 ]);
 const INLINE_ELEMENTS = new Set(['span', 'strong', 'code', 'em', 'b', 'i']);
 const VISIBLE_ATTRIBUTES = new Set(['placeholder', 'title', 'label', 'alt']);
+const BUTTON_INPUT_TYPES = new Set(['submit', 'button', 'reset']);
 const TECHNICAL_COMPONENT_PROPS = new Set([
 	'class',
 	'id',
@@ -402,27 +403,73 @@ function checkAttributeExpression(
 	}
 }
 
+function collectAttributeStringValues(attr: AstRecord): string[] {
+	const values: string[] = [];
+	for (const part of asAttributeParts(attr.value)) {
+		if (part.type === 'Text' && typeof part.data === 'string') {
+			values.push(part.data);
+			continue;
+		}
+		if (part.type !== 'ExpressionTag') continue;
+		const expr = asRecord(part.expression);
+		if (!expr) continue;
+		const strings: Array<{ text: string; node: AstRecord }> = [];
+		collectRenderedStrings(expr, strings);
+		values.push(...strings.map((entry) => entry.text));
+	}
+	return values;
+}
+
+function isButtonLikeInput(node: AstRecord): boolean {
+	if (node.type !== 'RegularElement' || node.name !== 'input') return false;
+	for (const attr of asNodeList(node.attributes)) {
+		if (attr.type !== 'Attribute' || attr.name !== 'type') continue;
+		const values = collectAttributeStringValues(attr);
+		if (values.some((val) => BUTTON_INPUT_TYPES.has(val.trim().toLowerCase()))) return true;
+	}
+	return false;
+}
+
+function findBannedSvelteElementTag(node: AstRecord): string | null {
+	if (node.type !== 'SvelteElement') return null;
+	const tag = asRecord(node.tag);
+	if (!tag) return null;
+	const candidates: Array<{ text: string; node: AstRecord }> = [];
+	collectRenderedStrings(tag, candidates);
+	for (const candidate of candidates) {
+		const trimmed = candidate.text.trim();
+		if (BANNED_PROSE_ELEMENTS.has(trimmed)) return trimmed;
+	}
+	return null;
+}
+
 function isTechnicalComponentProp(name: string): boolean {
 	return (
 		TECHNICAL_COMPONENT_PROPS.has(name) || name.startsWith('data-') || name.startsWith('aria-')
 	);
 }
 
-function shouldCheckAttributeCopy(name: string, isComponent: boolean): boolean {
+function shouldCheckAttributeCopy(
+	name: string,
+	isComponent: boolean,
+	checkInputValue: boolean
+): boolean {
 	if (isComponent) return !isTechnicalComponentProp(name);
+	if (checkInputValue && name === 'value') return true;
 	return !name.startsWith('aria-') && VISIBLE_ATTRIBUTES.has(name);
 }
 
 function checkAttribute(
 	attr: AstRecord,
 	isComponent: boolean,
+	checkInputValue: boolean,
 	source: string,
 	file: string,
 	violations: UiProseViolation[]
 ): void {
 	const name = typeof attr.name === 'string' ? attr.name : '';
 	scanEstreeNode(attr, source, file, false, violations);
-	if (attr.type !== 'Attribute' || !shouldCheckAttributeCopy(name, isComponent)) {
+	if (attr.type !== 'Attribute' || !shouldCheckAttributeCopy(name, isComponent, checkInputValue)) {
 		return;
 	}
 
@@ -467,21 +514,27 @@ function visitElementNode(
 	if (node.type === 'SvelteHead') return;
 	if (hasSrOnlyClass(node)) return;
 
+	if (node.type === 'SvelteElement') {
+		const tag = asRecord(node.tag);
+		if (tag) scanEstreeNode(tag, source, file, false, violations);
+	}
+
 	const name = typeof node.name === 'string' ? node.name : '';
-	const isBanned = BANNED_PROSE_ELEMENTS.has(name);
-	if (isBanned) {
+	const bannedName = BANNED_PROSE_ELEMENTS.has(name) ? name : findBannedSvelteElementTag(node);
+	if (bannedName !== null) {
 		violations.push({
 			file,
 			line: nodeLine(source, node),
 			rule: 'banned-prose-element',
-			message: `Forbidden prose element <${name}>`
+			message: `Forbidden prose element <${bannedName}>`
 		});
 	}
-	const nextBanned = isBanned ? name : inBannedElement;
+	const nextBanned = bannedName ?? inBannedElement;
 	const isComponent = node.type === 'Component' || node.type === 'SvelteComponent';
+	const checkInputValue = isButtonLikeInput(node);
 
 	for (const attr of asNodeList(node.attributes)) {
-		checkAttribute(attr, isComponent, source, file, violations);
+		checkAttribute(attr, isComponent, checkInputValue, source, file, violations);
 	}
 
 	const fragment = asRecord(node.fragment);
@@ -600,11 +653,11 @@ function visitNonInlineChild(
 		visitElementNode(child, inBannedElement, source, file, violations, false);
 		return;
 	}
-	if (child.type === 'ConstTag') {
+	if (child.type === 'ConstTag' || child.type === 'RenderTag') {
 		scanEstreeNode(child, source, file, true, violations);
 		return;
 	}
-	if (child.type === 'RenderTag' || child.type === 'DebugTag') {
+	if (child.type === 'DebugTag') {
 		scanEstreeNode(child, source, file, false, violations);
 		return;
 	}

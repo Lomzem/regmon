@@ -560,17 +560,22 @@ class Parser {
 		const name = this.expectKind('identifier', 'Expected enum name').text;
 		this.expectText('{');
 		const entries: EnumEntry[] = [];
+		const seenNames = new Set<string>();
 		const seenValues = new Set<number>();
 		while (!this.atText('}') && !this.at('eof')) {
-			entries.push(this.parseEnumMember(seenValues));
+			entries.push(this.parseEnumMember(seenNames, seenValues));
 		}
 		this.expectText('}');
 		this.takeIf(';');
 		target.set(name, { name, entries });
 	}
 
-	private parseEnumMember(seenValues: Set<number>): EnumEntry {
+	private parseEnumMember(seenNames: Set<string>, seenValues: Set<number>): EnumEntry {
 		const member = this.expectKind('identifier', 'Expected enum member');
+		if (seenNames.has(member.text)) {
+			this.fail(member, `Duplicate enum member '${member.text}'`);
+		}
+		seenNames.add(member.text);
 		this.expectText('=');
 		const valueToken = this.expectKind('number', 'Expected enum value');
 		const value = numericValue(valueToken);
