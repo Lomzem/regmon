@@ -69,6 +69,20 @@ describe('monitor persistence', () => {
 			JSON.stringify({ ...settings, bridgeUrl: 'ws://127.0.0.1:8765?token=legacy-secret' })
 		);
 		expect(Effect.runSync(loadSettings(storage)).bridgeUrl).toBe('ws://127.0.0.1:8765');
+		const scrubbed = storage.getItem('regmon.monitor.v1') ?? '';
+		expect(scrubbed).not.toContain('legacy-secret');
+		expect(scrubbed).toContain('ws://127.0.0.1:8765');
+
+		const readOnlyStorage = memoryStorage({
+			'regmon.monitor.v1': JSON.stringify({
+				...settings,
+				bridgeUrl: 'ws://127.0.0.1:8765?token=readonly-secret'
+			})
+		});
+		readOnlyStorage.setItem = () => {
+			throw new Error('quota exceeded');
+		};
+		expect(Effect.runSync(loadSettings(readOnlyStorage)).bridgeUrl).toBe('ws://127.0.0.1:8765');
 	});
 
 	it('returns an empty partial object when storage has no saved entry', () => {

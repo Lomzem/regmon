@@ -197,6 +197,50 @@ describe('Regmon page', () => {
 		await expect.element(page.getByText('Clock Mode')).toBeVisible();
 	});
 
+	it('scrolls decoded fields when a register has more than four fields', async () => {
+		render(Page);
+
+		const fields = Array.from(
+			{ length: 8 },
+			(_, bit) =>
+				`field { name = "Status Bit ${bit}"; desc = "Detailed description for field ${bit}."; } BIT_${bit}[${bit}:${bit}];`
+		).join('\n');
+		const rdlFile = new File(
+			[
+				`addrmap board {
+					reg {
+						name = "Status Flags";
+						${fields}
+					} STATUS @ 0x00;
+				};`
+			],
+			'status.rdl',
+			{ type: 'text/plain' }
+		);
+
+		const fileInput = document.querySelector<HTMLInputElement>('#rdl-file');
+		expect(fileInput).not.toBeNull();
+		await userEvent.upload(fileInput as HTMLInputElement, rdlFile);
+
+		await page.getByRole('button', { name: /Register 0x00,/ }).click();
+		await expect.element(page.getByText('8 fields')).toBeVisible();
+
+		const viewport = document.querySelector<HTMLElement>('[data-slot="scroll-area-viewport"]');
+		expect(viewport).not.toBeNull();
+		const scroller = viewport as HTMLElement;
+		await expect.poll(() => scroller.scrollHeight > scroller.clientHeight).toBe(true);
+
+		scroller.scrollTop = scroller.scrollHeight;
+		await expect.poll(() => scroller.scrollTop).toBeGreaterThan(0);
+
+		const lastField = page.getByText('Status Bit 7');
+		await expect.element(lastField).toBeVisible();
+		const lastFieldRect = lastField.element().getBoundingClientRect();
+		const viewportRect = scroller.getBoundingClientRect();
+		expect(lastFieldRect.top).toBeGreaterThanOrEqual(viewportRect.top - 1);
+		expect(lastFieldRect.bottom).toBeLessThanOrEqual(viewportRect.bottom + 1);
+	});
+
 	it('displays a located RDL error alert when loading a malformed SystemRDL file', async () => {
 		render(Page);
 

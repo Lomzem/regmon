@@ -15,6 +15,24 @@ const SERIAL_OPTIONS: SerialOptions = Object.freeze({
 	flowControl: 'none'
 });
 
+const WRITER_ABORT_TIMEOUT_MS = 100;
+
+function raceWithTimeout(operation: () => Promise<unknown>, timeoutMs: number): Promise<void> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const timeout = new Promise<void>((resolve) => {
+		timer = setTimeout(resolve, timeoutMs);
+	});
+	const settled = Promise.resolve()
+		.then(operation)
+		.then(
+			() => undefined,
+			() => undefined
+		);
+	return Promise.race([settled, timeout]).finally(() => {
+		if (timer !== undefined) clearTimeout(timer);
+	});
+}
+
 export interface SerialConnection {
 	readonly port: SerialPort;
 	readonly readText: Effect.Effect<string, SerialReadError>;
@@ -224,9 +242,7 @@ function createManagedSerialConnection(
 
 				yield* Fiber.interrupt(pumpFiber);
 				yield* releaseReader();
-				yield* Effect.ignore(
-					Effect.tryPromise(() => writer.abort()).pipe(Effect.timeout('100 millis'))
-				);
+				yield* Effect.promise(() => raceWithTimeout(() => writer.abort(), WRITER_ABORT_TIMEOUT_MS));
 				yield* Effect.ignore(Effect.try(() => writer.releaseLock()));
 				yield* Effect.ignore(Effect.tryPromise(() => port.close()));
 			});

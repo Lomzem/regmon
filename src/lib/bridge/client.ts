@@ -172,6 +172,19 @@ class BridgeSession implements BridgeConnection {
 		this.socket.addEventListener('message', this.handleMessage);
 		this.socket.addEventListener('error', this.handleError);
 		this.socket.addEventListener('close', this.handleClose);
+		if (
+			this.socket.readyState === WebSocket.CLOSED ||
+			this.socket.readyState === WebSocket.CLOSING
+		) {
+			this.isClosed = true;
+			this.socket.removeEventListener('message', this.handleMessage);
+			this.socket.removeEventListener('error', this.handleError);
+			this.socket.removeEventListener('close', this.handleClose);
+			Deferred.unsafeDone(
+				this.closedDeferred,
+				Exit.fail(new TransportError({ message: 'Bridge connection closed' }))
+			);
+		}
 	}
 
 	readonly requestSnapshot = (

@@ -13,6 +13,7 @@
 		orientation?: 'vertical' | 'horizontal' | 'both';
 		scrollbarXClasses?: string;
 		scrollbarYClasses?: string;
+		viewportClass?: string;
 		class?: string;
 		children?: Snippet;
 	};
@@ -22,6 +23,7 @@
 		orientation = 'vertical',
 		scrollbarXClasses = '',
 		scrollbarYClasses = '',
+		viewportClass = '',
 		children: content,
 		...restProps
 	}: ScrollAreaProps = $props();
@@ -35,7 +37,10 @@
 	{#snippet children()}
 		<ScrollAreaViewport
 			data-slot="scroll-area-viewport"
-			class="size-full rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+			class={cn(
+				'size-full rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring/50',
+				viewportClass
+			)}
 		>
 			<ScrollAreaContent data-slot="scroll-area-content">
 				{@render content?.()}

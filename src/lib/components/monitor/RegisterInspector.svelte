@@ -154,7 +154,7 @@
 							{decoded.fields.length === 1 ? 'field' : 'fields'}
 						</span>
 					</div>
-					<ScrollArea class={decoded.fields.length > 4 ? 'max-h-fields' : ''}>
+					<ScrollArea viewportClass={decoded.fields.length > 4 ? 'max-h-fields' : ''}>
 						<div class="space-y-2.5 pr-3">
 							{#each decoded.fields as field (field.field.name)}
 								<div class="rounded-md border border-border bg-muted/40 p-3.5">

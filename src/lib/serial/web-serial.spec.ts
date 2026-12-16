@@ -300,4 +300,56 @@ describe('openSerialPort acquisition and cleanup', () => {
 		expect(writable.locked).toBe(false);
 		expect(closeCount).toBe(1);
 	});
+
+	it('completes scope teardown promptly when stalled write and abort never settle', async () => {
+		let signalAborted = false;
+		let closeCount = 0;
+
+		const readable = new ReadableStream<Uint8Array>({});
+		const writable = new WritableStream<Uint8Array>({
+			write(_chunk, controller) {
+				controller.signal.addEventListener(
+					'abort',
+					() => {
+						signalAborted = true;
+					},
+					{ once: true }
+				);
+				return new Promise<void>(() => undefined);
+			},
+			abort() {
+				return new Promise<void>(() => undefined);
+			}
+		});
+		const port = {
+			readable,
+			writable,
+			open: async () => undefined,
+			close: async () => {
+				closeCount += 1;
+			}
+		} as unknown as SerialPort;
+
+		const startedAt = Date.now();
+		await Effect.runPromise(
+			Effect.scoped(
+				Effect.gen(function* () {
+					const connection = yield* openSerialPort(port);
+					const first = yield* Effect.either(
+						requestRegisterSnapshot(connection, { timeoutMs: 25 })
+					);
+					expect(Either.isLeft(first)).toBe(true);
+					if (Either.isLeft(first)) {
+						expect(first.left._tag).toBe('ResponseTimeoutError');
+					}
+				})
+			)
+		);
+		const elapsedMs = Date.now() - startedAt;
+
+		expect(elapsedMs).toBeLessThan(400);
+		expect(signalAborted).toBe(true);
+		expect(writable.locked).toBe(false);
+		expect(closeCount).toBe(1);
+	});
 });

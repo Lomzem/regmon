@@ -72,8 +72,12 @@ function parseStoredBridgeUrl(value: unknown): string {
 	return redactBridgeUrl(parsed.right);
 }
 
-function parseStoredSettings(raw: unknown): Partial<MonitorSettings> {
+function parseStoredSettings(raw: unknown): {
+	readonly settings: Partial<MonitorSettings>;
+	readonly needsScrub: boolean;
+} {
 	if (!isRecord(raw)) throw new Error('Stored settings must be an object');
+	let needsScrub = false;
 	const result: {
 		intervalMs?: number;
 		watchlist?: readonly number[];
@@ -92,9 +96,25 @@ function parseStoredSettings(raw: unknown): Partial<MonitorSettings> {
 		result.transportMode = parseTransportMode(raw.transportMode);
 	}
 	if (raw.bridgeUrl !== undefined) {
-		result.bridgeUrl = parseStoredBridgeUrl(raw.bridgeUrl);
+		const redacted = parseStoredBridgeUrl(raw.bridgeUrl);
+		result.bridgeUrl = redacted;
+		needsScrub = raw.bridgeUrl !== redacted;
 	}
-	return result;
+	return { settings: result, needsScrub };
+}
+
+function writeSettings(
+	storage: Storage,
+	settings: Partial<MonitorSettings>
+): Effect.Effect<void, PersistenceError> {
+	const sanitized: Partial<MonitorSettings> =
+		settings.bridgeUrl === undefined
+			? settings
+			: { ...settings, bridgeUrl: redactBridgeUrl(settings.bridgeUrl) };
+	return Effect.try({
+		try: () => storage.setItem(STORAGE_KEY, JSON.stringify(sanitized)),
+		catch: (cause) => new PersistenceError({ message: 'Could not save monitor settings', cause })
+	});
 }
 
 export function getBrowserStorage(): Effect.Effect<Storage | undefined, PersistenceError> {
@@ -110,24 +130,22 @@ export function loadSettings(
 	return Effect.try({
 		try: () => {
 			const value = storage.getItem(STORAGE_KEY);
-			if (value === null) return {};
+			if (value === null) return { settings: {}, needsScrub: false };
 			const parsed: unknown = JSON.parse(value);
 			return parseStoredSettings(parsed);
 		},
 		catch: (cause) => new PersistenceError({ message: 'Could not load monitor settings', cause })
-	});
+	}).pipe(
+		Effect.tap(({ settings, needsScrub }) =>
+			needsScrub ? Effect.ignore(writeSettings(storage, settings)) : Effect.void
+		),
+		Effect.map(({ settings }) => settings)
+	);
 }
 
 export function saveSettings(
 	storage: Storage,
 	settings: MonitorSettings
 ): Effect.Effect<void, PersistenceError> {
-	const sanitized: MonitorSettings = {
-		...settings,
-		bridgeUrl: redactBridgeUrl(settings.bridgeUrl)
-	};
-	return Effect.try({
-		try: () => storage.setItem(STORAGE_KEY, JSON.stringify(sanitized)),
-		catch: (cause) => new PersistenceError({ message: 'Could not save monitor settings', cause })
-	});
+	return writeSettings(storage, settings);
 }

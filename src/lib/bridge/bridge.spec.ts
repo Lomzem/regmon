@@ -333,7 +333,7 @@ describe('parseBridgeCliArgs', () => {
 describe('openBridgeTransport handshake timeouts and redaction', () => {
 	it('times out a silent socket inside acquireRelease, closes it, and ignores a late ready frame', async () => {
 		let closedCount = 0;
-		let lateTimer: ReturnType<typeof setTimeout> | undefined;
+		let dispatchLateReady: (() => void) | undefined;
 
 		class SilentWebSocket extends EventTarget {
 			static readonly CONNECTING = 0;
@@ -344,7 +344,7 @@ describe('openBridgeTransport handshake timeouts and redaction', () => {
 
 			constructor(readonly url: string) {
 				super();
-				lateTimer = setTimeout(() => {
+				dispatchLateReady = () => {
 					this.dispatchEvent(
 						new MessageEvent('message', {
 							data: JSON.stringify({
@@ -354,7 +354,7 @@ describe('openBridgeTransport handshake timeouts and redaction', () => {
 							})
 						})
 					);
-				}, 120);
+				};
 			}
 
 			close(): void {
@@ -375,7 +375,6 @@ describe('openBridgeTransport handshake timeouts and redaction', () => {
 			)
 		);
 		const elapsedMs = Date.now() - startedAt;
-		if (lateTimer) clearTimeout(lateTimer);
 
 		expect(Either.isLeft(result)).toBe(true);
 		if (Either.isLeft(result)) {
@@ -383,8 +382,59 @@ describe('openBridgeTransport handshake timeouts and redaction', () => {
 			expect(result.left.message).toContain('timed out');
 			expect(result.left.message).not.toContain('hidden-secret');
 		}
-		expect(elapsedMs).toBeLessThan(110);
+		expect(elapsedMs).toBeLessThan(500);
 		expect(closedCount).toBe(1);
+		expect(dispatchLateReady).toBeDefined();
+		expect(() => dispatchLateReady?.()).not.toThrow();
+		expect(closedCount).toBe(1);
+	});
+
+	it('fails connection.closed when the socket closes synchronously right after emitting ready', async () => {
+		class ClosingAfterReadySocket extends EventTarget {
+			static readonly CONNECTING = 0;
+			static readonly OPEN = 1;
+			static readonly CLOSING = 2;
+			static readonly CLOSED = 3;
+			readyState = ClosingAfterReadySocket.OPEN;
+
+			constructor(readonly url: string) {
+				super();
+				queueMicrotask(() => {
+					this.dispatchEvent(
+						new MessageEvent('message', {
+							data: JSON.stringify({
+								version: BRIDGE_PROTOCOL_VERSION,
+								type: 'ready',
+								target: { host: '10.0.0.5', port: 5253, slot: 3 }
+							})
+						})
+					);
+					this.readyState = ClosingAfterReadySocket.CLOSED;
+					this.dispatchEvent(new CloseEvent('close', { code: 1006, reason: 'gone' }));
+				});
+			}
+
+			close(): void {
+				this.readyState = ClosingAfterReadySocket.CLOSED;
+			}
+		}
+
+		vi.stubGlobal('WebSocket', ClosingAfterReadySocket);
+		const closedResult = await Effect.runPromise(
+			Effect.scoped(
+				openBridgeTransport('ws://127.0.0.1:8765').pipe(
+					Effect.flatMap((connection) =>
+						Effect.either(connection.closed.pipe(Effect.timeout('200 millis')))
+					)
+				)
+			)
+		);
+
+		expect(Either.isLeft(closedResult)).toBe(true);
+		if (Either.isLeft(closedResult)) {
+			expect(closedResult.left._tag).toBe('TransportError');
+			expect(closedResult.left.message).toBe('Bridge connection closed');
+		}
 	});
 
 	it('redacts query tokens from connection error messages', async () => {

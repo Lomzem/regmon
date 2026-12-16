@@ -491,6 +491,7 @@ export class BrowserMonitor {
 		acquire: Effect.Effect<ActiveTransport, MonitorErrorView, Scope.Scope>
 	): void {
 		const generation = ++this.generation;
+		this.refreshQueued = false;
 		this.rawLog.clear();
 		this.patch({
 			status: 'connecting',
@@ -523,6 +524,7 @@ export class BrowserMonitor {
 			Effect.ensuring(
 				Effect.sync(() => {
 					if (generation !== this.generation) return;
+					this.refreshQueued = false;
 					this.connection = undefined;
 					this.transport = undefined;
 					this.connectionFiber = undefined;
