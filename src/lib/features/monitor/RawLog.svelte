@@ -27,25 +27,36 @@
 
 	let totalLines = $derived(model.session.log.lineCount);
 	let totalHeight = $derived(Math.max(ROW_HEIGHT, totalLines * ROW_HEIGHT));
-	let startIndex = $derived(Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN));
 	let windowCount = VISIBLE_ROWS + OVERSCAN * 2;
+	let startIndex = $derived(
+		autoFollow
+			? Math.max(0, totalLines - VISIBLE_ROWS)
+			: Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN)
+	);
 	let visibleLines = $derived.by(() => {
 		void model.session.log.version;
 		return model.session.log.sliceLines(startIndex, windowCount);
 	});
 	let offsetY = $derived(startIndex * ROW_HEIGHT);
+	let lastSyncedHeight = -1;
 
 	$effect(() => {
-		void model.session.log.version;
-		if (!autoFollow || !viewport) return;
-		viewport.scrollTop = viewport.scrollHeight;
-		scrollTop = viewport.scrollTop;
+		const height = totalHeight;
+		if (!autoFollow || !viewport || height === lastSyncedHeight) return;
+		lastSyncedHeight = height;
+		viewport.scrollTop = height;
 	});
 
 	function handleScroll(event: Event): void {
 		const el = event.currentTarget as HTMLDivElement;
+		const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - ROW_HEIGHT * 2;
+		if (atBottom) {
+			autoFollow = true;
+			return;
+		}
+		autoFollow = false;
+		lastSyncedHeight = -1;
 		scrollTop = el.scrollTop;
-		autoFollow = el.scrollTop + el.clientHeight >= el.scrollHeight - ROW_HEIGHT * 2;
 	}
 
 	function handleCopy(): void {
@@ -63,6 +74,7 @@
 	function handleClear(): void {
 		model.session.log.clear();
 		scrollTop = 0;
+		lastSyncedHeight = -1;
 		autoFollow = true;
 		if (viewport) viewport.scrollTop = 0;
 	}
@@ -101,13 +113,15 @@
 		bind:this={viewport}
 		role="log"
 		data-testid="raw-log"
-		class="h-log-viewport overflow-auto rounded-md border border-border bg-card font-mono text-xs"
+		class="h-log-viewport overflow-auto rounded-md border border-border bg-card font-mono text-xs contain-strict"
 		onscroll={handleScroll}
 	>
 		<div class="relative min-w-full" style:height={`${totalHeight}px`}>
 			<div class="absolute inset-x-0 top-0" style:transform={`translateY(${offsetY}px)`}>
-				{#each visibleLines as line, index (startIndex + index)}
-					<div class="h-log-row px-3 whitespace-pre text-foreground">{line}</div>
+				{#each visibleLines as line, index (index)}
+					<div class="h-log-row px-3 whitespace-pre text-foreground contain-strict">
+						{line}
+					</div>
 				{/each}
 			</div>
 		</div>

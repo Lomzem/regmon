@@ -27,6 +27,7 @@ export interface MonitorModel {
 	readonly activeTab: MonitorTab;
 	readonly watchedList: readonly number[];
 	readonly highlightedFieldIndex: number | null;
+	isSelected(address: number): boolean;
 	isWatched(address: number): boolean;
 	toggleWatch(address: number): void;
 	selectAddress(address: number): void;
@@ -46,6 +47,9 @@ export function createMonitorModel(options: MonitorModelOptions = {}): MonitorMo
 	const writer = createPreferencesWriter(options.storage, options.debounceMs);
 
 	let selectedAddress = $state(0);
+	const selectedFlags = $state<boolean[]>(
+		Array.from({ length: REGISTER_COUNT }, (_, index) => index === 0)
+	);
 	let activeTab = $state<MonitorTab>('registers');
 	let highlightedFieldIndex = $state<number | null>(null);
 	const watched = new SvelteSet<number>(loaded.settings.watchedAddresses);
@@ -80,10 +84,16 @@ export function createMonitorModel(options: MonitorModelOptions = {}): MonitorMo
 		registerMap.restore(loaded.rdl);
 	}
 
+	function isSelected(address: number): boolean {
+		return isValidRegisterAddress(address) ? selectedFlags[address] : false;
+	}
+
 	function selectAddress(address: number): void {
 		const next = clampAddress(address);
 		if (next === selectedAddress) return;
+		selectedFlags[selectedAddress] = false;
 		selectedAddress = next;
+		selectedFlags[next] = true;
 		highlightedFieldIndex = null;
 	}
 
@@ -141,6 +151,7 @@ export function createMonitorModel(options: MonitorModelOptions = {}): MonitorMo
 		get highlightedFieldIndex() {
 			return highlightedFieldIndex;
 		},
+		isSelected,
 		isWatched,
 		toggleWatch,
 		selectAddress,

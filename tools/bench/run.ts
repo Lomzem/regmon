@@ -119,10 +119,10 @@ function printSummary(report: BenchmarkReport): void {
 			`Bridge (${report.bridge.bridgeScript}, ${report.bridge.ogregSource}, v${r2s.protocolVersion}):`
 		);
 		console.log(
-			`  timeout=2s   (n=${r2s.totalMs.n}): total ${r2s.totalMs.median} ms (p95 ${r2s.totalMs.p95}) | dump ${r2s.firstCompleteDumpMs.median} ms | post-dump wait ${r2s.postDumpWaitMs.median} ms | conns=${r2s.mockPeer.connections}`
+			`  timeout=2s   (n=${r2s.totalMs.n}): total ${r2s.totalMs.median} ms (p95 ${r2s.totalMs.p95}) | dump ${r2s.firstCompleteDumpMs.median} ms | post-dump wait ${r2s.postDumpWaitMs.median} ms | conns=${r2s.mockPeer.totalConnections} (new=${r2s.mockPeer.connections})`
 		);
 		console.log(
-			`  timeout=100ms(n=${r100.totalMs.n}): total ${r100.totalMs.median} ms (p95 ${r100.totalMs.p95}) | dump ${r100.firstCompleteDumpMs.median} ms | post-dump wait ${r100.postDumpWaitMs.median} ms | conns=${r100.mockPeer.connections}`
+			`  timeout=100ms(n=${r100.totalMs.n}): total ${r100.totalMs.median} ms (p95 ${r100.totalMs.p95}) | dump ${r100.firstCompleteDumpMs.median} ms | post-dump wait ${r100.postDumpWaitMs.median} ms | conns=${r100.mockPeer.totalConnections} (new=${r100.mockPeer.connections})`
 		);
 	}
 	if (report.browser) {
@@ -146,13 +146,16 @@ function printSummary(report: BenchmarkReport): void {
 			`  P4 Selection (n=${b.p4_selection_latency.domMs.n}):     dom ${b.p4_selection_latency.domMs.median} ms (p95 ${b.p4_selection_latency.domMs.p95}) | rAF ${b.p4_selection_latency.rafMs.median} ms (p95 ${b.p4_selection_latency.rafMs.p95}) | modal=${b.p4_selection_latency.isModalInspector}`
 		);
 		console.log(
-			`  P7 RawLog (n=${b.p7_raw_log.layoutMsPerSnapshot.n}x${b.p7_raw_log.snapshotsPerBatch}):   layout ${b.p7_raw_log.layoutMsPerSnapshot.median} ms/snap (p95 ${b.p7_raw_log.layoutMsPerSnapshot.p95}) | style ${b.p7_raw_log.recalcStyleMsPerSnapshot.median} ms/snap | script ${b.p7_raw_log.scriptMsPerSnapshot.median} ms/snap | elements=${b.p7_raw_log.domElements.median} (cdpNodes=${b.p7_raw_log.domNodes.median})`
+			`  P5 Unrelated (n=${b.p5_unrelated_updates.snapshots}):   inspectorMutations=${b.p5_unrelated_updates.inspectorMutations}, searchListMutations=${b.p5_unrelated_updates.searchListMutations}, verifiedUpdates=${b.p5_unrelated_updates.verifiedGridUpdates}`
 		);
 		console.log(
-			`  P9 SparseGrid (n=${b.p9_sparse_grid_mutations.totalMutationsPerRun.n}x${b.p9_sparse_grid_mutations.snapshotsPerRun}):  ${b.p9_sparse_grid_mutations.totalMutationsPerRun.median} mutations/20snaps (${b.p9_sparse_grid_mutations.mutationsPerSnapshot.median}/snap, cells=${b.p9_sparse_grid_mutations.distinctCellsMutatedPerRun.median}) | script ${b.p9_sparse_grid_mutations.scriptMsPerSnapshot.median} ms/snap`
+			`  P7 RawLog (n=${b.p7_raw_log.layoutMsPerSnapshot.n}x${b.p7_raw_log.snapshotsPerBatch}):   layout ${b.p7_raw_log.layoutMsPerSnapshot.median} ms/snap (p95 ${b.p7_raw_log.layoutMsPerSnapshot.p95}) | isolated ${b.p7_raw_log_isolated.layoutMsPerSnapshot.median} ms/snap (p95 ${b.p7_raw_log_isolated.layoutMsPerSnapshot.p95}) | style ${b.p7_raw_log.recalcStyleMsPerSnapshot.median} ms/snap (iso ${b.p7_raw_log_isolated.recalcStyleMsPerSnapshot.median}) | script ${b.p7_raw_log.scriptMsPerSnapshot.median} ms/snap | elements=${b.p7_raw_log.domElements.median} (cdpNodes=${b.p7_raw_log.domNodes.median})`
 		);
 		console.log(
-			`  P_storage (n=${b.p_storage_serialization.totalBytesPerTrial.n}x${b.p_storage_serialization.editsPerTrial}):    ${b.p_storage_serialization.totalBytesPerTrial.median} bytes/30edits (${b.p_storage_serialization.writeCountPerTrial.median} writes, max=${b.p_storage_serialization.maxSingleWriteBytes} B)`
+			`  P9 SparseGrid (n=${b.p9_sparse_grid_mutations.totalMutationsPerRun.n}x${b.p9_sparse_grid_mutations.snapshotsPerRun}):  ${b.p9_sparse_grid_mutations.totalMutationsPerRun.median} mutations/20snaps (${b.p9_sparse_grid_mutations.mutationsPerSnapshot.median}/snap, cells=${b.p9_sparse_grid_mutations.distinctCellsMutatedPerRun.median}) | script ${b.p9_sparse_grid_mutations.scriptMsPerSnapshot.median} ms/snap | style ${b.p9_sparse_grid_mutations.recalcStyleMsPerSnapshot.median} ms/snap | layout ${b.p9_sparse_grid_mutations.layoutMsPerSnapshot.median} ms/snap`
+		);
+		console.log(
+			`  P_storage (n=${b.p_storage_serialization.totalBytesPerTrial.n}x${b.p_storage_serialization.editsPerTrial}):    typing=${b.p_storage_serialization.typingBytesPerTrial.median} B (${b.p_storage_serialization.typingWriteCountPerTrial.median} writes), total=${b.p_storage_serialization.totalBytesPerTrial.median} B (${b.p_storage_serialization.writeCountPerTrial.median} writes, max=${b.p_storage_serialization.maxSingleWriteBytes} B)`
 		);
 	}
 }

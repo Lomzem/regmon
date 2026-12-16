@@ -49,6 +49,23 @@ export function formatLowerHexByte(value: number): string {
 	return (value & 0xff).toString(16).padStart(2, '0');
 }
 
+export function bytesToHex(bytes: Uint8Array): string {
+	let hex = '';
+	for (let index = 0; index < bytes.length; index += 1) {
+		hex += formatHexByte(bytes[index]);
+	}
+	return hex;
+}
+
+export function hexToBytes(hex: string): Uint8Array | null {
+	if (!/^[0-9a-fA-F]{512}$/.test(hex)) return null;
+	const bytes = new Uint8Array(256);
+	for (let index = 0; index < 256; index += 1) {
+		bytes[index] = Number.parseInt(hex.slice(index * 2, index * 2 + 2), 16);
+	}
+	return bytes;
+}
+
 export function checksumBytes(bytes: Uint8Array): number {
 	let hash = 0x811c9dc5;
 	for (let index = 0; index < bytes.length; index += 1) {

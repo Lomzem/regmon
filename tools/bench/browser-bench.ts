@@ -120,11 +120,21 @@ export interface StorageSerializationMetrics {
 	readonly rdlBytes: number;
 	readonly rdlConfirmedLoaded: boolean;
 	readonly inputLabel: string;
+	readonly typingWriteCountPerTrial: NumericSummary;
+	readonly typingBytesPerTrial: NumericSummary;
 	readonly writeCountPerTrial: NumericSummary;
 	readonly totalBytesPerTrial: NumericSummary;
 	readonly bytesPerEdit: NumericSummary;
 	readonly maxSingleWriteBytes: number;
 	readonly keysWritten: readonly string[];
+}
+
+export interface UnrelatedLiveUpdateMetrics {
+	readonly snapshots: number;
+	readonly inspectedAddress: number;
+	readonly inspectorMutations: number;
+	readonly searchListMutations: number;
+	readonly verifiedGridUpdates: number;
 }
 
 export interface BrowserBenchResult {
@@ -138,7 +148,9 @@ export interface BrowserBenchResult {
 	};
 	readonly u6_to_u10_efficiency: EfficiencyMetrics;
 	readonly p4_selection_latency: SelectionLatencyMetrics;
+	readonly p5_unrelated_updates: UnrelatedLiveUpdateMetrics;
 	readonly p7_raw_log: RawLogPerfMetrics;
+	readonly p7_raw_log_isolated: RawLogPerfMetrics;
 	readonly p9_sparse_grid_mutations: SparseGridMutationMetrics;
 	readonly p_storage_serialization: StorageSerializationMetrics;
 }
@@ -298,24 +310,52 @@ async function clickOptionalButton(page: Page, pattern: RegExp): Promise<boolean
 	return true;
 }
 
-async function connectToMockBridge(page: Page, mockWs: MockWsBridgeHandle): Promise<void> {
-	const bridgeModeBtn = page.getByRole('button', { name: /^OGP Bridge$/i }).first();
-	const hasBridgeToggle = await bridgeModeBtn.isVisible().catch(() => false);
-	if (hasBridgeToggle) {
-		const pressed = await bridgeModeBtn.getAttribute('aria-pressed');
-		if (pressed !== 'true') {
+async function configureBridgeWsUrl(page: Page, wsUrl: string): Promise<void> {
+	const legacyUrlInput = page.locator('[aria-label="Bridge WebSocket URL"]').first();
+	if (await legacyUrlInput.isVisible().catch(() => false)) {
+		if ((await legacyUrlInput.inputValue()) !== wsUrl) {
+			await legacyUrlInput.fill(wsUrl);
+		}
+		return;
+	}
+	const advancedSummary = page
+		.locator('[data-testid="bridge-setup"] summary', { hasText: /^Advanced$/i })
+		.first();
+	if (!(await advancedSummary.isVisible().catch(() => false))) return;
+	const wsInput = page.locator('#bridge-ws-url').first();
+	if (!(await wsInput.isVisible().catch(() => false))) {
+		await advancedSummary.click();
+		await waitOneFrame(page);
+	}
+	if ((await wsInput.inputValue()) !== wsUrl) {
+		await wsInput.fill(wsUrl);
+		await wsInput.blur();
+		await waitOneFrame(page);
+	}
+}
+
+async function pauseIfRunning(page: Page): Promise<void> {
+	const pauseBtn = page.getByRole('button', { name: /^Pause$/i }).first();
+	if (!(await pauseBtn.isVisible().catch(() => false))) return;
+	if ((await pauseBtn.getAttribute('aria-pressed')) !== 'true') {
+		await pauseBtn.click();
+	}
+}
+
+async function connectToMockBridge(
+	page: Page,
+	mockWs: MockWsBridgeHandle,
+	pauseAfterConnect = true
+): Promise<void> {
+	const bridgeModeBtn = page.getByRole('button', { name: /^(OGP\s+)?Bridge$/i }).first();
+	if (await bridgeModeBtn.isVisible().catch(() => false)) {
+		if ((await bridgeModeBtn.getAttribute('aria-pressed')) !== 'true') {
 			await bridgeModeBtn.click();
 			await waitTwoFrames(page);
 		}
 	}
 
-	const urlInput = page.locator('[aria-label="Bridge WebSocket URL"]').first();
-	if (await urlInput.isVisible().catch(() => false)) {
-		const current = await urlInput.inputValue();
-		if (current !== mockWs.url) {
-			await urlInput.fill(mockWs.url);
-		}
-	}
+	await configureBridgeWsUrl(page, mockWs.url);
 
 	const beforeRequests = mockWs.getRequestCount();
 	const connectBtn = page.getByRole('button', { name: /^Connect$/i }).first();
@@ -334,6 +374,7 @@ async function connectToMockBridge(page: Page, mockWs: MockWsBridgeHandle): Prom
 		undefined,
 		{ timeout: 10_000 }
 	);
+	if (pauseAfterConnect) await pauseIfRunning(page);
 	await waitTwoFrames(page);
 }
 
@@ -450,6 +491,18 @@ function dedupeProseBlocks(blocks: readonly ProseBlockEntry[]): {
 	return { blockCount: unique.length, wordCount, blocks: unique };
 }
 
+async function expandInlineBridgeSetupDetails(page: Page): Promise<void> {
+	for (const label of ['Bun', 'Advanced']) {
+		const summary = page
+			.locator('[data-testid="bridge-setup"] summary', { hasText: label })
+			.first();
+		if (await summary.isVisible().catch(() => false)) {
+			await summary.click();
+			await waitOneFrame(page);
+		}
+	}
+}
+
 async function measureProse(
 	browser: Browser,
 	siteUrl: string,
@@ -459,24 +512,35 @@ async function measureProse(
 	const page = session.page;
 	const defaultBlocks = await extractVisibleProseBlocks(page, 'initial');
 
-	await clickOptionalButton(page, /^OGP Bridge$/i);
-	const openedSetup = await clickOptionalButton(page, /bridge setup|^setup$/i);
-	const setupBlocks = openedSetup ? await extractVisibleProseBlocks(page, 'bridge-setup') : [];
-	if (openedSetup) {
-		await page.keyboard.press('Escape');
-		await waitTwoFrames(page);
+	await clickOptionalButton(page, /^(OGP\s+)?Bridge$/i);
+	const hasInlineSetup = await page
+		.locator('[data-testid="bridge-setup"]')
+		.first()
+		.isVisible()
+		.catch(() => false);
+	let setupBlocks: ProseBlockEntry[] = [];
+	if (hasInlineSetup) {
+		await expandInlineBridgeSetupDetails(page);
+		setupBlocks = await extractVisibleProseBlocks(page, 'bridge-setup');
+	} else {
+		const openedSetup = await clickOptionalButton(page, /bridge setup|^setup$/i);
+		setupBlocks = openedSetup ? await extractVisibleProseBlocks(page, 'bridge-setup') : [];
+		if (openedSetup) {
+			await page.keyboard.press('Escape');
+			await waitTwoFrames(page);
+		}
 	}
 
 	const renderedAndSetup = dedupeProseBlocks([...defaultBlocks, ...setupBlocks]);
 
 	const extraTabBlocks: ProseBlockEntry[] = [];
-	const watchTab = page.getByRole('tab', { name: /watchlist/i }).first();
+	const watchTab = page.getByRole('tab', { name: /watch(list)?/i }).first();
 	if (await watchTab.isVisible().catch(() => false)) {
 		await watchTab.click();
 		await waitTwoFrames(page);
 		extraTabBlocks.push(...(await extractVisibleProseBlocks(page, 'watchlist-empty')));
 	}
-	const rawTab = page.getByRole('tab', { name: /^raw(\s+log)?$/i }).first();
+	const rawTab = page.getByRole('tab', { name: /^(raw(\s+log)?|log)$/i }).first();
 	if (await rawTab.isVisible().catch(() => false)) {
 		await rawTab.click();
 		await waitTwoFrames(page);
@@ -727,15 +791,24 @@ async function measureGeometryAndEfficiency(
 
 	await closeDialogIfOpen(page);
 
-	// U10: Dedicated bridge command Copy button inside setup popover/dialog
-	const openedSetup = await clickOptionalButton(page, /bridge setup|^setup$/i);
+	// U10: Dedicated bridge command Copy button inside setup panel/popover/dialog
+	let openedSetup = false;
+	const targetChip = page.locator('[data-testid="bridge-target-chip"]').first();
+	if (await targetChip.isVisible().catch(() => false)) {
+		await targetChip.click();
+		await waitTwoFrames(page);
+		openedSetup = true;
+	} else {
+		openedSetup = await clickOptionalButton(page, /bridge setup|^setup$/i);
+	}
 	const hasBridgeCommandCopyButton = openedSetup
 		? await page.evaluate(() => {
-				const popover =
+				const setupContainer =
+					document.querySelector('[data-testid="bridge-setup"]') ??
 					document.querySelector('[data-slot="popover-content"]') ??
 					document.querySelector('[role="dialog"]');
-				if (!popover) return false;
-				return Array.from(popover.querySelectorAll('button')).some((button) => {
+				if (!setupContainer) return false;
+				return Array.from(setupContainer.querySelectorAll('button')).some((button) => {
 					const label = `${button.textContent ?? ''} ${button.getAttribute('aria-label') ?? ''}`;
 					return /copy/i.test(label);
 				});
@@ -924,11 +997,118 @@ async function clickRefreshOnce(page: Page, mockWs: MockWsBridgeHandle): Promise
 	await waitOneFrame(page);
 }
 
+async function measureUnrelatedLiveUpdates(
+	browser: Browser,
+	siteUrl: string,
+	mockWs: MockWsBridgeHandle,
+	rdlSource: string,
+	pageErrors: string[]
+): Promise<UnrelatedLiveUpdateMetrics> {
+	mockWs.setMode('baseline');
+	const session = await createBenchPage(browser, siteUrl, pageErrors, {
+		seedLongInterval: true
+	});
+	const page = session.page;
+	await uploadRdlFixture(page, rdlSource);
+	await connectToMockBridge(page, mockWs, true);
+
+	// Select 0x00 in inspector and open Find dropdown with a query
+	await page.locator('[data-register-address="0"]').first().click();
+	const findInput = page.locator('input[aria-label="Find register"]').first();
+	if (await findInput.isVisible().catch(() => false)) {
+		await findInput.click();
+		await findInput.fill('Register');
+		await waitTwoFrames(page);
+	}
+
+	await page.evaluate(() => {
+		const inspector = document.querySelector('[data-testid="register-inspector"], aside');
+		const findList = document.querySelector('#find-results');
+		const counters = { inspector: 0, searchList: 0 };
+		const observers: MutationObserver[] = [];
+		if (inspector) {
+			const obs = new MutationObserver((records) => {
+				counters.inspector += records.length;
+			});
+			obs.observe(inspector, {
+				subtree: true,
+				childList: true,
+				attributes: true,
+				characterData: true
+			});
+			observers.push(obs);
+		}
+		if (findList) {
+			const obs = new MutationObserver((records) => {
+				counters.searchList += records.length;
+			});
+			obs.observe(findList, {
+				subtree: true,
+				childList: true,
+				attributes: true,
+				characterData: true
+			});
+			observers.push(obs);
+		}
+		(
+			window as Window & {
+				__p5State?: { counters: typeof counters; observers: MutationObserver[] };
+			}
+		).__p5State = { counters, observers };
+	});
+
+	mockWs.resetSparse();
+	mockWs.setMode('unrelated');
+	const snapshots = 100;
+	let verifiedGridUpdates = 0;
+
+	for (let step = 0; step < snapshots; step += 1) {
+		await clickRefreshOnce(page, mockWs);
+		const mutation = mockWs.getLastSparseMutation();
+		if (!mutation) continue;
+		const expectedHex = formatHexByte(mutation.value);
+		const matched = await page
+			.waitForFunction(
+				({ addr, hex }) => {
+					const cell = document.querySelector(`[data-register-address="${addr}"]`);
+					return (cell?.textContent ?? '').trim().toUpperCase() === hex;
+				},
+				{ addr: mutation.address, hex: expectedHex },
+				{ timeout: 3_000 }
+			)
+			.then(() => true)
+			.catch(() => false);
+		if (matched) verifiedGridUpdates += 1;
+	}
+
+	await waitTwoFrames(page);
+	const result = await page.evaluate(() => {
+		const win = window as Window & {
+			__p5State?: {
+				counters: { inspector: number; searchList: number };
+				observers: MutationObserver[];
+			};
+		};
+		for (const obs of win.__p5State?.observers ?? []) obs.disconnect();
+		return win.__p5State?.counters ?? { inspector: -1, searchList: -1 };
+	});
+
+	await session.close();
+	return {
+		snapshots,
+		inspectedAddress: 0,
+		inspectorMutations: result.inspector,
+		searchListMutations: result.searchList,
+		verifiedGridUpdates
+	};
+}
+
 async function measureRawLogPerformance(
 	browser: Browser,
 	siteUrl: string,
 	mockWs: MockWsBridgeHandle,
-	pageErrors: string[]
+	pageErrors: string[],
+	selectUnmutatedAddress = false
 ): Promise<RawLogPerfMetrics> {
 	mockWs.setMode('raw-log');
 	const session = await createBenchPage(browser, siteUrl, pageErrors, {
@@ -940,7 +1120,14 @@ async function measureRawLogPerformance(
 	await cdp.send('HeapProfiler.enable');
 
 	await connectToMockBridge(page, mockWs);
-	const rawTab = page.getByRole('tab', { name: /^raw(\s+log)?$/i }).first();
+	if (selectUnmutatedAddress) {
+		const cell255 = page.locator('[data-register-address="255"]').first();
+		if (await cell255.isVisible().catch(() => false)) {
+			await cell255.click();
+			await waitOneFrame(page);
+		}
+	}
+	const rawTab = page.getByRole('tab', { name: /^(raw(\s+log)?|log)$/i }).first();
 	await rawTab.click();
 	await waitTwoFrames(page);
 
@@ -1219,6 +1406,16 @@ async function locateHostOrUrlInput(page: Page): Promise<{
 	readonly kind: 'url' | 'host';
 	readonly label: string;
 }> {
+	const inlineHostSelector = '#bridge-host';
+	if (
+		await page
+			.locator(inlineHostSelector)
+			.first()
+			.isVisible()
+			.catch(() => false)
+	) {
+		return { selector: inlineHostSelector, kind: 'host', label: 'Host' };
+	}
 	const urlSelector = '[aria-label="Bridge WebSocket URL"]';
 	if (
 		await page
@@ -1230,7 +1427,7 @@ async function locateHostOrUrlInput(page: Page): Promise<{
 		return { selector: urlSelector, kind: 'url', label: 'Bridge WebSocket URL' };
 	}
 	await clickOptionalButton(page, /bridge setup|^setup$/i);
-	const hostSelector = '[aria-label="Host"], input[placeholder*="host" i]';
+	const hostSelector = '#bridge-host, [aria-label="Host"], input[placeholder*="host" i]';
 	if (
 		await page
 			.locator(hostSelector)
@@ -1254,12 +1451,14 @@ async function measureStorageSerialization(
 	});
 	const page = session.page;
 	const rdlConfirmedLoaded = await uploadRdlFixture(page, rdlSource);
-	await clickOptionalButton(page, /^OGP Bridge$/i);
+	await clickOptionalButton(page, /^(OGP\s+)?Bridge$/i);
 	const targetInput = await locateHostOrUrlInput(page);
 
 	const warmupTrials = 1;
 	const measuredTrials = 7;
 	const editsPerTrial = 30;
+	const typingWriteCounts: number[] = [];
+	const typingBytesList: number[] = [];
 	const writeCounts: number[] = [];
 	const totalBytesList: number[] = [];
 	const bytesPerEditList: number[] = [];
@@ -1272,7 +1471,7 @@ async function measureStorageSerialization(
 			if (win.__regmonBench) win.__regmonBench.storageWrites = [];
 		});
 
-		await page.evaluate(
+		const typingWrites = await page.evaluate(
 			({ selector, kind, trialIdx, count }) => {
 				const input = document.querySelector(selector) as HTMLInputElement | null;
 				if (!input) throw new Error(`Missing storage input ${selector}`);
@@ -1282,8 +1481,11 @@ async function measureStorageSerialization(
 						kind === 'url' ? `ws://127.0.0.1:${port}` : `frame-${trialIdx}-${step}.local`;
 					input.dispatchEvent(new Event('input', { bubbles: true }));
 				}
+				const win = window as BenchWindow;
+				const duringTyping = (win.__regmonBench?.storageWrites ?? []).slice();
 				input.dispatchEvent(new Event('change', { bubbles: true }));
 				input.dispatchEvent(new Event('blur', { bubbles: true }));
+				return duringTyping;
 			},
 			{
 				selector: targetInput.selector,
@@ -1300,6 +1502,9 @@ async function measureStorageSerialization(
 		});
 
 		if (trial < warmupTrials) continue;
+		const typingBytes = typingWrites.reduce((sum, entry) => sum + entry.bytes, 0);
+		typingWriteCounts.push(typingWrites.length);
+		typingBytesList.push(typingBytes);
 		const totalBytes = writes.reduce((sum, entry) => sum + entry.bytes, 0);
 		writeCounts.push(writes.length);
 		totalBytesList.push(totalBytes);
@@ -1317,6 +1522,8 @@ async function measureStorageSerialization(
 		rdlBytes: rdlSource.length,
 		rdlConfirmedLoaded,
 		inputLabel: targetInput.label,
+		typingWriteCountPerTrial: summarize(typingWriteCounts),
+		typingBytesPerTrial: summarize(typingBytesList),
 		writeCountPerTrial: summarize(writeCounts),
 		totalBytesPerTrial: summarize(totalBytesList),
 		bytesPerEdit: summarize(bytesPerEditList),
@@ -1354,7 +1561,21 @@ export async function runBrowserBenchmarks(
 		rdlSource,
 		pageErrors
 	);
-	const p7RawLog = await measureRawLogPerformance(browser, site.url, mockWs, pageErrors);
+	const p5Unrelated = await measureUnrelatedLiveUpdates(
+		browser,
+		site.url,
+		mockWs,
+		rdlSource,
+		pageErrors
+	);
+	const p7RawLog = await measureRawLogPerformance(browser, site.url, mockWs, pageErrors, false);
+	const p7RawLogIsolated = await measureRawLogPerformance(
+		browser,
+		site.url,
+		mockWs,
+		pageErrors,
+		true
+	);
 	const p9Sparse = await measureSparseGridMutations(browser, site.url, mockWs, pageErrors);
 	const pStorage = await measureStorageSerialization(browser, site.url, rdlSource, pageErrors);
 
@@ -1370,7 +1591,9 @@ export async function runBrowserBenchmarks(
 		u2_u3_geometry: geometry,
 		u6_to_u10_efficiency: efficiency,
 		p4_selection_latency: p4Selection,
+		p5_unrelated_updates: p5Unrelated,
 		p7_raw_log: p7RawLog,
+		p7_raw_log_isolated: p7RawLogIsolated,
 		p9_sparse_grid_mutations: p9Sparse,
 		p_storage_serialization: pStorage
 	};

@@ -26,6 +26,7 @@ export interface OgpFrame {
 
 export interface MockOgpPeerMetrics {
 	readonly connections: number;
+	readonly totalConnections: number;
 	readonly commands: number;
 	readonly frames: number;
 	readonly serviceMs: NumericSummary;
@@ -94,6 +95,7 @@ function writeFullBuffer(socket: Bun.Socket<PeerSocketData>, payload: Buffer): v
 
 export function startMockOgpPeer(baseBytes: Uint8Array): MockOgpPeerHandle {
 	let connections = 0;
+	let totalConnections = 0;
 	let commands = 0;
 	let frames = 0;
 	let sequence = 0;
@@ -141,6 +143,7 @@ export function startMockOgpPeer(baseBytes: Uint8Array): MockOgpPeerHandle {
 		socket: {
 			open(socket) {
 				connections += 1;
+				totalConnections += 1;
 				socket.data = { buffer: Buffer.alloc(0) };
 				socket.setNoDelay(true);
 			},
@@ -159,6 +162,7 @@ export function startMockOgpPeer(baseBytes: Uint8Array): MockOgpPeerHandle {
 		},
 		metrics: () => ({
 			connections,
+			totalConnections,
 			commands,
 			frames,
 			serviceMs:

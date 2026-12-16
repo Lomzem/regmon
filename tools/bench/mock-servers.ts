@@ -1,9 +1,9 @@
 import { existsSync } from 'node:fs';
 import { extname, join, normalize } from 'node:path';
 import { Effect, Either } from 'effect';
-import { formatFpgaraDump, mutateSingleByte } from './stats';
+import { bytesToHex, formatFpgaraDump, mutateSingleByte } from './stats';
 
-export type MockBridgePayloadMode = 'baseline' | 'raw-log' | 'sparse';
+export type MockBridgePayloadMode = 'baseline' | 'raw-log' | 'sparse' | 'unrelated';
 
 export interface StaticSiteHandle {
 	readonly url: string;
@@ -99,6 +99,17 @@ export function startMockWsBridge(baseBytes: Uint8Array, wireVersion: 1 | 2): Mo
 			rawSeq += 1;
 			return mutateSingleByte(baseBytes, 0, rawSeq);
 		}
+		if (mode === 'unrelated') {
+			const address = 0x10 + (sparseIndex % 100);
+			sparseIndex += 1;
+			sparseBytes = mutateSingleByte(sparseBytes, address, 1);
+			lastSparseMutation = {
+				address,
+				value: sparseBytes[address],
+				sequence: sparseIndex
+			};
+			return sparseBytes.slice();
+		}
 		const address = sparseIndex & 0xff;
 		sparseIndex += 1;
 		sparseBytes = mutateSingleByte(sparseBytes, address, 1);
@@ -122,7 +133,7 @@ export function startMockWsBridge(baseBytes: Uint8Array, wireVersion: 1 | 2): Mo
 		const text = formatFpgaraDump(bytes);
 		requestCount += 1;
 		if (wireVersion === 2) {
-			ws.send(JSON.stringify({ v: 2, type: 'snapshot', id, bytes: Array.from(bytes), raw: text }));
+			ws.send(JSON.stringify({ v: 2, type: 'snapshot', id, bytes: bytesToHex(bytes), raw: text }));
 			notifyWaiters();
 			return;
 		}

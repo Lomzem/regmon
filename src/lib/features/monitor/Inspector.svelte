@@ -86,7 +86,7 @@
 
 <aside
 	data-testid="register-inspector"
-	class="flex w-full flex-col gap-3 rounded-md border border-border bg-card p-3 xl:sticky xl:top-14 xl:w-96 xl:shrink-0"
+	class="flex w-full flex-col gap-3 rounded-md border border-border bg-card p-3 contain-layout contain-style xl:sticky xl:top-14 xl:w-96 xl:shrink-0"
 >
 	<div class="flex items-center justify-between gap-2">
 		<div class="flex min-w-0 items-center gap-2">
@@ -126,7 +126,7 @@
 				type="button"
 				aria-label="Copy Hex"
 				disabled={decoded.hex === null}
-				class="flex flex-col items-start rounded-sm border border-border bg-background px-2 py-1.5 text-left hover:bg-muted disabled:opacity-60"
+				class="flex h-12 flex-col items-start justify-center rounded-sm border border-border bg-background px-2 py-1 text-left contain-strict hover:bg-muted disabled:opacity-60"
 				onclick={() => decoded.hex && triggerCopy('hex', decoded.hex)}
 			>
 				<span class="flex w-full items-center justify-between text-xs text-muted-foreground">
@@ -146,7 +146,7 @@
 				type="button"
 				aria-label="Copy Dec"
 				disabled={decoded.dec === null}
-				class="flex flex-col items-start rounded-sm border border-border bg-background px-2 py-1.5 text-left hover:bg-muted disabled:opacity-60"
+				class="flex h-12 flex-col items-start justify-center rounded-sm border border-border bg-background px-2 py-1 text-left contain-strict hover:bg-muted disabled:opacity-60"
 				onclick={() => decoded.dec !== null && triggerCopy('dec', String(decoded.dec))}
 			>
 				<span class="flex w-full items-center justify-between text-xs text-muted-foreground">
@@ -166,7 +166,7 @@
 				type="button"
 				aria-label="Copy Bin"
 				disabled={formattedBin === null}
-				class="flex flex-col items-start rounded-sm border border-border bg-background px-2 py-1.5 text-left hover:bg-muted disabled:opacity-60"
+				class="flex h-12 flex-col items-start justify-center rounded-sm border border-border bg-background px-2 py-1 text-left contain-strict hover:bg-muted disabled:opacity-60"
 				onclick={() => formattedBin && triggerCopy('bin', formattedBin)}
 			>
 				<span class="flex w-full items-center justify-between text-xs text-muted-foreground">
@@ -184,7 +184,7 @@
 		</div>
 
 		{#if hasDiff && decoded.previousByte !== null && decoded.byte !== null}
-			<div class="flex items-center justify-end">
+			<div class="flex h-5 items-center justify-end contain-strict">
 				<Badge variant="warning" class="font-mono tabular-nums">
 					0x{formatHexByte(decoded.previousByte)} → 0x{formatHexByte(decoded.byte)}
 				</Badge>
@@ -202,7 +202,7 @@
 						aria-label={`Bit ${owner.bit}`}
 						title={owner.fieldName ?? undefined}
 						class={cn(
-							'flex flex-col items-center rounded-sm border px-1 py-1 font-mono tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-ring',
+							'flex h-11 flex-col items-center justify-center rounded-sm border px-1 py-1 font-mono tabular-nums contain-strict outline-none focus-visible:ring-2 focus-visible:ring-ring',
 							bitHighlighted(owner)
 								? 'border-primary bg-primary/15 text-foreground ring-1 ring-primary'
 								: bitChanged(owner.bit)

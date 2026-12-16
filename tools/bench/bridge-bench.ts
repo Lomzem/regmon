@@ -2,7 +2,13 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { Effect, Either } from 'effect';
 import { resolveOgregBinary, startMockOgpPeer, type MockOgpPeerMetrics } from './ogp';
-import { checksumBytes, parseFpgaraText, summarize, type NumericSummary } from './stats';
+import {
+	checksumBytes,
+	hexToBytes,
+	parseFpgaraText,
+	summarize,
+	type NumericSummary
+} from './stats';
 
 export interface BridgeTimeoutBenchResult {
 	readonly timeout: string;
@@ -34,7 +40,7 @@ interface ParsedSnapshotEvent {
 	readonly type: 'ready' | 'chunk' | 'done' | 'snapshot' | 'error';
 	readonly id?: string;
 	readonly text?: string;
-	readonly bytes?: readonly number[];
+	readonly bytes?: Uint8Array;
 	readonly message?: string;
 	readonly protocolVersion: 1 | 2;
 }
@@ -64,6 +70,17 @@ function readErrorMessage(record: Record<string, unknown>): string {
 	return 'Unknown bridge error';
 }
 
+function parseSnapshotBytes(value: unknown): Uint8Array | undefined {
+	if (typeof value === 'string') {
+		return hexToBytes(value) ?? undefined;
+	}
+	if (Array.isArray(value)) {
+		const nums = value.filter((item): item is number => typeof item === 'number');
+		return new Uint8Array(nums);
+	}
+	return undefined;
+}
+
 function decodeBridgeFrame(raw: string): ParsedSnapshotEvent {
 	const record = parseJsonRecord(raw);
 	const protocolVersion: 1 | 2 = record.v === 2 ? 2 : 1;
@@ -79,9 +96,7 @@ function decodeBridgeFrame(raw: string): ParsedSnapshotEvent {
 	}
 	const id = typeof record.id === 'string' ? record.id : undefined;
 	const text = typeof record.text === 'string' ? record.text : undefined;
-	const bytes = Array.isArray(record.bytes)
-		? record.bytes.filter((item): item is number => typeof item === 'number')
-		: undefined;
+	const bytes = parseSnapshotBytes(record.bytes);
 	const message = type === 'error' ? readErrorMessage(record) : undefined;
 	return { type, id, text, bytes, message, protocolVersion };
 }
@@ -122,6 +137,13 @@ async function readReadyUrl(
 	throw new Error(`Bridge exited before READY. stdout=${buffer} stderr=${errText}`);
 }
 
+function formatTimeoutArg(timeout: string, isLegacyOgreg: boolean): string {
+	if (isLegacyOgreg) return timeout;
+	if (timeout.endsWith('ms')) return timeout.slice(0, -2);
+	if (timeout.endsWith('s')) return String(Number.parseInt(timeout.slice(0, -1), 10) * 1000);
+	return timeout;
+}
+
 async function spawnBridgeProcess(
 	scriptPath: string,
 	isLegacyOgreg: boolean,
@@ -141,7 +163,7 @@ async function spawnBridgeProcess(
 		'--listen-port',
 		'0',
 		'--timeout',
-		timeout
+		formatTimeoutArg(timeout, isLegacyOgreg)
 	];
 	if (isLegacyOgreg && ogregBin) {
 		args.push('--ogreg-bin', ogregBin, '--deadline-ms', '10000');
@@ -231,7 +253,7 @@ function requestSingleSnapshot(
 			}
 			if (frame.type === 'snapshot' && frame.id === id) {
 				const finished = performance.now();
-				const bytes = new Uint8Array(frame.bytes ?? []);
+				const bytes = frame.bytes ?? new Uint8Array(0);
 				if (bytes.length !== 256) {
 					cleanup();
 					reject(new Error(`Expected 256 snapshot bytes, got ${bytes.length}`));
@@ -349,14 +371,15 @@ export async function runBridgeBenchmarks(
 	const resolvedOgreg = isLegacyOgreg ? resolveOgregBinary(rootDir, explicitOgregBin) : null;
 	const ogregBin = resolvedOgreg?.path ?? null;
 
+	const warmupRuns = isLegacyOgreg ? 1 : 25;
 	const timeout2s = await runBridgeTimeoutMode(
 		scriptPath,
 		isLegacyOgreg,
 		ogregBin,
 		baseBytes,
 		'2s',
-		1,
-		7
+		warmupRuns,
+		isLegacyOgreg ? 7 : 101
 	);
 	const timeout100ms = await runBridgeTimeoutMode(
 		scriptPath,
@@ -364,8 +387,8 @@ export async function runBridgeBenchmarks(
 		ogregBin,
 		baseBytes,
 		'100ms',
-		1,
-		11
+		warmupRuns,
+		isLegacyOgreg ? 11 : 101
 	);
 
 	return {

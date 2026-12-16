@@ -38,7 +38,7 @@
 
 	function cellClass(selected: boolean, changed: boolean, mapped: boolean, live: boolean): string {
 		let classes =
-			'relative flex h-8 w-full items-center justify-center rounded-sm border font-mono text-xs tabular-nums outline-none select-none focus-visible:ring-2 focus-visible:ring-ring';
+			'relative flex h-8 w-full contain-strict items-center justify-center rounded-sm border font-mono text-xs tabular-nums outline-none select-none focus-visible:ring-2 focus-visible:ring-ring';
 		if (selected) {
 			classes += ' border-primary bg-primary/15 font-semibold text-foreground ring-1 ring-primary';
 		} else if (changed) {
@@ -103,11 +103,11 @@
 	tabindex={-1}
 	aria-label="Registers"
 	data-testid="register-grid"
-	class="overflow-x-auto rounded-md border border-border bg-card p-2 outline-none"
+	class="overflow-x-auto rounded-md border border-border bg-card p-2 contain-layout contain-style outline-none"
 	onkeydown={handleGridKeydown}
 >
-	<div class="grid grid-cols-registers gap-1">
-		<div role="row" class="contents">
+	<div class="flex min-w-fit flex-col gap-1">
+		<div role="row" class="grid h-5 grid-cols-registers gap-1">
 			<div role="columnheader" class="h-5"></div>
 			{#each COLS as col (col)}
 				<div
@@ -120,7 +120,7 @@
 		</div>
 
 		{#each ROWS as row (row)}
-			<div role="row" class="contents">
+			<div role="row" class="grid h-8 grid-cols-registers gap-1 contain-strict">
 				<div
 					role="rowheader"
 					class="flex h-8 items-center justify-end pr-1 font-mono text-xs text-muted-foreground tabular-nums select-none"
@@ -135,11 +135,11 @@
 						role="gridcell"
 						data-register-address={addr}
 						aria-label={`Register 0x${HEX_256[addr]}`}
-						aria-selected={model.selectedAddress === addr}
-						tabindex={model.selectedAddress === addr ? 0 : -1}
+						aria-selected={model.isSelected(addr)}
+						tabindex={model.isSelected(addr) ? 0 : -1}
 						title={model.registerMap.catalog.byAddress[addr]?.name}
 						class={cellClass(
-							model.selectedAddress === addr,
+							model.isSelected(addr),
 							model.session.frame.changed[addr],
 							model.registerMap.catalog.byAddress[addr] !== null,
 							model.session.frame.values[addr] >= 0

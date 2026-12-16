@@ -22,7 +22,7 @@
 		"test:server": "vitest --run --project server",
 		"test:client": "vitest --run --project client",
 		"test": "vitest --run",
-		"ci:fast": "bun run format:check && bun run lint && bun run check:repo && bun run test:server",
+		"ci:fast": "bun tools/ci-fast.ts",
 		"ci:thorough": "bun run ci:fast && bun run check && bun run test:client && BASE_PATH=/regmon bun run build && bun run smoke:bridge"
 	},
 	"dependencies": {
