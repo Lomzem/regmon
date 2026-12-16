@@ -561,6 +561,65 @@ describe('zero layout shift contract', () => {
 			.toHaveTextContent('Long Enum Configuration');
 		await check('select long-enum register 0x03');
 
+		// 5b. Live RDL field diff transitions on 0x03 (long enum + 1-bit scalar: unchanged -> changed -> both changed -> cleared)
+		const fieldDiffA = refreshBytes.slice();
+		fieldDiffA[0x03] = 0x00;
+		api.emitSnapshot(fieldDiffA);
+		await expect
+			.element(page.getByTestId('inspector-fields'))
+			.toHaveTextContent('NORMAL_OPERATION_STANDARD_CLOCK_MODE');
+		await check('RDL field baseline snapshot on 0x03');
+
+		const opModeRow = document.querySelector('[data-field-name="OP_MODE"]');
+		const readyRow = document.querySelector('[data-field-name="READY"]');
+		const opModeBaselineRect = readRect(opModeRow);
+		const readyBaselineRect = readRect(readyRow);
+		expect(opModeBaselineRect).not.toBeNull();
+		expect(readyBaselineRect).not.toBeNull();
+
+		await sleep(550);
+		const fieldDiffB = fieldDiffA.slice();
+		fieldDiffB[0x03] = 0x01;
+		api.emitSnapshot(fieldDiffB);
+		await expect
+			.poll(() =>
+				document.querySelector('[data-field-name="OP_MODE"]')?.getAttribute('data-field-changed')
+			)
+			.toBe('true');
+		await check('RDL field long-enum diff visible');
+		expect(maxRectDelta(opModeBaselineRect!, readRect(opModeRow)!)).toBeLessThanOrEqual(
+			MAX_DRIFT_PX
+		);
+		expect(maxRectDelta(readyBaselineRect!, readRect(readyRow)!)).toBeLessThanOrEqual(MAX_DRIFT_PX);
+
+		const fieldDiffC = fieldDiffB.slice();
+		fieldDiffC[0x03] = 0x82;
+		api.emitSnapshot(fieldDiffC);
+		await expect
+			.poll(() =>
+				document.querySelector('[data-field-name="READY"]')?.getAttribute('data-field-changed')
+			)
+			.toBe('true');
+		await check('RDL field long-enum + scalar diff visible');
+		expect(maxRectDelta(opModeBaselineRect!, readRect(opModeRow)!)).toBeLessThanOrEqual(
+			MAX_DRIFT_PX
+		);
+		expect(maxRectDelta(readyBaselineRect!, readRect(readyRow)!)).toBeLessThanOrEqual(MAX_DRIFT_PX);
+
+		const fieldDiffD = fieldDiffC.slice();
+		fieldDiffD[0x03] = 0x02; // READY flips 1 -> 0 while OP_MODE stays 2 (long-enum diff hides)
+		api.emitSnapshot(fieldDiffD);
+		await expect
+			.poll(() =>
+				document.querySelector('[data-field-name="OP_MODE"]')?.getAttribute('data-field-changed')
+			)
+			.toBe('false');
+		await check('RDL field long-enum diff hidden while scalar changes');
+		expect(maxRectDelta(opModeBaselineRect!, readRect(opModeRow)!)).toBeLessThanOrEqual(
+			MAX_DRIFT_PX
+		);
+		expect(maxRectDelta(readyBaselineRect!, readRect(readyRow)!)).toBeLessThanOrEqual(MAX_DRIFT_PX);
+
 		await userEvent.keyboard('{ArrowDown}');
 		await expect.element(page.getByTestId('register-inspector')).toHaveTextContent('0x13');
 		await check('ArrowDown navigation');

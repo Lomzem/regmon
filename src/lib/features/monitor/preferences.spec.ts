@@ -306,9 +306,29 @@ describe('monitor preferences', () => {
 		} satisfies Storage;
 
 		const safe = loadMonitorPreferences(throwingStorage);
+		expect(safe.settings.transportMode).toBe('network');
 		expect(safe.rdl).toBeNull();
 		const writer = createPreferencesWriter(throwingStorage, 10);
 		expect(() => writer.saveSettingsNow(safe.settings)).not.toThrow();
 		expect(() => writer.saveRdl(null)).not.toThrow();
+	});
+
+	it('defaults transportMode to network on empty storage and legacy migrations without an explicit mode', () => {
+		expect(loadMonitorPreferences(null).settings.transportMode).toBe('network');
+		expect(loadMonitorPreferences(new MemoryStorage()).settings.transportMode).toBe('network');
+
+		const legacyV2 = new MemoryStorage();
+		legacyV2.setItem(
+			LEGACY_V2_SETTINGS_KEY,
+			JSON.stringify({ intervalMs: 250, host: '10.0.0.4', slot: '2' })
+		);
+		expect(loadMonitorPreferences(legacyV2).settings.transportMode).toBe('network');
+
+		const legacyV1 = new MemoryStorage();
+		legacyV1.setItem(
+			LEGACY_STORAGE_KEY,
+			JSON.stringify({ intervalMs: 250, host: '10.0.0.4', slot: 2 })
+		);
+		expect(loadMonitorPreferences(legacyV1).settings.transportMode).toBe('network');
 	});
 });

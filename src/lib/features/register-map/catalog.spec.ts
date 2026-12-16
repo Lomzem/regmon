@@ -172,19 +172,92 @@ describe('decodeRegister', () => {
 
 	it('decodes hex/dec/bin/bits, clips byte, resolves enums, and flags XOR field changes', () => {
 		const catalog = buildFixtureCatalog();
-		const decoded = decodeRegister(catalog, 0x2a, 0x100 | 0b1000_1001, 0b1000_0101);
+		const decoded = decodeRegister(catalog, 0x2a, 0x100 | 0b1000_1001, 0b1000_0100);
 
 		expect(decoded.byte).toBe(0x89);
 		expect(decoded.hex).toBe('0x89');
 		expect(decoded.dec).toBe(0x89);
 		expect(decoded.bin).toBe('10001001');
 		expect(decoded.bits).toEqual([true, false, false, false, true, false, false, true]);
-		expect(decoded.changedBits).toBe(0x0c);
-		expect(decoded.fields.map((f) => [f.field.name, f.value, f.enumName, f.changed])).toEqual([
-			['LOCK', 1, null, false],
-			['MODE', 2, 'BYPASS', true],
-			['ENABLE', 1, null, false]
+		expect(decoded.changedBits).toBe(0x0d);
+		expect(decoded.fields).toMatchObject([
+			{
+				field: { name: 'LOCK' },
+				value: 1,
+				hexValue: '1',
+				enumName: null,
+				displayValue: '1',
+				previousValue: 1,
+				previousHexValue: '1',
+				previousEnumName: null,
+				previousDisplayValue: '1',
+				changed: false
+			},
+			{
+				field: { name: 'MODE' },
+				value: 2,
+				hexValue: '0x2',
+				enumName: 'BYPASS',
+				displayValue: 'BYPASS',
+				previousValue: 1,
+				previousHexValue: '0x1',
+				previousEnumName: 'ACTIVE',
+				previousDisplayValue: 'ACTIVE',
+				changed: true
+			},
+			{
+				field: { name: 'ENABLE' },
+				value: 1,
+				hexValue: '1',
+				enumName: null,
+				displayValue: '1',
+				previousValue: 0,
+				previousHexValue: '0',
+				previousEnumName: null,
+				previousDisplayValue: '0',
+				changed: true
+			}
 		]);
+
+		const unmappedEnumTransition = decodeRegister(catalog, 0x2a, 0b0000_0100, 0b0000_1100);
+		expect(unmappedEnumTransition.fields[1]).toMatchObject({
+			value: 1,
+			enumName: 'ACTIVE',
+			displayValue: 'ACTIVE',
+			previousValue: 3,
+			previousHexValue: '0x3',
+			previousEnumName: null,
+			previousDisplayValue: '0x3',
+			changed: true
+		});
+
+		const multiBitScalarDiff = decodeRegister(catalog, 0x10, 0x1a, 0x05);
+		expect(multiBitScalarDiff.fields[0]).toMatchObject({
+			field: { name: 'GAIN' },
+			value: 0x1a,
+			hexValue: '0x1A',
+			displayValue: '0x1A',
+			previousValue: 0x05,
+			previousHexValue: '0x05',
+			previousDisplayValue: '0x05',
+			changed: true
+		});
+
+		const firstSnapshot = decodeRegister(catalog, 0x2a, 0b1000_0100, null);
+		expect(firstSnapshot.fields[1]).toMatchObject({
+			value: 1,
+			displayValue: 'ACTIVE',
+			previousValue: null,
+			previousHexValue: null,
+			previousEnumName: null,
+			previousDisplayValue: null,
+			changed: false
+		});
+
+		const noCurrentByte = decodeRegister(catalog, 0x2a, null, 0b1000_0100);
+		expect(noCurrentByte.fields.every((field) => field.displayValue === null)).toBe(true);
+		expect(noCurrentByte.fields.every((field) => field.previousDisplayValue === null)).toBe(true);
+		expect(noCurrentByte.fields.every((field) => !field.changed)).toBe(true);
 
 		const unmapped = decodeRegister(catalog, 0x01, 0x05, null);
 		expect(unmapped.register).toBeNull();

@@ -923,6 +923,26 @@ describe('DeviceSession serial 1-click connect', () => {
 		expect(session.status).toEqual({ kind: 'idle' });
 	});
 
+	it('defaults a fresh session to network transport even when Web Serial is available', () => {
+		const serial = {
+			getPorts: async () => [],
+			requestPort: async () => Promise.reject(new DOMException('cancelled', 'AbortError')),
+			addEventListener: () => undefined,
+			removeEventListener: () => undefined
+		} as unknown as Serial;
+
+		const fresh = createDeviceSession({ serial });
+		fresh.initBrowser();
+		activeSessions.push(fresh);
+		expect(fresh.serialSupported).toBe(true);
+		expect(fresh.mode).toBe('network');
+
+		const withSavedDefault = createDeviceSession({ serial });
+		withSavedDefault.initBrowser({ host: '10.0.0.5', port: '5253', slot: '1' });
+		activeSessions.push(withSavedDefault);
+		expect(withSavedDefault.mode).toBe('network');
+	});
+
 	it('discards delayed tail row from a timed-out serial response so it never splices into retry', async () => {
 		const encoder = new TextEncoder();
 		let controller!: ReadableStreamDefaultController<Uint8Array>;

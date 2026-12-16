@@ -3,7 +3,12 @@
 	import Copy from '@lucide/svelte/icons/copy';
 	import Star from '@lucide/svelte/icons/star';
 	import { formatHexByte } from '$lib/contracts/register-values';
-	import { decodeRegister, type BitOwner, type FieldDefinition } from '$lib/features/register-map';
+	import {
+		decodeRegister,
+		formatFieldValue,
+		type BitOwner,
+		type FieldDefinition
+	} from '$lib/features/register-map';
 	import { Badge } from '$lib/components/ui/badge';
 	import { buttonVariants } from '$lib/components/ui/button';
 	import { cn } from '$lib/utils';
@@ -67,12 +72,6 @@
 		return field.highBit === field.lowBit
 			? `[${field.lowBit}]`
 			: `[${field.highBit}:${field.lowBit}]`;
-	}
-
-	function formatFieldValue(value: number, width: number): string {
-		if (width === 1) return String(value);
-		const digits = Math.max(1, Math.ceil(width / 4));
-		return `0x${value.toString(16).toUpperCase().padStart(digits, '0')}`;
 	}
 
 	function bitChanged(bit: number): boolean {
@@ -254,44 +253,66 @@
 				</div>
 			{:else}
 				{#each decoded.fields as entry, index (entry.field.name)}
-					{@const formattedValue =
-						entry.value !== null ? formatFieldValue(entry.value, entry.field.width) : '--'}
+					{@const fieldLabel = entry.field.displayName ?? entry.field.name}
 					{@const copyKey = `field-${index}`}
+					{@const diffTooltip =
+						entry.changed && entry.previousDisplayValue !== null && entry.displayValue !== null
+							? `${entry.previousDisplayValue} → ${entry.displayValue}`
+							: undefined}
 					<div
 						role="row"
 						tabindex={-1}
+						data-field-name={entry.field.name}
+						data-field-changed={entry.changed ? 'true' : 'false'}
 						class={cn(
-							'grid regmon-field-row items-center gap-1.5 px-2 py-1.5 text-xs',
-							model.highlightedFieldIndex === index && 'bg-primary/10',
-							entry.changed && 'bg-warning/15'
+							'grid h-8 regmon-field-row items-center gap-1.5 px-2 text-xs',
+							model.highlightedFieldIndex === index
+								? 'bg-primary/10'
+								: entry.changed
+									? 'bg-warning/15'
+									: undefined
 						)}
 						onmouseenter={() => model.setHighlightedField(index)}
 						onmouseleave={() => model.setHighlightedField(null)}
 						onfocusin={() => model.setHighlightedField(index)}
 						onfocusout={() => model.setHighlightedField(null)}
 					>
-						<span class="truncate font-medium text-foreground">
-							{entry.field.displayName ?? entry.field.name}
-						</span>
-						<span class="text-right font-mono text-muted-foreground tabular-nums">
+						<span class="truncate font-mono text-muted-foreground tabular-nums">
 							{formatBitRange(entry.field)}
 						</span>
-						<span class="truncate text-right font-mono text-foreground tabular-nums">
-							{entry.enumName ?? formattedValue}
+						<span class="truncate font-medium text-foreground" title={fieldLabel}>
+							{fieldLabel}
+						</span>
+						<span
+							data-testid="field-prev"
+							aria-hidden={!entry.changed}
+							title={diffTooltip}
+							class={cn(
+								'block h-4 w-full truncate text-right font-mono leading-4 text-muted-foreground tabular-nums transition-opacity contain-strict',
+								entry.changed ? 'opacity-100' : 'pointer-events-none opacity-0 select-none'
+							)}
+						>
+							{entry.changed && entry.previousDisplayValue !== null
+								? `${entry.previousDisplayValue} →`
+								: ''}
 						</span>
 						<button
 							type="button"
-							aria-label={`Copy ${entry.field.name}`}
-							disabled={entry.value === null}
-							class="flex size-6 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-40"
+							data-testid="field-value"
+							disabled={entry.displayValue === null}
+							title={diffTooltip ?? entry.displayValue ?? undefined}
+							class={cn(
+								'block h-4 w-full truncate text-right font-mono leading-4 tabular-nums contain-strict outline-none focus-visible:underline enabled:cursor-pointer enabled:hover:underline disabled:cursor-default',
+								entry.changed
+									? 'font-semibold text-primary'
+									: entry.displayValue === null
+										? 'text-muted-foreground'
+										: 'text-foreground'
+							)}
 							onclick={() =>
-								entry.value !== null && triggerCopy(copyKey, entry.enumName ?? formattedValue)}
+								entry.displayValue !== null && triggerCopy(copyKey, entry.displayValue)}
 						>
-							{#if copiedTarget === copyKey && copyStatus === 'copied'}
-								<Check class="size-3 text-primary" />
-							{:else}
-								<Copy class="size-3" />
-							{/if}
+							{copyFeedback(copyKey, entry.displayValue ?? '--')}
 						</button>
 					</div>
 				{/each}

@@ -49,12 +49,24 @@ function decodeBits(byte: number): readonly boolean[] {
 	];
 }
 
+export function formatFieldValue(value: number, width: number): string {
+	if (width === 1) return String(value);
+	const digits = Math.max(1, Math.ceil(width / 4));
+	return `0x${value.toString(16).toUpperCase().padStart(digits, '0')}`;
+}
+
 function decodeFieldsWithoutByte(register: RegisterDefinition | null): readonly DecodedField[] {
 	if (!register) return [];
 	return register.fields.map((field) => ({
 		field,
 		value: null,
+		hexValue: null,
 		enumName: null,
+		displayValue: null,
+		previousValue: null,
+		previousHexValue: null,
+		previousEnumName: null,
+		previousDisplayValue: null,
 		changed: false
 	}));
 }
@@ -63,14 +75,37 @@ function decodeFieldsWithByte(
 	catalog: RegisterCatalog,
 	register: RegisterDefinition | null,
 	byte: number,
-	changedBits: number
+	previousByte: number | null
 ): readonly DecodedField[] {
 	if (!register) return [];
 	return register.fields.map((field) => {
+		const enumLookup = catalog.enumLookupByField.get(field);
 		const value = (byte & field.mask) >>> field.lowBit;
-		const enumName = catalog.enumLookupByField.get(field)?.get(value) ?? null;
-		const changed = (changedBits & field.mask) !== 0;
-		return { field, value, enumName, changed };
+		const hexValue = formatFieldValue(value, field.width);
+		const enumName = enumLookup?.get(value) ?? null;
+		const displayValue = enumName ?? hexValue;
+
+		const previousValue =
+			previousByte === null ? null : (previousByte & field.mask) >>> field.lowBit;
+		const previousHexValue =
+			previousValue === null ? null : formatFieldValue(previousValue, field.width);
+		const previousEnumName =
+			previousValue === null ? null : (enumLookup?.get(previousValue) ?? null);
+		const previousDisplayValue = previousEnumName ?? previousHexValue;
+		const changed = previousValue !== null && previousValue !== value;
+
+		return {
+			field,
+			value,
+			hexValue,
+			enumName,
+			displayValue,
+			previousValue,
+			previousHexValue,
+			previousEnumName,
+			previousDisplayValue,
+			changed
+		};
 	});
 }
 
@@ -118,6 +153,6 @@ export function decodeRegister(
 		bits: decodeBits(normalizedByte),
 		changedBits,
 		bitOwners,
-		fields: decodeFieldsWithByte(catalog, register, normalizedByte, changedBits)
+		fields: decodeFieldsWithByte(catalog, register, normalizedByte, normalizedPrevious)
 	};
 }

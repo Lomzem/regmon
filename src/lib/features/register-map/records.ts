@@ -49,7 +49,13 @@ export type SearchHit = {
 export type DecodedField = {
 	readonly field: FieldDefinition;
 	readonly value: number | null;
+	readonly hexValue: string | null;
 	readonly enumName: string | null;
+	readonly displayValue: string | null;
+	readonly previousValue: number | null;
+	readonly previousHexValue: string | null;
+	readonly previousEnumName: string | null;
+	readonly previousDisplayValue: string | null;
 	readonly changed: boolean;
 };
 

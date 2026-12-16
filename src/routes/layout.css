@@ -226,7 +226,7 @@
 }
 
 @utility regmon-field-row {
-	grid-template-columns: minmax(0, 1fr) 3.25rem 5.5rem 1.5rem;
+	grid-template-columns: 3rem minmax(0, 1fr) 4.5rem 4.75rem;
 }
 
 @utility regmon-watch-row {

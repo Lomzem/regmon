@@ -19,7 +19,7 @@ const DEFAULT_PORT_STRING = String(DEFAULT_OGP_PORT);
 const DEFAULT_SLOT_STRING = '1';
 
 export interface MonitorSettings {
-	readonly transportMode?: TransportMode;
+	readonly transportMode: TransportMode;
 	readonly intervalMs: PollIntervalMs;
 	readonly host: string;
 	readonly port: string;
@@ -41,6 +41,7 @@ export interface PreferencesWriter {
 }
 
 const DEFAULT_SETTINGS: MonitorSettings = {
+	transportMode: 'network',
 	intervalMs: DEFAULT_POLL_INTERVAL_MS,
 	host: '',
 	port: DEFAULT_PORT_STRING,
@@ -77,10 +78,9 @@ function parseJsonRecord(raw: string | null): Record<string, unknown> | null {
 	return value as Record<string, unknown>;
 }
 
-function parseMode(value: unknown): TransportMode | undefined {
-	if (value === 'network' || value === 'serial') return value;
-	if (value === 'bridge') return 'network';
-	return undefined;
+function parseMode(value: unknown): TransportMode {
+	if (value === 'serial') return 'serial';
+	return 'network';
 }
 
 function parseInterval(value: unknown): PollIntervalMs {
@@ -115,9 +115,8 @@ function parseAddressList(value: unknown): readonly number[] {
 }
 
 function decodeSettings(record: Record<string, unknown>): MonitorSettings {
-	const transportMode = parseMode(record.transportMode ?? record.mode);
 	return {
-		...(transportMode ? { transportMode } : {}),
+		transportMode: parseMode(record.transportMode ?? record.mode),
 		intervalMs: parseInterval(record.intervalMs),
 		host: parseStringField(record.host ?? record.bridgeHost),
 		port: parseIntOrStringField(record.port, DEFAULT_PORT_STRING),
@@ -146,7 +145,7 @@ function decodeLegacyV1(record: Record<string, unknown>): LoadedPreferences {
 
 function serializeSettings(settings: MonitorSettings): string {
 	return JSON.stringify({
-		...(settings.transportMode ? { transportMode: settings.transportMode } : {}),
+		transportMode: settings.transportMode,
 		intervalMs: settings.intervalMs,
 		host: settings.host,
 		port: settings.port.trim() || DEFAULT_PORT_STRING,

@@ -26,6 +26,7 @@ function buildHexDump(bytes: Uint8Array): string {
 interface FakeApiController {
 	readonly streamUrls: string[];
 	readonly emitSnapshot: (base: number, includeRaw?: boolean) => void;
+	readonly emitSnapshotBytes: (bytes: Uint8Array, includeRaw?: boolean) => void;
 	readonly emitError: (code: 'incomplete' | 'unreachable', detail?: string) => void;
 	readonly closeStream: () => void;
 }
@@ -71,19 +72,23 @@ function installFakeDeviceApi(): FakeApiController {
 		activeController?.enqueue(encoder.encode(encodeSseEvent(event)));
 	};
 
+	const emitBytes = (bytes: Uint8Array, includeRaw = false): void => {
+		seq += 1;
+		push({
+			type: 'snapshot',
+			seq,
+			capturedAt: Date.now(),
+			data: encodeSnapshotBase64(bytes),
+			...(includeRaw ? { raw: buildHexDump(bytes) } : {})
+		});
+	};
+
 	return {
 		streamUrls,
 		emitSnapshot: (base: number, includeRaw = false) => {
-			seq += 1;
-			const bytes = buildSnapshotBytes(base);
-			push({
-				type: 'snapshot',
-				seq,
-				capturedAt: Date.now(),
-				data: encodeSnapshotBase64(bytes),
-				...(includeRaw ? { raw: buildHexDump(bytes) } : {})
-			});
+			emitBytes(buildSnapshotBytes(base), includeRaw);
 		},
+		emitSnapshotBytes: emitBytes,
 		emitError: (code: 'incomplete' | 'unreachable', detail?: string) => {
 			push({
 				type: 'error',
@@ -241,5 +246,130 @@ describe('Regmon page', () => {
 			.toBe('6');
 		await expect.element(inspector).toHaveTextContent('0x06');
 		await expect.element(page.getByRole('tab', { name: 'Watch (0)' })).toBeVisible();
+	});
+
+	it('displays before/after diffs for changed RDL enum and scalar fields while keeping unchanged fields quiet', async () => {
+		const fakeApi = installFakeDeviceApi();
+		render(Page);
+
+		const rdlFile = new File(
+			[
+				`addrmap board {
+					enum mode_e {
+						OFF = 2'd0;
+						ACTIVE = 2'd1;
+						BYPASS = 2'd2;
+					};
+					reg {
+						name = "System Control";
+						field { name = "Gain"; } GAIN[7:4];
+						field { name = "Mode"; encode = mode_e; } MODE[3:2];
+						field { name = "Enable"; } ENABLE[0:0];
+					} SYS_CTRL @ 0x00;
+				};`
+			],
+			'diff.rdl',
+			{ type: 'text/plain' }
+		);
+
+		const fileInput = document.querySelector<HTMLInputElement>('input[type="file"]');
+		expect(fileInput).not.toBeNull();
+		await userEvent.upload(fileInput as HTMLInputElement, rdlFile);
+		await expect.element(page.getByText('diff.rdl')).toBeVisible();
+
+		await userEvent.fill(page.getByLabelText('Host'), '10.0.0.9');
+		await page.getByRole('button', { name: 'Connect' }).click();
+		await expect.poll(() => fakeApi.streamUrls.length).toBe(1);
+
+		const fieldsTable = page.getByTestId('inspector-fields');
+		const fieldRow = (name: string): HTMLElement => {
+			const row = fieldsTable.element().querySelector<HTMLElement>(`[data-field-name="${name}"]`);
+			expect(row, `Missing field row ${name}`).not.toBeNull();
+			return row as HTMLElement;
+		};
+
+		const snap1 = new Uint8Array(256);
+		snap1[0] = 0b0010_0100; // GAIN=0x2, MODE=ACTIVE (1), ENABLE=0
+		fakeApi.emitSnapshotBytes(snap1);
+
+		await expect.poll(() => fieldRow('MODE').textContent).toContain('ACTIVE');
+		expect(fieldRow('MODE').getAttribute('data-field-changed')).toBe('false');
+		expect(fieldRow('MODE').querySelector('[data-testid="field-prev"]')?.textContent?.trim()).toBe(
+			''
+		);
+		expect(
+			fieldRow('MODE').querySelector('[data-testid="field-prev"]')?.getAttribute('aria-hidden')
+		).toBe('true');
+
+		const snap2 = new Uint8Array(256);
+		snap2[0] = 0b0010_1001; // GAIN=0x2 (unchanged), MODE=BYPASS (2), ENABLE=1
+		fakeApi.emitSnapshotBytes(snap2);
+
+		await expect.poll(() => fieldRow('MODE').getAttribute('data-field-changed')).toBe('true');
+		expect(fieldRow('MODE').querySelector('[data-testid="field-prev"]')?.textContent?.trim()).toBe(
+			'ACTIVE →'
+		);
+		expect(
+			fieldRow('MODE').querySelector('[data-testid="field-prev"]')?.getAttribute('aria-hidden')
+		).toBe('false');
+		expect(fieldRow('MODE').querySelector('[data-testid="field-value"]')?.textContent?.trim()).toBe(
+			'BYPASS'
+		);
+
+		expect(fieldRow('ENABLE').getAttribute('data-field-changed')).toBe('true');
+		expect(
+			fieldRow('ENABLE').querySelector('[data-testid="field-prev"]')?.textContent?.trim()
+		).toBe('0 →');
+		expect(
+			fieldRow('ENABLE').querySelector('[data-testid="field-value"]')?.textContent?.trim()
+		).toBe('1');
+
+		expect(fieldRow('GAIN').getAttribute('data-field-changed')).toBe('false');
+		expect(fieldRow('GAIN').querySelector('[data-testid="field-prev"]')?.textContent?.trim()).toBe(
+			''
+		);
+		expect(
+			fieldRow('GAIN').querySelector('[data-testid="field-prev"]')?.getAttribute('aria-hidden')
+		).toBe('true');
+		expect(fieldRow('GAIN').querySelector('[data-testid="field-value"]')?.textContent?.trim()).toBe(
+			'0x2'
+		);
+
+		const snap3 = new Uint8Array(256);
+		snap3[0] = 0b0101_1001; // GAIN=0x5 (changed from 0x2), MODE=BYPASS (unchanged), ENABLE=1 (unchanged)
+		fakeApi.emitSnapshotBytes(snap3);
+		await expect.poll(() => fieldRow('MODE').getAttribute('data-field-changed')).toBe('false');
+		expect(fieldRow('MODE').querySelector('[data-testid="field-prev"]')?.textContent?.trim()).toBe(
+			''
+		);
+		expect(fieldRow('GAIN').getAttribute('data-field-changed')).toBe('true');
+		expect(fieldRow('GAIN').querySelector('[data-testid="field-prev"]')?.textContent?.trim()).toBe(
+			'0x2 →'
+		);
+		expect(fieldRow('GAIN').querySelector('[data-testid="field-value"]')?.textContent?.trim()).toBe(
+			'0x5'
+		);
+	});
+
+	it('defaults to Network transport first when Web Serial is available', async () => {
+		render(Page);
+
+		await expect.element(page.getByLabelText('Host')).toBeVisible();
+		await expect.element(page.getByLabelText('Slot')).toBeVisible();
+
+		const transportGroup = document.querySelector('[aria-label="Transport"]');
+		if ('serial' in navigator && navigator.serial) {
+			expect(transportGroup).not.toBeNull();
+			const buttons = Array.from(transportGroup?.querySelectorAll('button') ?? []).map((btn) => ({
+				label: btn.textContent?.trim(),
+				pressed: btn.getAttribute('aria-pressed')
+			}));
+			expect(buttons).toEqual([
+				{ label: 'Network', pressed: 'true' },
+				{ label: 'Serial', pressed: 'false' }
+			]);
+		} else {
+			expect(transportGroup).toBeNull();
+		}
 	});
 });
