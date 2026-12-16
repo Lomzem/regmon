@@ -1,0 +1,16 @@
+.git
+.github
+node_modules
+.svelte-kit
+build
+dist
+coverage
+examples
+tools/bench
+**/*.spec.ts
+**/*.test.ts
+.env
+.env.*
+lefthook.yml
+README.md
+AGENTS.md

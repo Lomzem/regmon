@@ -1,11 +1,14 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { checkFeatureBoundaries } from './feature-boundaries';
+import { checkLayoutStability } from './layout-stability';
 import { checkUiProse } from './ui-prose';
 
 const FORBIDDEN_LOCKFILES = ['package-lock.json', 'yarn.lock', 'pnpm-lock.yaml'] as const;
 const FORBIDDEN_DIRS = ['src-tauri', '.husky', '.opencode', '.vscode'] as const;
+const FORBIDDEN_LEGACY_FILES = ['static/bridge.js', 'scripts/bridge.ts'] as const;
 const REQUIRED_FIXTURES = ['examples/example_uart.txt', 'examples/fpgara_output.txt'] as const;
+const REQUIRED_STRUCTURAL_FILES = ['server/main.ts', 'Dockerfile', 'compose.yaml'] as const;
 
 const NON_BUN_COMMAND_RE = /\b(?:npm|npx|yarn|pnpm)\s+/;
 const RAW_HEX_COLOR_RE =
@@ -27,11 +30,11 @@ function checkForbiddenPaths(rootDir: string, entries: readonly string[], kind: 
 	return errors;
 }
 
-function checkRequiredFiles(rootDir: string, entries: readonly string[]): string[] {
+function checkRequiredFiles(rootDir: string, entries: readonly string[], kind: string): string[] {
 	const errors: string[] = [];
 	for (const entry of entries) {
 		if (!existsSync(join(rootDir, entry))) {
-			errors.push(`Required fixture missing: ${entry}`);
+			errors.push(`Required ${kind} missing: ${entry}`);
 		}
 	}
 	return errors;
@@ -280,10 +283,13 @@ function main(): void {
 	const errors = [
 		...checkForbiddenPaths(rootDir, FORBIDDEN_LOCKFILES, 'lockfile'),
 		...checkForbiddenPaths(rootDir, FORBIDDEN_DIRS, 'legacy directory'),
+		...checkForbiddenPaths(rootDir, FORBIDDEN_LEGACY_FILES, 'legacy bridge file'),
 		...checkNoNonBunInvocations(rootDir),
-		...checkRequiredFiles(rootDir, REQUIRED_FIXTURES),
+		...checkRequiredFiles(rootDir, REQUIRED_FIXTURES, 'fixture'),
+		...checkRequiredFiles(rootDir, REQUIRED_STRUCTURAL_FILES, 'structural file'),
 		...checkSvelteMarkup(rootDir),
 		...checkUiProse(rootDir),
+		...checkLayoutStability(rootDir),
 		...checkFeatureBoundaries(rootDir)
 	];
 

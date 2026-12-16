@@ -2,8 +2,7 @@ import './layout.css';
 import { page, userEvent } from 'vitest/browser';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render } from 'vitest-browser-svelte';
-import { BRIDGE_PROTOCOL_VERSION } from '$lib/contracts/bridge-wire';
-import { bytesToHex } from '$lib/contracts/register-values';
+import { encodeSnapshotBase64, encodeSseEvent, type StreamEvent } from '$lib/contracts/device-api';
 import Page from './+page.svelte';
 
 function buildSnapshotBytes(base: number): Uint8Array {
@@ -24,199 +23,113 @@ function buildHexDump(bytes: Uint8Array): string {
 	}).join('');
 }
 
-interface FakeBridgeController {
-	readonly lastUrl: () => string;
-	readonly pendingSnapshotId: () => string | null;
-	readonly emitSnapshot: (base: number) => void;
-	readonly emitError: (code: string, message: string, detail?: string) => void;
-	readonly serverClose: (code?: number, reason?: string) => void;
+interface FakeApiController {
+	readonly streamUrls: string[];
+	readonly emitSnapshot: (base: number, includeRaw?: boolean) => void;
+	readonly emitError: (code: 'incomplete' | 'unreachable', detail?: string) => void;
+	readonly closeStream: () => void;
 }
 
-function installFakeBridgeWebSocket(): FakeBridgeController {
-	const bus = new EventTarget();
-	let lastUrl = '';
-	let pendingId: string | null = null;
+function installFakeDeviceApi(): FakeApiController {
+	const encoder = new TextEncoder();
+	const streamUrls: string[] = [];
+	let activeController: ReadableStreamDefaultController<Uint8Array> | null = null;
+	let seq = 0;
 
-	class FakeBridgeSocket extends EventTarget {
-		static readonly CONNECTING = 0;
-		static readonly OPEN = 1;
-		static readonly CLOSING = 2;
-		static readonly CLOSED = 3;
-		readonly CONNECTING = 0;
-		readonly OPEN = 1;
-		readonly CLOSING = 2;
-		readonly CLOSED = 3;
-		readyState = FakeBridgeSocket.CONNECTING;
-
-		private readonly onServerMessage = (event: Event): void => {
-			if (this.readyState !== FakeBridgeSocket.OPEN) return;
-			const detail = (event as CustomEvent<string>).detail;
-			this.dispatchEvent(new MessageEvent('message', { data: detail }));
-		};
-
-		private readonly onServerClose = (event: Event): void => {
-			if (this.readyState === FakeBridgeSocket.CLOSED) return;
-			const { code, reason } = (event as CustomEvent<{ code: number; reason: string }>).detail;
-			this.readyState = FakeBridgeSocket.CLOSED;
-			this.detachBus();
-			this.dispatchEvent(new CloseEvent('close', { code, reason }));
-		};
-
-		constructor(readonly url: string) {
-			super();
-			lastUrl = url;
-			bus.addEventListener('server-message', this.onServerMessage);
-			bus.addEventListener('server-close', this.onServerClose);
-			queueMicrotask(() => {
-				if (this.readyState === FakeBridgeSocket.CLOSED) return;
-				this.readyState = FakeBridgeSocket.OPEN;
-				this.dispatchEvent(new Event('open'));
-				this.dispatchEvent(
-					new MessageEvent('message', {
-						data: JSON.stringify({
-							v: BRIDGE_PROTOCOL_VERSION,
-							type: 'ready',
-							target: { host: '10.0.0.9', port: 5253, slot: 6 }
-						})
-					})
-				);
+	const stubFetch = vi.fn((input: string | URL | Request, init?: RequestInit) => {
+		const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+		if (url.includes('/api/stream')) {
+			streamUrls.push(url);
+			const stream = new ReadableStream<Uint8Array>({
+				start(controller) {
+					activeController = controller;
+					init?.signal?.addEventListener(
+						'abort',
+						() => {
+							if (activeController === controller) activeController = null;
+						},
+						{ once: true }
+					);
+				},
+				cancel() {
+					activeController = null;
+				}
 			});
+			return Promise.resolve(
+				new Response(stream, {
+					status: 200,
+					headers: { 'Content-Type': 'text/event-stream; charset=utf-8' }
+				})
+			);
 		}
+		return Promise.resolve(new Response(JSON.stringify({ code: 'unreachable' }), { status: 502 }));
+	});
 
-		send(raw: string): void {
-			const parsed = JSON.parse(raw) as { v?: number; type?: string; id?: string };
-			if (
-				parsed.v === BRIDGE_PROTOCOL_VERSION &&
-				parsed.type === 'snapshot' &&
-				typeof parsed.id === 'string'
-			) {
-				pendingId = parsed.id;
-			}
-		}
+	vi.stubGlobal('fetch', stubFetch);
 
-		close(): void {
-			this.readyState = FakeBridgeSocket.CLOSED;
-			this.detachBus();
-		}
-
-		private detachBus(): void {
-			bus.removeEventListener('server-message', this.onServerMessage);
-			bus.removeEventListener('server-close', this.onServerClose);
-		}
-	}
-
-	vi.stubGlobal('WebSocket', FakeBridgeSocket);
+	const push = (event: StreamEvent): void => {
+		activeController?.enqueue(encoder.encode(encodeSseEvent(event)));
+	};
 
 	return {
-		lastUrl: () => lastUrl,
-		pendingSnapshotId: () => pendingId,
-		emitSnapshot: (base: number) => {
-			if (!pendingId) return;
-			const id = pendingId;
-			pendingId = null;
+		streamUrls,
+		emitSnapshot: (base: number, includeRaw = false) => {
+			seq += 1;
 			const bytes = buildSnapshotBytes(base);
-			bus.dispatchEvent(
-				new CustomEvent('server-message', {
-					detail: JSON.stringify({
-						v: BRIDGE_PROTOCOL_VERSION,
-						type: 'snapshot',
-						id,
-						bytes: bytesToHex(bytes),
-						raw: buildHexDump(bytes)
-					})
-				})
-			);
+			push({
+				type: 'snapshot',
+				seq,
+				capturedAt: Date.now(),
+				data: encodeSnapshotBase64(bytes),
+				...(includeRaw ? { raw: buildHexDump(bytes) } : {})
+			});
 		},
-		emitError: (code: string, message: string, detail?: string) => {
-			const id = pendingId ?? undefined;
-			pendingId = null;
-			bus.dispatchEvent(
-				new CustomEvent('server-message', {
-					detail: JSON.stringify({
-						v: BRIDGE_PROTOCOL_VERSION,
-						type: 'error',
-						...(id ? { id } : {}),
-						code,
-						message,
-						...(detail ? { detail } : {})
-					})
-				})
-			);
+		emitError: (code: 'incomplete' | 'unreachable', detail?: string) => {
+			push({
+				type: 'error',
+				code,
+				...(detail ? { detail } : {})
+			});
 		},
-		serverClose: (code = 1006, reason = 'bridge closed') => {
-			bus.dispatchEvent(new CustomEvent('server-close', { detail: { code, reason } }));
+		closeStream: () => {
+			activeController?.close();
+			activeController = null;
 		}
 	};
 }
 
-async function ensureBridgeMode(): Promise<void> {
-	const bridgeBtn = page.getByRole('button', { name: 'Bridge', exact: true });
-	if (bridgeBtn.element().getAttribute('aria-pressed') !== 'true') {
-		await bridgeBtn.click();
-	}
-}
-
 beforeEach(() => {
 	window.localStorage.clear();
+	window.history.replaceState(null, '', window.location.pathname);
 });
 
 afterEach(() => {
 	vi.restoreAllMocks();
 	vi.unstubAllGlobals();
 	window.localStorage.clear();
+	window.history.replaceState(null, '', window.location.pathname);
 });
 
 describe('Regmon page', () => {
-	it('updates the bridge setup command live and copies it on demand', async () => {
-		const copied: string[] = [];
-		Object.defineProperty(navigator, 'clipboard', {
-			configurable: true,
-			value: {
-				writeText: (text: string) => {
-					copied.push(text);
-					return Promise.resolve();
-				}
-			}
-		});
-
+	it('connects over SSE network stream, renders live bytes, and surfaces errors without shifting layout', async () => {
+		const fakeApi = installFakeDeviceApi();
 		render(Page);
-		await ensureBridgeMode();
 
 		const hostInput = page.getByLabelText('Host');
 		const slotInput = page.getByLabelText('Slot');
+		await userEvent.clear(hostInput);
 		await userEvent.type(hostInput, '10.0.0.9');
+		await userEvent.clear(slotInput);
 		await userEvent.type(slotInput, '6');
-		await hostInput.click();
-		await slotInput.click();
-		(slotInput.element() as HTMLInputElement).blur();
-
-		const commandEl = page.getByTestId('bridge-command');
-		await expect
-			.element(commandEl)
-			.toHaveTextContent(
-				/curl -fsSLo regmon-bridge\.js .+bridge\.js && bun regmon-bridge\.js --host 10\.0\.0\.9 --slot 6/
-			);
-
-		const copyBtn = page.getByTestId('copy-bridge-command');
-		await copyBtn.click();
-		await expect.element(copyBtn).toHaveTextContent('Copied');
-		expect(copied).toHaveLength(1);
-		expect(copied[0]).toContain('--host 10.0.0.9 --slot 6');
-		expect(window.localStorage.getItem('regmon.settings.v2')).toContain('10.0.0.9');
-	});
-
-	it('connects over bridge v2, collapses setup to target chip, and renders live bytes', async () => {
-		const fakeBridge = installFakeBridgeWebSocket();
-		render(Page);
-		await ensureBridgeMode();
 
 		await page.getByRole('button', { name: 'Connect' }).click();
-		await expect.element(page.getByTestId('bridge-target-chip')).toHaveTextContent('10.0.0.9 · 6');
+		await expect.poll(() => fakeApi.streamUrls.length).toBe(1);
+		expect(fakeApi.streamUrls[0]).toContain('host=10.0.0.9');
+		expect(fakeApi.streamUrls[0]).toContain('slot=6');
+		expect(window.location.search).toBe('?host=10.0.0.9&slot=6');
+		expect(window.localStorage.getItem('regmon.settings.v3')).toContain('10.0.0.9');
 
-		await expect.poll(() => fakeBridge.pendingSnapshotId()).not.toBeNull();
-		fakeBridge.emitSnapshot(0x2e);
-
-		await expect.element(page.getByTestId('bridge-setup')).not.toBeInTheDocument();
+		fakeApi.emitSnapshot(0x2e);
 		await expect
 			.element(page.getByRole('gridcell', { name: 'Register 0x00' }))
 			.toHaveTextContent('2E');
@@ -225,17 +138,16 @@ describe('Regmon page', () => {
 		await expect.element(inspector).toHaveTextContent('0x2E');
 		await expect.element(inspector).toHaveTextContent('46');
 		await expect.element(inspector).toHaveTextContent('0010 1110');
+		await expect.element(page.getByTestId('session-status')).toHaveTextContent('');
 		expect(document.querySelector('[role="dialog"]')).toBeNull();
 
-		await expect.poll(() => fakeBridge.pendingSnapshotId()).not.toBeNull();
-		fakeBridge.emitError('incomplete', 'incomplete register dump', '10/16');
+		fakeApi.emitError('incomplete', '10/16');
 		await expect.element(page.getByTestId('session-status')).toHaveTextContent('Incomplete 10/16');
-		await expect.element(page.getByTestId('bridge-setup')).not.toBeInTheDocument();
+		await expect.element(page.getByRole('button', { name: 'Retry' })).toBeEnabled();
 
-		fakeBridge.serverClose(1006, 'bridge stopped');
+		fakeApi.closeStream();
 		await expect.element(page.getByRole('button', { name: 'Connect' })).toBeVisible();
-		await expect.element(page.getByRole('button', { name: 'Retry' })).toBeVisible();
-		await expect.element(page.getByTestId('bridge-setup')).toBeVisible();
+		await expect.element(page.getByTestId('session-status')).toHaveTextContent('Disconnected');
 	});
 
 	it('navigates the 16x16 grid with a single tab stop and arrow keys', async () => {

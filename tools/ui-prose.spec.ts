@@ -20,7 +20,7 @@ describe('regmon/no-ui-prose', () => {
 			},
 			{
 				name: 'P03 <p> with inline <code>',
-				source: '<p>Run <code>bun run bridge</code> locally</p>',
+				source: '<p>Run <code>bun run dev</code> locally</p>',
 				expectedRule: 'banned-prose-element'
 			},
 			{
@@ -53,13 +53,13 @@ describe('regmon/no-ui-prose', () => {
 			{
 				name: 'script unpunctuated prose helper',
 				source:
-					"<script>const hint = 'Connect your FPGA frame over the network bridge';</script><span>{hint}</span>",
+					"<script>const hint = 'Connect your FPGA frame over the local network';</script><span>{hint}</span>",
 				expectedRule: 'script-prose'
 			},
 			{
 				name: '{@const} prose declaration',
 				source:
-					"{#if true}{@const msg = 'Connect your FPGA frame over the network bridge'}<span>{msg}</span>{/if}",
+					"{#if true}{@const msg = 'Connect your FPGA frame over the local network'}<span>{msg}</span>{/if}",
 				expectedRule: 'script-prose'
 			},
 			{
@@ -97,7 +97,7 @@ describe('regmon/no-ui-prose', () => {
 			},
 			{
 				name: 'Svelte 5 expression title attribute',
-				source: '<div title={"Connect your FPGA frame over bridge"}>0x00</div>',
+				source: '<div title={"Connect your FPGA frame over LAN"}>0x00</div>',
 				expectedRule: 'ui-prose'
 			},
 			{
@@ -114,18 +114,18 @@ describe('regmon/no-ui-prose', () => {
 			{
 				name: 'Component description prop prose',
 				source:
-					'<script lang="ts">import Empty from "./Empty.svelte";</script><Empty description="Connect your FPGA frame over the bridge" />',
+					'<script lang="ts">import Empty from "./Empty.svelte";</script><Empty description="Connect your FPGA frame over the network" />',
 				expectedRule: 'ui-prose'
 			},
 			{
 				name: 'not-sr-only class bypass',
-				source: '<div class="not-sr-only">Connect your FPGA frame over the bridge</div>',
+				source: '<div class="not-sr-only">Connect your FPGA frame over the network</div>',
 				expectedRule: 'ui-prose'
 			},
 			{
 				name: 'dynamic sr-only branch bypass',
 				source:
-					'<script>let hide = false;</script><div class={hide ? "sr-only" : ""}>Connect your FPGA frame over the bridge</div>',
+					'<script>let hide = false;</script><div class={hide ? "sr-only" : ""}>Connect your FPGA frame over the network</div>',
 				expectedRule: 'ui-prose'
 			},
 			{
@@ -156,7 +156,7 @@ describe('regmon/no-ui-prose', () => {
 	});
 
 	it('rejects prose helpers in TypeScript modules while allowing Error and message properties', () => {
-		const proseTs = `export const EMPTY_HINT = 'Connect your FPGA frame over the network bridge';`;
+		const proseTs = `export const EMPTY_HINT = 'Connect your FPGA frame over the local network';`;
 		const violations = checkUiProseTsSource(proseTs, 'src/lib/features/monitor/hints.ts');
 		expect(violations).toHaveLength(1);
 		expect(violations[0]?.rule).toBe('script-prose');

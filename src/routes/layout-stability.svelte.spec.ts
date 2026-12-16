@@ -1,0 +1,648 @@
+import './layout.css';
+import { page, userEvent } from 'vitest/browser';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { render } from 'vitest-browser-svelte';
+import {
+	HEADER_SNAPSHOT_CAPTURED_AT,
+	HEADER_SNAPSHOT_SEQ,
+	encodeSnapshotBase64,
+	encodeSseEvent,
+	type StreamEvent
+} from '$lib/contracts/device-api';
+import Page from './+page.svelte';
+
+const SETTINGS_STORAGE_KEY = 'regmon.settings.v3';
+const RDL_STORAGE_KEY = 'regmon.rdl.v2';
+const MAX_DRIFT_PX = 0.02;
+
+const VIEWPORTS = [
+	{ width: 1440, height: 900 },
+	{ width: 1366, height: 768 },
+	{ width: 1280, height: 720 },
+	{ width: 1024, height: 768 }
+] as const;
+
+const RICH_RDL_SOURCE = `addrmap board {
+	enum mode_e {
+		NORMAL_OPERATION_STANDARD_CLOCK_MODE = 2'd0;
+		EXTENDED_DIAGNOSTIC_LOOPBACK_CALIBRATION_MODE = 2'd1;
+		HIGH_SPEED_BURST_CAPTURE_OVERRIDE_MODE = 2'd2;
+		LOW_POWER_STANDBY_SAFE_SHUTDOWN_MODE = 2'd3;
+	};
+	reg {
+		name = "Empty Register";
+	} EMPTY_REG @ 0x01;
+	reg {
+		name = "Eight Field Control";
+		desc = "Control register with 8 separate 1-bit fields.";
+		field { name = "Bit Zero"; } F0[0:0];
+		field { name = "Bit One"; } F1[1:1];
+		field { name = "Bit Two"; } F2[2:2];
+		field { name = "Bit Three"; } F3[3:3];
+		field { name = "Bit Four"; } F4[4:4];
+		field { name = "Bit Five"; } F5[5:5];
+		field { name = "Bit Six"; } F6[6:6];
+		field { name = "Bit Seven"; } F7[7:7];
+	} EIGHT_FIELDS @ 0x02;
+	reg {
+		name = "Long Enum Configuration Register With Extended Display Title";
+		field { name = "Operating Mode"; encode = mode_e; } OP_MODE[1:0];
+		field { name = "Status Flag"; } READY[7:7];
+	} LONG_ENUM_REG @ 0x03;
+};`;
+
+const REPLACEMENT_RDL_SOURCE = `addrmap alt_board {
+	reg {
+		name = "Alt Control";
+		field { name = "Enable"; } EN[0:0];
+	} ALT_CTRL @ 0x04;
+};`;
+
+interface RectSnapshot {
+	readonly x: number;
+	readonly y: number;
+	readonly width: number;
+	readonly height: number;
+}
+
+interface LayoutShiftSourceLike {
+	readonly node?: Node | null;
+	readonly previousRect?: DOMRectReadOnly;
+	readonly currentRect?: DOMRectReadOnly;
+}
+
+interface LayoutShiftLike extends PerformanceEntry {
+	readonly value: number;
+	readonly hadRecentInput: boolean;
+	readonly sources?: readonly LayoutShiftSourceLike[];
+}
+
+interface ClsTracker {
+	readonly cls: () => number;
+	readonly rawShift: () => number;
+	readonly details: () => string;
+	readonly disconnect: () => void;
+}
+
+interface FakeDeviceApi {
+	readonly streamUrls: string[];
+	readonly snapshotUrls: string[];
+	readonly setSnapshotBytes: (bytes: Uint8Array) => void;
+	readonly emitSnapshot: (bytes: Uint8Array, includeRaw?: boolean) => void;
+	readonly emitTick: () => void;
+	readonly emitError: (code: 'unreachable' | 'incomplete', detail?: string) => void;
+	readonly closeStream: () => void;
+}
+
+function sleep(ms: number): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitTwoFrames(): Promise<void> {
+	await new Promise<void>((resolve) =>
+		requestAnimationFrame(() => {
+			requestAnimationFrame(() => resolve());
+		})
+	);
+}
+
+function buildPatternBytes(base: number): Uint8Array {
+	const bytes = new Uint8Array(256);
+	for (let index = 0; index < 256; index += 1) {
+		bytes[index] = (base + index) & 0xff;
+	}
+	return bytes;
+}
+
+function buildHexDump(bytes: Uint8Array): string {
+	return Array.from({ length: 16 }, (_, row) => {
+		const offset = row * 16;
+		const cells = Array.from({ length: 16 }, (_, col) =>
+			bytes[offset + col].toString(16).padStart(2, '0')
+		).join(' ');
+		return `${offset.toString(16).padStart(2, '0')}: ${cells}\n`;
+	}).join('');
+}
+
+function describeShiftNode(node: Node | null | undefined): string {
+	if (!node) return '<null>';
+	if (node instanceof Element) {
+		const id = node.getAttribute('data-testid') ?? node.getAttribute('aria-label') ?? node.id;
+		const parentTestId =
+			node.parentElement?.getAttribute('data-testid') ??
+			node.parentElement?.tagName.toLowerCase() ??
+			'';
+		const cls = typeof node.className === 'string' ? node.className.slice(0, 40) : '';
+		return `${node.tagName.toLowerCase()}${id ? `[${id}]` : ''}(in ${parentTestId} "${cls}")`;
+	}
+	const parent = node.parentElement;
+	return `#text("${(node.textContent ?? '').trim().slice(0, 20)}") in ${parent ? parent.tagName.toLowerCase() : 'none'}`;
+}
+
+function createClsTracker(): ClsTracker {
+	const startedAt = performance.now();
+	let clsTotal = 0;
+	let rawTotal = 0;
+	const records: string[] = [];
+	let observer: PerformanceObserver | null = null;
+
+	const supported =
+		typeof PerformanceObserver !== 'undefined' &&
+		Array.isArray(PerformanceObserver.supportedEntryTypes) &&
+		PerformanceObserver.supportedEntryTypes.includes('layout-shift');
+
+	if (supported) {
+		observer = new PerformanceObserver((list) => {
+			for (const entry of list.getEntries()) {
+				if (entry.startTime < startedAt) continue;
+				const shift = entry as LayoutShiftLike;
+				if (typeof shift.value !== 'number') continue;
+				rawTotal += shift.value;
+				if (!shift.hadRecentInput) {
+					clsTotal += shift.value;
+					const srcList = (shift.sources ?? []).map((s) => describeShiftNode(s.node)).join(', ');
+					records.push(`val=${shift.value.toFixed(6)} sources=[${srcList}]`);
+				}
+			}
+		});
+		observer.observe({ type: 'layout-shift', buffered: true });
+	}
+
+	return {
+		cls: () => clsTotal,
+		rawShift: () => rawTotal,
+		details: () => records.join(' | '),
+		disconnect: () => observer?.disconnect()
+	};
+}
+
+function readRect(el: Element | null): RectSnapshot | null {
+	if (!el) return null;
+	const rect = el.getBoundingClientRect();
+	return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+}
+
+function captureLandmarks(includeGridCells: boolean): Record<string, RectSnapshot> {
+	const tabs = document.querySelectorAll('[role="tablist"] [role="tab"]');
+	const entries: Array<[string, Element | null]> = [
+		['header', document.querySelector('header')],
+		['connection-control', document.querySelector('[data-testid="connection-control"]')],
+		['workspace-toolbar', document.querySelector('[data-testid="workspace-toolbar"]')],
+		['tab-registers', tabs[0] ?? null],
+		['tab-watch', tabs[1] ?? null],
+		['tab-log', tabs[2] ?? null],
+		['rdl-control', document.querySelector('[data-testid="rdl-control"]')],
+		['workspace-panel', document.querySelector('[data-testid="workspace-panel"]')],
+		['register-inspector', document.querySelector('[data-testid="register-inspector"]')],
+		['tile-hex', document.querySelector('[aria-label="Copy Hex"]')],
+		['tile-dec', document.querySelector('[aria-label="Copy Dec"]')],
+		['tile-bin', document.querySelector('[aria-label="Copy Bin"]')],
+		['bit-grid', document.querySelector('[data-testid="bit-grid"]')],
+		['inspector-fields', document.querySelector('[data-testid="inspector-fields"]')]
+	];
+	if (includeGridCells) {
+		entries.push(['cell-0', document.querySelector('[data-register-address="0"]')]);
+		entries.push(['cell-255', document.querySelector('[data-register-address="255"]')]);
+	}
+
+	const rects: Record<string, RectSnapshot> = {};
+	for (const [name, el] of entries) {
+		const rect = readRect(el);
+		expect(rect, `Missing persistent landmark "${name}"`).not.toBeNull();
+		if (rect) rects[name] = rect;
+	}
+	return rects;
+}
+
+function maxRectDelta(left: RectSnapshot, right: RectSnapshot): number {
+	return Math.max(
+		Math.abs(left.x - right.x),
+		Math.abs(left.y - right.y),
+		Math.abs(left.width - right.width),
+		Math.abs(left.height - right.height)
+	);
+}
+
+function assertLandmarksStable(
+	baseline: Readonly<Record<string, RectSnapshot>>,
+	current: Readonly<Record<string, RectSnapshot>>,
+	stepLabel: string
+): void {
+	for (const [name, currentRect] of Object.entries(current)) {
+		const baseRect = baseline[name];
+		if (!baseRect) continue;
+		const delta = maxRectDelta(baseRect, currentRect);
+		expect(
+			delta,
+			`Landmark "${name}" drifted ${delta.toFixed(4)}px during "${stepLabel}" (before=${JSON.stringify(baseRect)}, after=${JSON.stringify(currentRect)})`
+		).toBeLessThanOrEqual(MAX_DRIFT_PX);
+	}
+}
+
+function installFakeDeviceApi(): FakeDeviceApi {
+	const encoder = new TextEncoder();
+	const streamUrls: string[] = [];
+	const snapshotUrls: string[] = [];
+	let activeController: ReadableStreamDefaultController<Uint8Array> | null = null;
+	let snapshotBytes = buildPatternBytes(0x30);
+	let seq = 0;
+
+	const stubFetch = vi.fn((input: string | URL | Request, init?: RequestInit) => {
+		const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+		if (url.includes('/api/stream')) {
+			streamUrls.push(url);
+			const stream = new ReadableStream<Uint8Array>({
+				start(controller) {
+					activeController = controller;
+					init?.signal?.addEventListener(
+						'abort',
+						() => {
+							if (activeController === controller) activeController = null;
+						},
+						{ once: true }
+					);
+				},
+				cancel() {
+					activeController = null;
+				}
+			});
+			return Promise.resolve(
+				new Response(stream, {
+					status: 200,
+					headers: { 'Content-Type': 'text/event-stream; charset=utf-8' }
+				})
+			);
+		}
+		if (url.includes('/api/snapshot')) {
+			snapshotUrls.push(url);
+			seq += 1;
+			return Promise.resolve(
+				new Response(new Uint8Array(snapshotBytes), {
+					status: 200,
+					headers: {
+						'Content-Type': 'application/octet-stream',
+						ETag: `"snap-${seq}"`,
+						[HEADER_SNAPSHOT_SEQ]: String(seq),
+						[HEADER_SNAPSHOT_CAPTURED_AT]: String(Date.now())
+					}
+				})
+			);
+		}
+		return Promise.resolve(new Response(JSON.stringify({ code: 'unreachable' }), { status: 502 }));
+	});
+
+	vi.stubGlobal('fetch', stubFetch);
+
+	const push = (event: StreamEvent): void => {
+		activeController?.enqueue(encoder.encode(encodeSseEvent(event)));
+	};
+
+	return {
+		streamUrls,
+		snapshotUrls,
+		setSnapshotBytes: (bytes: Uint8Array) => {
+			snapshotBytes = bytes.slice();
+		},
+		emitSnapshot: (bytes: Uint8Array, includeRaw = false) => {
+			seq += 1;
+			push({
+				type: 'snapshot',
+				seq,
+				capturedAt: Date.now(),
+				data: encodeSnapshotBase64(bytes),
+				...(includeRaw ? { raw: buildHexDump(bytes) } : {})
+			});
+		},
+		emitTick: () => {
+			seq += 1;
+			push({ type: 'tick', seq, capturedAt: Date.now() });
+		},
+		emitError: (code: 'unreachable' | 'incomplete', detail?: string) => {
+			push({ type: 'error', code, ...(detail ? { detail } : {}) });
+		},
+		closeStream: () => {
+			activeController?.close();
+			activeController = null;
+		}
+	};
+}
+
+function seedPopulatedStorage(): void {
+	const watches = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+	window.localStorage.setItem(
+		SETTINGS_STORAGE_KEY,
+		JSON.stringify({
+			transportMode: 'network',
+			intervalMs: 250,
+			host: '10.0.0.5',
+			port: '5259',
+			slot: '3',
+			watches
+		})
+	);
+	window.localStorage.setItem(
+		RDL_STORAGE_KEY,
+		JSON.stringify({
+			fileName: 'board.rdl',
+			source: RICH_RDL_SOURCE
+		})
+	);
+}
+
+beforeEach(() => {
+	window.localStorage.clear();
+	window.history.replaceState(null, '', window.location.pathname);
+});
+
+afterEach(() => {
+	vi.restoreAllMocks();
+	vi.unstubAllGlobals();
+	window.localStorage.clear();
+	window.history.replaceState(null, '', window.location.pathname);
+});
+
+async function verifyColdLoadViewport(
+	viewport: { readonly width: number; readonly height: number },
+	mode: 'empty' | 'populated'
+): Promise<void> {
+	window.localStorage.clear();
+	window.history.replaceState(null, '', window.location.pathname);
+	if (mode === 'populated') {
+		seedPopulatedStorage();
+	}
+
+	const api = installFakeDeviceApi();
+	const tracker = createClsTracker();
+	const screen = render(Page);
+	await document.fonts.ready;
+	await waitTwoFrames();
+
+	const labelPrefix = `${viewport.width}x${viewport.height}/${mode}`;
+	const baseline = captureLandmarks(true);
+
+	if (mode === 'populated') {
+		await expect.element(page.getByTestId('port-toggle')).toHaveTextContent(':5259');
+		await expect.element(page.getByRole('tab', { name: 'Watch (12)' })).toBeVisible();
+		await expect.element(page.getByText('board.rdl')).toBeVisible();
+	}
+
+	const hostInput = page.getByLabelText('Host');
+	if (mode === 'empty') {
+		await userEvent.fill(hostInput, '10.0.0.5');
+	}
+	await page.getByRole('button', { name: 'Connect' }).click();
+	await expect.poll(() => api.streamUrls.length).toBe(1);
+
+	api.emitSnapshot(buildPatternBytes(0x50));
+	await expect
+		.element(page.getByRole('gridcell', { name: 'Register 0x00' }))
+		.toHaveTextContent('50');
+	await waitTwoFrames();
+	assertLandmarksStable(baseline, captureLandmarks(true), `${labelPrefix} live snapshot`);
+
+	await page.getByRole('tab', { name: /Watch/ }).click();
+	await waitTwoFrames();
+	assertLandmarksStable(baseline, captureLandmarks(false), `${labelPrefix} watch tab`);
+
+	await page.getByRole('tab', { name: 'Registers' }).click();
+	await waitTwoFrames();
+	assertLandmarksStable(baseline, captureLandmarks(true), `${labelPrefix} registers tab`);
+
+	expect(tracker.cls(), `${labelPrefix}: expected CLS === 0 (${tracker.details()})`).toBe(0);
+	tracker.disconnect();
+	screen.unmount();
+}
+
+describe('zero layout shift contract', () => {
+	it('maintains CLS === 0 and <= 0.02px landmark drift across all critical live transitions', async () => {
+		await page.viewport(1440, 900);
+		const api = installFakeDeviceApi();
+		const tracker = createClsTracker();
+
+		const screen = render(Page);
+		await document.fonts.ready;
+		await waitTwoFrames();
+
+		const baseline = captureLandmarks(true);
+		const check = async (label: string, onRegistersTab = true): Promise<void> => {
+			await waitTwoFrames();
+			assertLandmarksStable(baseline, captureLandmarks(onRegistersTab), label);
+		};
+
+		// 1. Type host & slot, Connect, wait > 600ms (outside Chromium 500ms input exclusion), then emit snapshot
+		const hostInput = page.getByLabelText('Host');
+		const slotInput = page.getByLabelText('Slot');
+		await userEvent.fill(hostInput, '10.0.0.9');
+		await userEvent.fill(slotInput, '14');
+		await check('type host and slot');
+
+		await page.getByRole('button', { name: 'Connect' }).click();
+		await expect.poll(() => api.streamUrls.length).toBe(1);
+		await check('connecting state');
+
+		await sleep(620);
+		const initialBytes = buildPatternBytes(0x20);
+		api.emitSnapshot(initialBytes);
+		await expect
+			.element(page.getByRole('gridcell', { name: 'Register 0x00' }))
+			.toHaveTextContent('20');
+		await check('delayed first SSE snapshot (>600ms)');
+
+		// 2. Unchanged tick -> single-byte diff appears -> unchanged (diff hides) -> all-bytes change
+		api.emitTick();
+		await check('unchanged SSE tick');
+
+		const singleChange = initialBytes.slice();
+		singleChange[0] = 0xa5;
+		api.emitSnapshot(singleChange);
+		await expect.element(page.getByTestId('inspector-diff')).toHaveTextContent('0x20 → 0xA5');
+		await check('single-byte change diff visible');
+
+		api.emitSnapshot(singleChange);
+		await check('unchanged snapshot hides diff');
+
+		const allChanged = buildPatternBytes(0x80);
+		api.emitSnapshot(allChanged);
+		await expect
+			.element(page.getByRole('gridcell', { name: 'Register 0x00' }))
+			.toHaveTextContent('80');
+		await check('all-bytes change');
+
+		// 3. Error events (unreachable, incomplete 5/16) -> Retry -> Recovery
+		api.emitError('unreachable');
+		await expect.element(page.getByTestId('session-status')).toHaveTextContent('Unreachable');
+		await check('unreachable error');
+
+		api.emitError('incomplete', '5/16');
+		await expect.element(page.getByTestId('session-status')).toHaveTextContent('Incomplete 5/16');
+		await check('incomplete error');
+
+		await page.getByRole('button', { name: 'Retry' }).click();
+		await expect.poll(() => api.streamUrls.length).toBe(2);
+		api.emitSnapshot(allChanged);
+		await expect.element(page.getByTestId('session-status')).toHaveTextContent('');
+		await check('retry recovery');
+
+		// 4. Pause / Resume, Refresh (/api/snapshot), Interval change (100ms / 250ms / 1s)
+		await page.getByRole('button', { name: 'Pause' }).click();
+		await expect.element(page.getByTestId('session-status')).toHaveTextContent('Paused');
+		await check('paused');
+
+		const refreshBytes = buildPatternBytes(0x41);
+		api.setSnapshotBytes(refreshBytes);
+		await page.getByRole('button', { name: 'Refresh' }).click();
+		await expect.poll(() => api.snapshotUrls.length).toBe(1);
+		await expect
+			.element(page.getByRole('gridcell', { name: 'Register 0x00' }))
+			.toHaveTextContent('41');
+		await check('manual refresh while paused');
+
+		await page.getByRole('button', { name: 'Resume' }).click();
+		await expect.poll(() => api.streamUrls.length).toBe(3);
+		api.emitSnapshot(refreshBytes);
+		await check('resumed');
+
+		const intervalSelect = page.getByLabelText('Interval');
+		await userEvent.selectOptions(intervalSelect, '100');
+		await check('interval 100ms');
+		await userEvent.selectOptions(intervalSelect, '1000');
+		await check('interval 1s');
+		await userEvent.selectOptions(intervalSelect, '250');
+		await check('interval 250ms');
+
+		// 5. RDL load, register selection (unmapped -> 0 fields -> 8 fields -> long enum), keyboard navigation
+		const fileInput = document.querySelector<HTMLInputElement>('input[type="file"]');
+		expect(fileInput).not.toBeNull();
+		await userEvent.upload(
+			fileInput as HTMLInputElement,
+			new File([RICH_RDL_SOURCE], 'board.rdl', { type: 'text/plain' })
+		);
+		await expect.element(page.getByText('board.rdl')).toBeVisible();
+		await check('RDL load');
+
+		const cell0 = document.querySelector<HTMLButtonElement>('[data-register-address="0"]');
+		expect(cell0).not.toBeNull();
+		cell0?.focus();
+		await check('select unmapped 0x00');
+
+		await userEvent.keyboard('{ArrowRight}');
+		await expect
+			.element(page.getByTestId('register-inspector'))
+			.toHaveTextContent('Empty Register');
+		await check('select 0-field register 0x01');
+
+		await userEvent.keyboard('{ArrowRight}');
+		await expect
+			.element(page.getByTestId('register-inspector'))
+			.toHaveTextContent('Eight Field Control');
+		await check('select 8-field register 0x02');
+
+		await userEvent.keyboard('{ArrowRight}');
+		await expect
+			.element(page.getByTestId('register-inspector'))
+			.toHaveTextContent('Long Enum Configuration');
+		await check('select long-enum register 0x03');
+
+		await userEvent.keyboard('{ArrowDown}');
+		await expect.element(page.getByTestId('register-inspector')).toHaveTextContent('0x13');
+		await check('ArrowDown navigation');
+
+		// 6. Pin/Unpin across 0 -> 1 -> 9 -> 10 boundary
+		for (let addr = 0; addr < 10; addr += 1) {
+			const cell = document.querySelector<HTMLButtonElement>(`[data-register-address="${addr}"]`);
+			cell?.click();
+			await waitTwoFrames();
+			const pinBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Pin"]');
+			pinBtn?.click();
+			if (addr === 0 || addr === 8 || addr === 9) {
+				await check(`pin count ${addr + 1}`);
+			}
+		}
+		await expect.element(page.getByRole('tab', { name: 'Watch (10)' })).toBeVisible();
+
+		await page.getByRole('button', { name: 'Unpin' }).click();
+		await expect.element(page.getByRole('tab', { name: 'Watch (9)' })).toBeVisible();
+		await check('unpin 10 -> 9');
+
+		// 7. Find open, type query, select match, close
+		await userEvent.keyboard('/');
+		const findInput = page.getByRole('combobox', { name: 'Find register' });
+		await userEvent.fill(findInput, 'LONG_ENUM');
+		await check('find open with matches');
+		await userEvent.keyboard('{Enter}');
+		await expect.element(page.getByTestId('register-inspector')).toHaveTextContent('0x03');
+		await check('find select match and close');
+
+		// 8. Tab switches (Registers <-> Watch <-> Log) + Log copy
+		await page.getByRole('tab', { name: 'Watch (9)' }).click();
+		await expect.element(page.getByTestId('watch-list')).toBeVisible();
+		await check('switch to Watch tab', false);
+
+		await page.getByRole('tab', { name: 'Log' }).click();
+		await expect.element(page.getByTestId('raw-log')).toBeVisible();
+		await expect.poll(() => api.streamUrls.some((url) => url.includes('raw=1'))).toBe(true);
+		api.emitSnapshot(refreshBytes, true);
+		await expect.element(page.getByTestId('raw-log')).toHaveTextContent('00: 41');
+		await check('switch to Log tab with live lines', false);
+
+		// 9. Copy buttons (Address, Hex, Dec, Bin, Log) success & reset
+		await page.getByRole('button', { name: 'Copy address' }).click();
+		await check('copy address feedback', false);
+		await page.getByRole('button', { name: 'Copy Hex' }).click();
+		await check('copy hex feedback', false);
+		await page.getByRole('button', { name: 'Copy Dec' }).click();
+		await check('copy dec feedback', false);
+		await page.getByRole('button', { name: 'Copy Bin' }).click();
+		await check('copy bin feedback', false);
+		await page.getByRole('button', { name: 'Copy', exact: true }).click();
+		await check('copy log feedback', false);
+
+		await sleep(1550);
+		await check('copy feedback reset after 1500ms', false);
+
+		await page.getByRole('tab', { name: 'Registers' }).click();
+		await expect.element(page.getByTestId('register-grid')).toBeVisible();
+		await check('switch back to Registers tab', true);
+
+		// 10. RDL replace, invalid file, clear
+		await userEvent.upload(
+			fileInput as HTMLInputElement,
+			new File([REPLACEMENT_RDL_SOURCE], 'alt-very-long-register-definition-name.rdl', {
+				type: 'text/plain'
+			})
+		);
+		await expect
+			.element(page.getByText('alt-very-long-register-definition-name.rdl'))
+			.toBeVisible();
+		await check('RDL replace with long filename');
+
+		await userEvent.upload(
+			fileInput as HTMLInputElement,
+			new File(['addrmap broken {'], 'invalid.rdl', { type: 'text/plain' })
+		);
+		await check('RDL invalid file ignored');
+
+		await page.getByRole('button', { name: 'Clear RDL' }).click();
+		await expect.element(page.getByRole('button', { name: 'Load RDL' })).toBeVisible();
+		await check('RDL clear');
+
+		// 11. Disconnect
+		await page.getByRole('button', { name: 'Disconnect' }).click();
+		await expect.element(page.getByRole('button', { name: 'Connect' })).toBeVisible();
+		await check('disconnect');
+
+		expect(tracker.cls(), `Expected CLS === 0, got ${tracker.cls()} (${tracker.details()})`).toBe(
+			0
+		);
+		tracker.disconnect();
+		screen.unmount();
+	});
+
+	it('maintains CLS === 0 and <= 0.02px landmark drift on empty and populated cold loads across key viewports', async () => {
+		for (const viewport of VIEWPORTS) {
+			await page.viewport(viewport.width, viewport.height);
+			await verifyColdLoadViewport(viewport, 'empty');
+			await verifyColdLoadViewport(viewport, 'populated');
+		}
+	});
+});

@@ -1,0 +1,17 @@
+services:
+  regmon:
+    image: ghcr.io/lomzem/regmon:latest
+    build: .
+    ports:
+      - '3000:3000'
+    restart: unless-stopped
+    environment:
+      HOST: '0.0.0.0'
+      PORT: '3000'
+      # Optional runtime overrides:
+      # REGMON_TIMEOUT_MS: '2000'
+      # REGMON_IDLE_MS: '30000'
+      # REGMON_NO_FORCE: '0'
+      # REGMON_REG_READ_CONCURRENCY: '1'
+      # REGMON_SSE_HEARTBEAT_MS: '15000'
+      # REGMON_DEBUG: '0'

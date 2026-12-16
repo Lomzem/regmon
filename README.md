@@ -1,38 +1,53 @@
 # Regmon
 
-Browser tool to inspect 256 8-bit device registers over Web Serial or a local OGP TCP-to-WebSocket bridge, with SystemRDL bit-field decoding.
+Self-hosted browser monitor for 256 8-bit FPGA registers over openGear OGP TCP (shared server session with SSE streaming) or Web Serial, with SystemRDL bit-field decoding.
 
-Open [Regmon](https://Lomzem.github.io/regmon/) in a browser with Web Serial support, or connect through the standalone bridge.
+## Docker Quickstart
 
-## OGP Bridge
-
-The bridge connects directly to an openGear frame over OGP TCP and serves register snapshots to `127.0.0.1` over WebSocket. No `ogreg` binary or repository clone is required.
-
-Run the hosted standalone bundle:
+Run the published image directly:
 
 ```sh
-curl -fsSLo regmon-bridge.js https://lomzem.github.io/regmon/bridge.js
-bun regmon-bridge.js --host <frame-host> --slot <1-20>
+docker run -d --name regmon -p 3000:3000 --restart unless-stopped ghcr.io/lomzem/regmon:latest
 ```
 
-Or run from a local checkout:
+Or run with Docker Compose (recommended on Windows Docker Desktop):
 
 ```sh
-bun run bridge -- --host <frame-host> --slot <1-20>
+docker compose up -d
 ```
 
-Optional flags: `--port <1-65535>` (default `5253`), `--timeout <ms>` (default `2000`, range `100..30000`), `--listen-port <port>` (default `8765`), `--allow-origin <origin>` (repeatable), `--no-force` (do not evict an existing frame connection when full), `--debug` (log OGP frames and connection diagnostics to `stderr`). Localhost origins (`http://localhost:*`, `http://127.0.0.1:*`) and `https://lomzem.github.io` are allowed by default for the read-only `fpgara` command.
+Open `http://localhost:3000` on the host machine, or share a live target URL with coworkers on the LAN:
+
+```text
+http://<windows-ip>:3000/?host=10.3.45.67&slot=14
+```
+
+Multiple coworkers viewing the same `(host, port, slot)` share a single persistent OGP TCP connection and coalesced hardware reads. Cards without `fpgara` automatically fall back to `fpgarr` register sweeps and cache the strategy per session.
+
+### Environment Variables
+
+| Variable                      | Default   | Description                                                          |
+| ----------------------------- | --------- | -------------------------------------------------------------------- |
+| `HOST`                        | `0.0.0.0` | HTTP bind address                                                    |
+| `PORT`                        | `3000`    | HTTP listen port                                                     |
+| `REGMON_STATIC_DIR`           | `./build` | Directory serving prerendered static assets (`/app/build` in Docker) |
+| `REGMON_TIMEOUT_MS`           | `2000`    | OGP command deadline in ms (`100..30000`)                            |
+| `REGMON_IDLE_MS`              | `30000`   | Idle OGP TCP session eviction timeout in ms                          |
+| `REGMON_NO_FORCE`             | `0`       | Set to `1` to avoid evicting an existing frame connection when full  |
+| `REGMON_REG_READ_CONCURRENCY` | `1`       | Pipelined `fpgarr` window width (`1..32`)                            |
+| `REGMON_SSE_HEARTBEAT_MS`     | `15000`   | SSE keepalive comment interval in ms                                 |
+| `REGMON_DEBUG`                | `0`       | Set to `1` to log OGP frames and diagnostics to `stderr`             |
 
 ## Development
 
 ```sh
 bun install
-bun run dev
-bun run ci:fast
-bun run ci:thorough
-bun run bench
-bun run build
-bun run preview
+bun run dev:server   # start Bun device server on :3000
+bun run dev          # start Vite dev server (proxies /api to :3000)
+bun run ci:fast      # format:check, lint, check:repo, test:server
+bun run ci:thorough  # ci:fast, check, test:client (Chromium + Firefox), build, smoke:server
+bun run build        # prerendered static SPA (build/) + bundled server (dist/server.js)
+bun run start        # serve build/ + /api from dist/server.js
 ```
 
-GitHub Actions runs fast CI, thorough CI (including `smoke:bridge`), and deploys the static site with `/bridge.js` to GitHub Pages on pushes to `main`.
+GitHub Actions runs `fast-ci`, `thorough-ci`, builds and smoke-tests the `linux/amd64` distroless Docker image, and publishes `ghcr.io/lomzem/regmon:latest` on pushes to `main`.

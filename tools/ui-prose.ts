@@ -63,7 +63,7 @@ const URL_OR_COMMAND_RE = /(?:https?|wss?):\/\/|\s&&\s|\s\|\|\s|\s\|\s|(?:^|\s)-
 const TAILWIND_UTILITY_RE =
 	/^(?:[a-z0-9-]+:|(?:bg|text|border|ring|outline|shadow|rounded|font|leading|tracking|flex|grid|items|justify|content|self|place|gap|space|p|px|py|pt|pr|pb|pl|m|mx|my|mt|mr|mb|ml|w|h|size|min-w|max-w|min-h|max-h|inset|top|right|bottom|left|z|overflow|whitespace|select|pointer-events|cursor|opacity|transition|duration|ease|animate|contain|divide|shrink|grow|basis|col|row|aspect|object|fill|stroke|tabular|align|break|list|appearance|resize|scroll|snap|touch|will-change|backdrop|blur|scale|rotate|translate|skew|origin|data|aria)-)/;
 const SKIPPED_ESTREE_KEYS = new Set(['type', 'start', 'end', 'loc', 'parent']);
-const TS_EXCLUDED_PROSE_FILES = new Set(['src/lib/features/device-session/bridge-command.ts']);
+const TS_SERVER_PREFIX = 'src/lib/features/device-server/';
 const TS_TEST_OR_DECL_RE = /(?:\.(?:spec|test)\.ts|\.d\.ts)$/;
 
 function toPosix(path: string): string {
@@ -712,17 +712,9 @@ function isErrorLikeConstruct(node: ts.Node): boolean {
 	return false;
 }
 
-function isSkippedTsContext(node: ts.Node, relPath: string): boolean {
+function isSkippedTsContext(node: ts.Node): boolean {
 	if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) return true;
 	if (ts.isPropertyAssignment(node) && ts.isIdentifier(node.name) && node.name.text === 'message') {
-		return true;
-	}
-	if (
-		relPath === 'src/lib/features/bridge-service/cli.ts' &&
-		ts.isVariableDeclaration(node) &&
-		ts.isIdentifier(node.name) &&
-		node.name.text === 'BRIDGE_CLI_USAGE'
-	) {
 		return true;
 	}
 	return isErrorLikeConstruct(node);
@@ -740,13 +732,13 @@ function extractTsStringText(node: ts.Node): string | null {
 
 export function checkUiProseTsSource(source: string, file: string): UiProseViolation[] {
 	const relPath = toPosix(file);
-	if (TS_EXCLUDED_PROSE_FILES.has(relPath)) return [];
+	if (relPath.startsWith(TS_SERVER_PREFIX)) return [];
 
 	const sourceFile = ts.createSourceFile(relPath, source, ts.ScriptTarget.Latest, true);
 	const violations: UiProseViolation[] = [];
 
 	const visit = (node: ts.Node): void => {
-		if (isSkippedTsContext(node, relPath)) return;
+		if (isSkippedTsContext(node)) return;
 		const text = extractTsStringText(node);
 		if (text !== null && isProseScriptString(text)) {
 			const { line } = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));

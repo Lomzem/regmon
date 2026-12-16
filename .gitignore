@@ -6,8 +6,7 @@ node_modules
 .wrangler
 /.svelte-kit
 /build
-dist
-static/bridge.js
+dist/
 
 .DS_Store
 Thumbs.db

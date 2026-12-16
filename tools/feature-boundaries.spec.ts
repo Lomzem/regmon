@@ -21,11 +21,11 @@ function createFixtureWorkspace(files: Record<string, string>): string {
 		'src/lib/features/monitor/index.ts': "export { Monitor } from './Monitor';\n",
 		'src/lib/features/monitor/Monitor.ts':
 			"import { session } from '$lib/features/device-session';\nimport { map } from '$lib/features/register-map';\nexport const Monitor = { session, map };\n",
-		'src/lib/features/bridge-service/index.server.ts': 'export function runBridgeCli() {}\n',
+		'src/lib/features/device-server/index.server.ts': 'export function runDeviceServerCli() {}\n',
 		'src/routes/+page.svelte':
 			'<script lang="ts">\nimport { Monitor } from \'$lib/features/monitor\';\nvoid Monitor;\n</script>\n',
-		'scripts/bridge.ts':
-			"import { runBridgeCli } from '../src/lib/features/bridge-service/index.server';\nrunBridgeCli();\n"
+		'server/main.ts':
+			"import { runDeviceServerCli } from '../src/lib/features/device-server/index.server';\nrunDeviceServerCli();\n"
 	};
 
 	const merged = { ...defaults, ...files };
@@ -101,11 +101,11 @@ describe('feature-boundaries', () => {
 			'Browser code cannot import server runtime'
 		);
 
-		const browserToBridgeRoot = createFixtureWorkspace({
+		const browserToServerRoot = createFixtureWorkspace({
 			'src/lib/features/monitor/Monitor.ts':
-				"import { runBridgeCli } from '$lib/features/bridge-service/index.server';\nexport const Monitor = runBridgeCli;\n"
+				"import { runDeviceServerCli } from '$lib/features/device-server/index.server';\nexport const Monitor = runDeviceServerCli;\n"
 		});
-		expect(checkFeatureBoundaries(browserToBridgeRoot).join('\n')).toContain(
+		expect(checkFeatureBoundaries(browserToServerRoot).join('\n')).toContain(
 			'Browser code cannot import server module'
 		);
 
@@ -132,6 +132,13 @@ describe('feature-boundaries', () => {
 			'Undeclared feature directory: src/lib/features/rogue'
 		);
 
+		const legacyBridgeRoot = createFixtureWorkspace({
+			'src/lib/features/bridge-service/index.server.ts': 'export const legacy = 1;\n'
+		});
+		expect(checkFeatureBoundaries(legacyBridgeRoot).join('\n')).toContain(
+			'Forbidden legacy path present: src/lib/features/bridge-service'
+		);
+
 		const legacyRoot = createFixtureWorkspace({
 			'src/lib/rdl/parser.ts': 'export const legacy = 1;\n'
 		});
@@ -143,7 +150,7 @@ describe('feature-boundaries', () => {
 	it('rejects shared-lib relay/utils leaks, bare Node builtins, and inline Svelte template imports', () => {
 		const relayRoot = createFixtureWorkspace({
 			'src/lib/relay.ts':
-				"export { runBridgeCli } from '$lib/features/bridge-service/index.server';\n"
+				"export { runDeviceServerCli } from '$lib/features/device-server/index.server';\n"
 		});
 		expect(checkFeatureBoundaries(relayRoot).join('\n')).toContain(
 			'Browser code cannot import server module'

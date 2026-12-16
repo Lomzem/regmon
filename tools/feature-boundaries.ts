@@ -14,7 +14,7 @@ export const FEATURE_POLICY: Readonly<Record<string, FeaturePolicyEntry>> = {
 	monitor: { entry: 'index.ts', allows: ['device-session', 'register-map'] },
 	'device-session': { entry: 'index.ts', allows: [] },
 	'register-map': { entry: 'index.ts', allows: [] },
-	'bridge-service': { entry: 'index.server.ts', allows: [] }
+	'device-server': { entry: 'index.server.ts', allows: [] }
 };
 
 export const FORBIDDEN_LEGACY_PATHS = [
@@ -24,6 +24,10 @@ export const FORBIDDEN_LEGACY_PATHS = [
 	'src/lib/registers',
 	'src/lib/serial',
 	'src/lib/bridge',
+	'src/lib/features/bridge-service',
+	'src/lib/contracts/bridge-wire',
+	'src/lib/contracts/bridge-wire.ts',
+	'scripts/bridge.ts',
 	'scripts/ogreg-bridge.ts'
 ] as const;
 
@@ -42,7 +46,7 @@ type Zone =
 	| { readonly kind: 'contracts' }
 	| { readonly kind: 'ui' }
 	| { readonly kind: 'routes' }
-	| { readonly kind: 'scripts' }
+	| { readonly kind: 'server' }
 	| { readonly kind: 'other' };
 
 const SOURCE_EXTENSIONS = ['.ts', '.svelte.ts', '.js', '.svelte', '.mjs', '.mts'] as const;
@@ -80,7 +84,7 @@ function classifyZone(relPath: string): Zone {
 	if (posix.startsWith('src/lib/contracts/')) return { kind: 'contracts' };
 	if (posix.startsWith('src/lib/components/ui/')) return { kind: 'ui' };
 	if (posix.startsWith('src/routes/')) return { kind: 'routes' };
-	if (posix.startsWith('scripts/')) return { kind: 'scripts' };
+	if (posix.startsWith('server/')) return { kind: 'server' };
 	return { kind: 'other' };
 }
 
@@ -88,7 +92,7 @@ function isBrowserZone(relPath: string): boolean {
 	const posix = toPosix(relPath);
 	if (!posix.startsWith('src/')) return false;
 	if (TEST_FILE_RE.test(posix) || SERVER_FILE_RE.test(posix)) return false;
-	return !posix.startsWith('src/lib/features/bridge-service/');
+	return !posix.startsWith('src/lib/features/device-server/');
 }
 
 function scanNonLiteralDynamicImports(
@@ -310,11 +314,11 @@ function checkBrowserImport(
 		return `${relPath}:${line}: Browser code cannot import server runtime "${specifier}"`;
 	}
 	if (!resolvedTarget) return null;
-	if (resolvedTarget.startsWith('scripts/')) {
-		return `${relPath}:${line}: Browser code cannot import scripts file "${resolvedTarget}"`;
+	if (resolvedTarget.startsWith('server/')) {
+		return `${relPath}:${line}: Browser code cannot import server entry file "${resolvedTarget}"`;
 	}
 	if (
-		resolvedTarget.startsWith('src/lib/features/bridge-service/') ||
+		resolvedTarget.startsWith('src/lib/features/device-server/') ||
 		SERVER_FILE_RE.test(resolvedTarget)
 	) {
 		return `${relPath}:${line}: Browser code cannot import server module "${resolvedTarget}"`;
@@ -352,9 +356,12 @@ function checkFeatureTargetImport(
 		return null;
 	}
 
-	if (sourceZone.kind === 'scripts') {
-		if (targetFeature !== 'bridge-service' || targetRelPath !== entry) {
-			return `${relPath}:${line}: Scripts may only import bridge-service public entry (${featureEntryPath('bridge-service')})`;
+	if (sourceZone.kind === 'server') {
+		if (relPath !== 'server/main.ts') {
+			return `${relPath}:${line}: Only server/main.ts may import device-server public entry`;
+		}
+		if (targetFeature !== 'device-server' || targetRelPath !== entry) {
+			return `${relPath}:${line}: Server entry may only import device-server public entry (${featureEntryPath('device-server')})`;
 		}
 		return null;
 	}
@@ -388,8 +395,8 @@ function checkResolvedImport(
 		return checkFeatureTargetImport(relPath, line, sourceZone, targetZone.name, resolvedTarget);
 	}
 
-	if (sourceZone.kind === 'scripts' && targetZone.kind !== 'scripts') {
-		return `${relPath}:${line}: Scripts may only import bridge-service entry (got "${resolvedTarget}")`;
+	if (sourceZone.kind === 'server' && targetZone.kind !== 'server') {
+		return `${relPath}:${line}: Server entry may only import device-server entry (got "${resolvedTarget}")`;
 	}
 
 	return null;
@@ -485,7 +492,7 @@ export function checkFeatureBoundaries(rootDir: string): string[] {
 
 	const files = [
 		...collectSourceFiles(join(rootDir, 'src')),
-		...collectSourceFiles(join(rootDir, 'scripts'))
+		...collectSourceFiles(join(rootDir, 'server'))
 	];
 
 	for (const fullPath of files) {
