@@ -660,6 +660,185 @@ describe('DeviceSession network HTTP/SSE lifecycle', () => {
 		await waitFor(() => server.streamRequests.length === 3);
 		expect(server.streamRequests[2]?.searchParams.get('raw')).toBe('1');
 	});
+
+	it('commits A again on manual refresh after SSE moves frame from A to B', async () => {
+		const snapA = makeSnapshot(0x11);
+		const snapB = makeSnapshot(0x22);
+		let snapshotCall = 0;
+
+		const server = await startMockApiServer({
+			onStream: (conn, res) => {
+				res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+				conn.sendEvent({
+					type: 'snapshot',
+					seq: 1,
+					capturedAt: 1000,
+					data: encodeSnapshotBase64(snapA)
+				});
+			},
+			onSnapshot: (req, _url, res) => {
+				snapshotCall += 1;
+				const seq = snapshotCall === 1 ? '2' : '4';
+				const capturedAt = snapshotCall === 1 ? '2000' : '4000';
+				if (req.headers['if-none-match'] === '"etag-a"') {
+					res.writeHead(304, {
+						ETag: '"etag-a"',
+						[HEADER_SNAPSHOT_SEQ]: seq,
+						[HEADER_SNAPSHOT_CAPTURED_AT]: capturedAt
+					});
+					res.end();
+					return;
+				}
+				res.writeHead(200, {
+					'Content-Type': 'application/octet-stream',
+					ETag: '"etag-a"',
+					[HEADER_SNAPSHOT_SEQ]: seq,
+					[HEADER_SNAPSHOT_CAPTURED_AT]: capturedAt
+				});
+				res.end(Buffer.from(snapA));
+			}
+		});
+		activeServers.push(server);
+		installRelativeApiFetch(server.baseUrl);
+
+		const session = createDeviceSession({
+			initialHost: '10.0.0.14',
+			initialSlot: '2',
+			serial: null
+		});
+		session.initBrowser();
+		activeSessions.push(session);
+
+		session.connect();
+		await waitFor(() => session.status.kind === 'connected');
+		expect(session.frame.read(0)).toBe(0x11);
+
+		// Manual refresh stores ETag for A
+		session.refreshNow();
+		await waitFor(() => session.frame.capturedAt === 2000);
+
+		// SSE updates frame to B
+		server.streams[0]?.sendEvent({
+			type: 'snapshot',
+			seq: 3,
+			capturedAt: 3000,
+			data: encodeSnapshotBase64(snapB)
+		});
+		await waitFor(() => session.frame.read(0) === 0x22);
+
+		// Hardware returns to A; manual refresh must not stay stuck on B via stale 304
+		session.refreshNow();
+		await waitFor(() => session.frame.capturedAt === 4000);
+		expect(server.snapshotRequests[1]?.ifNoneMatch).toBeNull();
+		expect(session.frame.read(0)).toBe(0x11);
+	});
+
+	it('does not let a delayed HTTP refresh overwrite SSE error or stream EOF back to connected', async () => {
+		const snap1 = makeSnapshot(0x10);
+		const snapRefresh = makeSnapshot(0x44);
+		const pendingReleases: Array<() => void> = [];
+
+		const server = await startMockApiServer({
+			onStream: (conn, res) => {
+				res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+				conn.sendEvent({
+					type: 'snapshot',
+					seq: 1,
+					capturedAt: 1000,
+					data: encodeSnapshotBase64(snap1)
+				});
+			},
+			onSnapshot: (_req, _url, res) => {
+				pendingReleases.push(() => {
+					res.writeHead(200, {
+						'Content-Type': 'application/octet-stream',
+						ETag: '"s-late"',
+						[HEADER_SNAPSHOT_SEQ]: '10',
+						[HEADER_SNAPSHOT_CAPTURED_AT]: '9000'
+					});
+					res.end(Buffer.from(snapRefresh));
+				});
+			}
+		});
+		activeServers.push(server);
+		installRelativeApiFetch(server.baseUrl);
+
+		const session = createDeviceSession({
+			initialHost: '10.0.0.15',
+			initialSlot: '2',
+			serial: null
+		});
+		session.initBrowser();
+		activeSessions.push(session);
+
+		session.connect();
+		await waitFor(() => session.status.kind === 'connected');
+
+		// Delayed HTTP refresh started before SSE error event
+		session.refreshNow();
+		await waitFor(() => pendingReleases.length === 1);
+		server.streams[0]?.sendEvent({ type: 'error', code: 'unreachable' });
+		await waitFor(() => session.status.kind === 'error');
+
+		pendingReleases.shift()?.();
+		await new Promise((r) => setTimeout(r, 40));
+		expect(session.status).toEqual({ kind: 'error', error: { code: 'unreachable' } });
+		expect(session.frame.read(0)).toBe(0x10);
+
+		// Delayed HTTP refresh started before unexpected SSE stream EOF
+		session.retry();
+		await waitFor(() => server.streams.length === 2 && session.status.kind === 'connected');
+		session.refreshNow();
+		await waitFor(() => pendingReleases.length === 1);
+		server.streams[1]?.close();
+		await waitFor(() => session.status.kind === 'error' && !session.connected);
+
+		pendingReleases.shift()?.();
+		await new Promise((r) => setTimeout(r, 40));
+		expect(session.status).toEqual({ kind: 'error', error: { code: 'disconnected' } });
+		expect(session.connected).toBe(false);
+		expect(session.frame.read(0)).toBe(0x10);
+	});
+
+	it('restarts an active SSE stream on interval and rawLogEnabled changes while in error state', async () => {
+		const snap = makeSnapshot(0x31);
+		const server = await startMockApiServer({
+			onStream: (_conn, res) => {
+				res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+			}
+		});
+		activeServers.push(server);
+		installRelativeApiFetch(server.baseUrl);
+
+		const session = createDeviceSession({
+			initialHost: '10.0.0.16',
+			initialSlot: '3',
+			serial: null
+		});
+		session.initBrowser();
+		activeSessions.push(session);
+
+		session.connect();
+		await waitFor(() => server.streams.length === 1);
+		server.streams[0]?.sendEvent({
+			type: 'snapshot',
+			seq: 1,
+			capturedAt: 1000,
+			data: encodeSnapshotBase64(snap)
+		});
+		await waitFor(() => session.status.kind === 'connected');
+
+		server.streams[0]?.sendEvent({ type: 'error', code: 'incomplete', detail: '4/16' });
+		await waitFor(() => session.status.kind === 'error');
+
+		session.setIntervalMs(100);
+		await waitFor(() => server.streamRequests.length === 2);
+		expect(server.streamRequests[1]?.searchParams.get('interval')).toBe('100');
+
+		session.setRawLogEnabled(true);
+		await waitFor(() => server.streamRequests.length === 3);
+		expect(server.streamRequests[2]?.searchParams.get('raw')).toBe('1');
+	});
 });
 
 function makeSerialDumpBytes(seed: number): Uint8Array {

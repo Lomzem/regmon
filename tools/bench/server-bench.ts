@@ -13,7 +13,7 @@ import {
 	type BuildArtifactInfo
 } from './mock-servers';
 import { startMockOgpPeer, type MockOgpPeerMetrics } from './ogp';
-import { checksumBytes, mutateSingleByte, summarize, type NumericSummary } from './stats';
+import { checksumBytes, summarize, type NumericSummary } from './stats';
 
 export interface CompactNumericSummary {
 	readonly n: number;
@@ -693,11 +693,16 @@ async function measureRegReadWarmSweep(
 	};
 }
 
+interface ObservedSseSnapshot {
+	readonly seq: number;
+	readonly checksum: number;
+}
+
 interface SseClientCounts {
-	verifiedSnapshots: number;
 	ticks: number;
 	errors: number;
 	lastSeq: number;
+	readonly snapshots: ObservedSseSnapshot[];
 }
 
 function parseSseBlock(
@@ -713,24 +718,7 @@ function parseSseBlock(
 	return { eventName, data: dataLines.join('\n') };
 }
 
-function isValidIncrementSnapshot(
-	bytes: Uint8Array,
-	baseBytes: Uint8Array,
-	emittedChecksums: ReadonlySet<number>
-): boolean {
-	if (bytes.length !== 256) return false;
-	const delta = (bytes[0] - baseBytes[0]) & 0xff;
-	const expectedChecksum = checksumBytes(mutateSingleByte(baseBytes, 0, delta));
-	const actualChecksum = checksumBytes(bytes);
-	return actualChecksum === expectedChecksum && emittedChecksums.has(actualChecksum);
-}
-
-function recordSseBlock(
-	block: string,
-	counts: SseClientCounts,
-	baseBytes: Uint8Array,
-	emittedChecksums: ReadonlySet<number>
-): void {
+function recordSseBlock(block: string, counts: SseClientCounts): void {
 	const parsed = parseSseBlock(block);
 	if (!parsed) return;
 	const decoded = Effect.runSync(Effect.either(decodeSseEvent(parsed.eventName, parsed.data)));
@@ -742,9 +730,9 @@ function recordSseBlock(
 	if (ev.type === 'snapshot') {
 		const bytes = decodeSnapshotBase64(ev.data);
 		const monotonic = ev.seq > counts.lastSeq;
-		if (bytes && monotonic && isValidIncrementSnapshot(bytes, baseBytes, emittedChecksums)) {
+		if (bytes && bytes.length === 256 && monotonic) {
 			counts.lastSeq = ev.seq;
-			counts.verifiedSnapshots += 1;
+			counts.snapshots.push({ seq: ev.seq, checksum: checksumBytes(bytes) });
 		} else {
 			counts.errors += 1;
 		}
@@ -762,6 +750,55 @@ function recordSseBlock(
 	counts.errors += 1;
 }
 
+function countVerifiedClientSnapshots(
+	snapshots: readonly ObservedSseSnapshot[],
+	baseSeq: number,
+	emittedChecksums: readonly number[]
+): { readonly verified: number; readonly mismatches: number } {
+	let verified = 0;
+	let mismatches = 0;
+	for (const snap of snapshots) {
+		const captureIndex = snap.seq - baseSeq;
+		const expected = emittedChecksums[captureIndex];
+		if (captureIndex >= 0 && expected !== undefined && snap.checksum === expected) {
+			verified += 1;
+		} else {
+			mismatches += 1;
+		}
+	}
+	return { verified, mismatches };
+}
+
+function verifySseFanoutHistory(
+	results: readonly SseClientCounts[],
+	emittedChecksums: readonly number[]
+): {
+	readonly deliveredVerifiedSnapshots: number;
+	readonly deliveredTicks: number;
+	readonly errors: number;
+} {
+	let baseSeq = Number.POSITIVE_INFINITY;
+	for (const r of results) {
+		const first = r.snapshots[0];
+		if (first !== undefined && first.seq < baseSeq) {
+			baseSeq = first.seq;
+		}
+	}
+
+	let deliveredVerifiedSnapshots = 0;
+	let deliveredTicks = 0;
+	let errors = Number.isFinite(baseSeq) ? 0 : 1;
+
+	for (const r of results) {
+		const counts = countVerifiedClientSnapshots(r.snapshots, baseSeq, emittedChecksums);
+		deliveredVerifiedSnapshots += counts.verified;
+		deliveredTicks += r.ticks;
+		errors += r.errors + counts.mismatches;
+	}
+
+	return { deliveredVerifiedSnapshots, deliveredTicks, errors };
+}
+
 function drainSseBlocks(
 	buffer: string,
 	onBlock: (rawBlock: string) => boolean
@@ -776,13 +813,8 @@ function drainSseBlocks(
 	}
 }
 
-async function consumeSseClient(
-	url: string,
-	signal: AbortSignal,
-	baseBytes: Uint8Array,
-	emittedChecksums: ReadonlySet<number>
-): Promise<SseClientCounts> {
-	const counts: SseClientCounts = { verifiedSnapshots: 0, ticks: 0, errors: 0, lastSeq: 0 };
+async function consumeSseClient(url: string, signal: AbortSignal): Promise<SseClientCounts> {
+	const counts: SseClientCounts = { ticks: 0, errors: 0, lastSeq: 0, snapshots: [] };
 	const response = await fetch(url, { signal }).catch(() => null);
 	if (!response || response.status !== 200 || !response.body) {
 		if (!signal.aborted) counts.errors += 1;
@@ -798,7 +830,7 @@ async function consumeSseClient(
 		if (step.done) break;
 		buffer += decoder.decode(step.value, { stream: true }).replace(/\r\n/g, '\n');
 		buffer = drainSseBlocks(buffer, (rawBlock) => {
-			recordSseBlock(rawBlock.slice(0, -2), counts, baseBytes, emittedChecksums);
+			recordSseBlock(rawBlock.slice(0, -2), counts);
 			return false;
 		}).remainder;
 	}
@@ -815,25 +847,21 @@ async function measureSseFanoutLevel(
 	const peer = startMockOgpPeer(baseBytes, { mode: 'increment', fpgaraSlot: 1 });
 	const streamUrl = `${serverUrl}/api/stream?host=127.0.0.1&port=${peer.port}&slot=1&interval=100`;
 	const controller = new AbortController();
-	const emittedChecksums = peer.emittedChecksums();
 
 	const clientPromises = Array.from({ length: clients }, () =>
-		consumeSseClient(streamUrl, controller.signal, baseBytes, emittedChecksums)
+		consumeSseClient(streamUrl, controller.signal)
 	);
 	await Bun.sleep(windowMs);
 	controller.abort();
 	const results = await Promise.all(clientPromises);
 	const m = peer.metrics();
+	const emittedChecksums = peer.emittedChecksums().slice();
 	peer.stop();
 
-	let deliveredVerifiedSnapshots = 0;
-	let deliveredTicks = 0;
-	let errors = 0;
-	for (const r of results) {
-		deliveredVerifiedSnapshots += r.verifiedSnapshots;
-		deliveredTicks += r.ticks;
-		errors += r.errors;
-	}
+	const { deliveredVerifiedSnapshots, deliveredTicks, errors } = verifySseFanoutHistory(
+		results,
+		emittedChecksums
+	);
 
 	if (errors > 0 || m.totalConnections !== 1 || m.fpgaraCommands === 0) {
 		throw new Error(
@@ -1012,16 +1040,19 @@ async function measureActive10SseRss(
 	const peer = startMockOgpPeer(baseBytes, { mode: 'increment', fpgaraSlot: 1 });
 	const streamUrl = `${proc.url}/api/stream?host=127.0.0.1&port=${peer.port}&slot=1&interval=100`;
 	const controller = new AbortController();
-	const emittedChecksums = peer.emittedChecksums();
-	const clients = Array.from({ length: 10 }, () =>
-		consumeSseClient(streamUrl, controller.signal, baseBytes, emittedChecksums)
-	);
+	const clients = Array.from({ length: 10 }, () => consumeSseClient(streamUrl, controller.signal));
 	await Bun.sleep(500);
 	const active10SseVmRssBytes = readProcVmRssBytes(proc.pid);
 	controller.abort();
-	await Promise.all(clients);
+	const clientResults = await Promise.all(clients);
+	const verified = verifySseFanoutHistory(clientResults, peer.emittedChecksums().slice());
 	peer.stop();
 	await proc.stop();
+	if (verified.errors > 0 || verified.deliveredVerifiedSnapshots === 0) {
+		throw new Error(
+			`Active 10 SSE RSS check failed: errors=${verified.errors} snapshots=${verified.deliveredVerifiedSnapshots}`
+		);
+	}
 
 	return { idleVmRssBytes, active10SseVmRssBytes };
 }

@@ -174,6 +174,21 @@ function createClsTracker(): ClsTracker {
 	};
 }
 
+function assertZeroCls(tracker: ClsTracker, label: string): void {
+	if (/Chrom(?:e|ium)\//.test(navigator.userAgent)) {
+		expect(
+			tracker.supported,
+			`${label}: expected layout-shift PerformanceObserver support in Chromium`
+		).toBe(true);
+	}
+	if (tracker.supported) {
+		expect(
+			tracker.cls(),
+			`${label}: expected CLS === 0, got ${tracker.cls()} (${tracker.details()})`
+		).toBe(0);
+	}
+}
+
 function readRect(el: Element | null): RectSnapshot | null {
 	if (!el) return null;
 	const rect = el.getBoundingClientRect();
@@ -411,9 +426,7 @@ async function verifyColdLoadViewport(
 	await waitTwoFrames();
 	assertLandmarksStable(baseline, captureLandmarks(true), `${labelPrefix} registers tab`);
 
-	if (tracker.supported) {
-		expect(tracker.cls(), `${labelPrefix}: expected CLS === 0 (${tracker.details()})`).toBe(0);
-	}
+	assertZeroCls(tracker, labelPrefix);
 	tracker.disconnect();
 	screen.unmount();
 }
@@ -636,11 +649,7 @@ describe('zero layout shift contract', () => {
 		await expect.element(page.getByRole('button', { name: 'Connect' })).toBeVisible();
 		await check('disconnect');
 
-		if (tracker.supported) {
-			expect(tracker.cls(), `Expected CLS === 0, got ${tracker.cls()} (${tracker.details()})`).toBe(
-				0
-			);
-		}
+		assertZeroCls(tracker, 'live transitions');
 		tracker.disconnect();
 		screen.unmount();
 	});

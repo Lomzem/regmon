@@ -740,7 +740,7 @@ describe('device-server HTTP API and OGP acquisition', () => {
 				port: 0,
 				staticDir: null,
 				timeoutMs: 2000,
-				idleTimeoutMs: 80,
+				idleTimeoutMs: 60,
 				force: true,
 				regReadConcurrency: 1,
 				sseHeartbeatMs: 15000,
@@ -761,35 +761,62 @@ describe('device-server HTTP API and OGP acquisition', () => {
 
 			const streamRes = await fetch(handle.url + '/api/stream?host=127.0.0.1&port=' + peerPort + '&slot=10&interval=100');
 			await streamRes.text().catch(() => '');
-			await Bun.sleep(250);
+			process.stdout.write(JSON.stringify({ threw }) + '\\n');
+			await new Promise((resolve) => {
+				process.stdin.resume();
+				process.stdin.once('end', resolve);
+			});
 			handle.stop();
-			process.stdout.write(JSON.stringify({ threw }));
 		`;
 
-		const result = await new Promise<{ readonly threw: boolean }>((resolveRun, rejectRun) => {
-			const child = spawn('bun', ['-e', script], {
-				cwd: ROOT_DIR,
-				env: { ...process.env, PEER_PORT: String(peer.port) },
-				stdio: ['ignore', 'pipe', 'pipe']
+		const child = spawn('bun', ['-e', script], {
+			cwd: ROOT_DIR,
+			env: { ...process.env, PEER_PORT: String(peer.port) },
+			stdio: ['pipe', 'pipe', 'pipe']
+		});
+		let err = '';
+		child.stderr.on('data', (chunk: Buffer) => {
+			err += chunk.toString('utf8');
+		});
+
+		const stopChild = (): Promise<number | null> => {
+			if (child.exitCode !== null) return Promise.resolve(child.exitCode);
+			child.stdin.end();
+			return new Promise<number | null>((resolveExit) => {
+				child.once('close', (code) => resolveExit(code));
 			});
+		};
+
+		const ready = new Promise<{ readonly threw: boolean }>((resolveReady, rejectReady) => {
 			let out = '';
-			let err = '';
 			child.stdout.on('data', (chunk: Buffer) => {
 				out += chunk.toString('utf8');
+				const newline = out.indexOf('\n');
+				if (newline !== -1) {
+					resolveReady(JSON.parse(out.slice(0, newline)) as { readonly threw: boolean });
+				}
 			});
-			child.stderr.on('data', (chunk: Buffer) => {
-				err += chunk.toString('utf8');
-			});
-			child.once('error', rejectRun);
+			child.once('error', rejectReady);
 			child.once('close', (code) => {
-				if (code !== 0) rejectRun(new Error(`Bun child exited ${String(code)}: ${err}`));
-				else resolveRun(JSON.parse(out) as { readonly threw: boolean });
+				rejectReady(new Error(`Bun child exited early (${String(code)}): ${err}`));
 			});
 		});
 
-		expect(result.threw).toBe(true);
-		await waitUntil(() => peer.openSocketCount() === 0, 1500);
-		expect(peer.openSocketCount()).toBe(0);
+		await (async () => {
+			const result = await ready;
+			expect(result.threw).toBe(true);
+			const commandsAfterStream = peer.commands.length;
+			expect(commandsAfterStream).toBe(1);
+
+			// Server stays alive past 2 * idleTimeoutMs (120ms) and 2 * poll interval (200ms)
+			await new Promise((r) => setTimeout(r, 250));
+			expect(child.exitCode).toBeNull();
+			expect(peer.openSocketCount()).toBe(0);
+			expect(peer.commands.length).toBe(commandsAfterStream);
+
+			const exitCode = await stopChild();
+			expect(exitCode, err).toBe(0);
+		})().finally(() => stopChild());
 	});
 });
 

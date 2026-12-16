@@ -28,6 +28,7 @@ const OGP_MAX_COMMAND_BYTES = 259;
 const REG_ADDRESS_MAX = 0xff_ff_ff;
 const UNSUPPORTED_ACK_DRAIN_MS = 50;
 const REG_READ_PRINT_RE = /^\s*Register\s+0x([0-9a-fA-F]+)\s+=\s+0x([0-9a-fA-F]+)\s*$/;
+const REG_READ_PREFIX_RE = /^Register\s/;
 const EMPTY_BYTES = new Uint8Array(0);
 const UTF8_ENCODER = new TextEncoder();
 const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
@@ -315,6 +316,10 @@ export class OgpFrameDecoder {
 		return Either.right(messages);
 	}
 
+	hasPendingBytes(): boolean {
+		return this.buffer.length > 0;
+	}
+
 	reset(): void {
 		this.buffer = EMPTY_BYTES;
 	}
@@ -344,6 +349,7 @@ interface DumpMode {
 
 interface DrainingAckMode {
 	readonly kind: 'draining-ack';
+	readonly assembler: RegisterDumpAssembler;
 }
 
 interface ReconnectingRegReadMode {
@@ -665,6 +671,11 @@ export class OgpTargetClient {
 		);
 		this.destroyConnection();
 		if (!this.activeOp) return;
+		if (hadHandshake && this.activeOp.mode.kind === 'draining-ack') {
+			this.trace('socket error during unsupported fpgara ACK drain; reconnecting for reg-read');
+			this.reconnectForRegRead(this.activeOp);
+			return;
+		}
 		this.failActive(
 			hadHandshake ? protocolError(`network error: ${error.message}`) : classifyConnectError(error)
 		);
@@ -768,7 +779,7 @@ export class OgpTargetClient {
 			return this.handleDumpCardMessage(conn, op, op.mode, message);
 		}
 		if (op.mode.kind === 'draining-ack') {
-			return this.handleDrainingAckMessage(conn, op, message);
+			return this.handleDrainingAckMessage(conn, op, op.mode, message);
 		}
 		if (op.mode.kind === 'reg-read') {
 			return this.handleRegReadCardMessage(conn, op, op.mode, message);
@@ -812,7 +823,7 @@ export class OgpTargetClient {
 				mode.printFrameCount,
 				conn.strategy
 			);
-			return true;
+			return false;
 		}
 		if (firstAck) this.resetOpTimer(op, this.config.timeoutMs);
 		return false;
@@ -861,7 +872,7 @@ export class OgpTargetClient {
 				mode.printFrameCount,
 				conn.strategy
 			);
-			return true;
+			return false;
 		}
 		return false;
 	}
@@ -878,7 +889,7 @@ export class OgpTargetClient {
 			return true;
 		}
 		this.trace('unsupported fpgara detected before ACK; draining command ACK');
-		op.mode = { kind: 'draining-ack' };
+		op.mode = { kind: 'draining-ack', assembler: mode.assembler };
 		this.resetOpTimer(op, UNSUPPORTED_ACK_DRAIN_MS);
 		return false;
 	}
@@ -886,8 +897,12 @@ export class OgpTargetClient {
 	private handleDrainingAckMessage(
 		conn: TcpConnection,
 		op: ActiveOp,
+		mode: DrainingAckMode,
 		message: OgpMessage
 	): boolean {
+		if (message.kind === OGP_KIND_PRINT) {
+			return this.handleDrainingAckPrint(mode, message.payload);
+		}
 		if (message.kind !== OGP_KIND_COMMAND_ACK) return false;
 		const ack = parseAckPayload(message.payload);
 		if (Either.isLeft(ack)) {
@@ -900,7 +915,29 @@ export class OgpTargetClient {
 		return true;
 	}
 
+	private handleDrainingAckPrint(mode: DrainingAckMode, payload: Uint8Array): boolean {
+		const decoded = decodePrintPayload(payload);
+		if (Either.isLeft(decoded)) {
+			this.destroyConnection();
+			this.failActive(decoded.left);
+			return true;
+		}
+		const normalized = decoded.right.endsWith('\n') ? decoded.right : `${decoded.right}\n`;
+		const snapshots = mode.assembler.push(normalized);
+		if (snapshots.length > 0 || mode.assembler.hasParsedRow()) {
+			this.destroyConnection();
+			this.failActive(protocolError('contradictory register rows after command rejection'));
+			return true;
+		}
+		return false;
+	}
+
 	private beginRegReadSweep(conn: TcpConnection, op: ActiveOp): void {
+		if (conn.decoder.hasPendingBytes()) {
+			this.trace('trailing partial OGP frame on fpgara fallback; reconnecting for reg-read');
+			this.reconnectForRegRead(op);
+			return;
+		}
 		conn.strategy = 'reg-read';
 		const regMode = createRegReadMode(op.includeRaw);
 		op.mode = regMode;
@@ -990,7 +1027,7 @@ export class OgpTargetClient {
 		}
 		const parsed = parseRegReadPrint(decoded.right);
 		if (parsed === null) {
-			if (decoded.right.trim().startsWith('Register ')) {
+			if (REG_READ_PREFIX_RE.test(decoded.right.trim())) {
 				this.destroyConnection();
 				this.failActive(protocolError('malformed register read output'));
 				return true;
@@ -1016,7 +1053,7 @@ export class OgpTargetClient {
 		) {
 			const raw = mode.rawLines !== null ? `${mode.rawLines.join('\n')}\n` : '';
 			this.succeedActive({ bytes: mode.bytes, raw }, mode.printFrameCount, conn.strategy);
-			return true;
+			return false;
 		}
 		return this.pumpRegReadBatch(conn, op, mode);
 	}
@@ -1068,9 +1105,7 @@ export class OgpTargetClient {
 			clearTimeout(op.timer);
 			op.timer = null;
 		}
-		queueMicrotask(() => {
-			op.resolve(result);
-		});
+		op.resolve(result);
 	}
 
 	private succeedActive(

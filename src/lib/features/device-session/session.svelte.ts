@@ -567,8 +567,7 @@ export class DeviceSession {
 	}
 
 	private restartNetworkStreamIfActive(): void {
-		const active = this.status.kind === 'connected' || this.status.kind === 'connecting';
-		if (!active || this.paused || this.networkAbort === null || !this.connectedTarget) {
+		if (this.paused || this.networkAbort === null || !this.connectedTarget) {
 			return;
 		}
 		this.startNetworkStream(this.generation, this.connectedTarget);
@@ -610,6 +609,8 @@ export class DeviceSession {
 				) {
 					return;
 				}
+				this.streamGeneration += 1;
+				this.sseEventCount += 1;
 				const { error, raw } = errorFromServerFailure(cause);
 				if (raw && raw.length > 0) this.log.append(raw);
 				this.connected = false;
@@ -624,11 +625,13 @@ export class DeviceSession {
 			if (event.seq > 0 && event.seq < this.lastAppliedSeq) return;
 			const values = decodeSnapshotBase64(event.data);
 			if (values === null) {
+				this.sseEventCount += 1;
 				this.status = { kind: 'error', error: { code: 'protocol' } };
 				return;
 			}
 			this.sseEventCount += 1;
 			if (event.seq > 0) this.lastAppliedSeq = Math.max(this.lastAppliedSeq, event.seq);
+			this.lastEtag = null;
 			this.frame.commit(values, event.capturedAt);
 			if (event.raw && event.raw.length > 0) {
 				this.log.append(event.raw);
@@ -648,6 +651,7 @@ export class DeviceSession {
 			return;
 		}
 
+		this.sseEventCount += 1;
 		if (event.raw && event.raw.length > 0) {
 			this.log.append(event.raw);
 		}

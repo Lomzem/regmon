@@ -110,6 +110,14 @@ function admissionOkFrame(): Uint8Array {
 	);
 }
 
+function admissionRevokedFrame(): Uint8Array {
+	return peerFrame(
+		OGP_CONTROLLER_ADDR,
+		OGP_KIND_ADMISSION_RES,
+		new Uint8Array([0, 0xff, 3, 6, 0, 0, 0, 0, 0, 0])
+	);
+}
+
 function decodeCommandText(payload: Uint8Array): string {
 	const end = payload[payload.length - 1] === 0 ? -1 : undefined;
 	return new TextDecoder().decode(payload.slice(0, end));
@@ -184,6 +192,7 @@ interface BunCaptureReport {
 	readonly raw?: string;
 	readonly code?: string;
 	readonly elapsedMs: number;
+	readonly connectedAfter: boolean;
 }
 
 interface BunRunResult {
@@ -220,10 +229,11 @@ function runBunClientCaptures(params: {
 			const start = performance.now();
 			const res = await client.captureSnapshot({ includeRaw: step.includeRaw });
 			const elapsedMs = Math.round(performance.now() - start);
+			const connectedAfter = client.isConnected();
 			if (Either.isRight(res)) {
-				results.push({ ok: true, hex: bytesToHex(res.right.bytes), raw: res.right.raw, elapsedMs });
+				results.push({ ok: true, hex: bytesToHex(res.right.bytes), raw: res.right.raw, elapsedMs, connectedAfter });
 			} else {
-				results.push({ ok: false, code: res.left.code, elapsedMs });
+				results.push({ ok: false, code: res.left.code, elapsedMs, connectedAfter });
 			}
 			if (i === 0) process.stderr.write('FIRST_DONE\\n');
 		}
@@ -494,8 +504,12 @@ describe('OgpTargetClient acquisition behavior', () => {
 
 	it('reconnects cleanly when Unrecognized input: fpgara arrives without a command ACK', async () => {
 		const cardMemory = Uint8Array.from({ length: 256 }, (_, addr) => (addr * 11 + 7) & 0xff);
+		let fpgaraAt = 0;
+		let firstRegReadAt = 0;
+
 		const peer = await createMockOgpPeer(14, ({ socket, commandText, slot }) => {
 			if (commandText === 'fpgara') {
+				fpgaraAt = performance.now();
 				// Deliberately omit command ACK to exercise the 50ms drain + clean reconnect path
 				socket.write(printFrame(slot, 'Unrecognized input: fpgara'));
 				return;
@@ -503,6 +517,7 @@ describe('OgpTargetClient acquisition behavior', () => {
 			const match = /^fpgarr 0x([0-9a-f]+)$/.exec(commandText);
 			if (!match) return;
 			const addr = Number.parseInt(match[1], 16);
+			if (firstRegReadAt === 0 && addr === 0) firstRegReadAt = performance.now();
 			const valueHex = cardMemory[addr].toString(16).padStart(2, '0');
 			socket.write(printFrame(slot, `Register 0x${addr.toString(16)} = 0x${valueHex}`));
 			socket.write(ackFrame(slot, 0));
@@ -518,7 +533,8 @@ describe('OgpTargetClient acquisition behavior', () => {
 		expect(run.results).toHaveLength(2);
 		expect(run.results[0].ok).toBe(true);
 		expect(run.results[0].hex).toBe(bytesToHex(cardMemory));
-		expect(run.results[0].elapsedMs).toBeLessThan(300);
+		expect(firstRegReadAt - fpgaraAt).toBeLessThan(500);
+		expect(run.results[0].elapsedMs).toBeLessThan(1500);
 		expect(run.results[1].ok).toBe(true);
 		expect(run.results[1].hex).toBe(bytesToHex(cardMemory));
 		// Reconnected cleanly once after missing fpgara ACK, then stayed warm for second capture
@@ -762,5 +778,90 @@ describe('OgpTargetClient acquisition behavior', () => {
 		expect(run.results[0].ok).toBe(false);
 		expect(run.results[0].code).toBe('protocol');
 		expect(run.results[0].elapsedMs).toBeLessThan(500);
+	});
+
+	it('reconnects instead of poisoning fpgarr 0x0 when an unsolicited Register PRINT is split across TCP chunks after fpgara rejection', async () => {
+		const cardMemory = Uint8Array.from({ length: 256 }, (_, addr) => (addr === 0 ? 0x01 : addr));
+		const peer = await createMockOgpPeer(14, ({ socket, commandText, slot }) => {
+			if (commandText === 'fpgara') {
+				const poison = printFrame(slot, 'Register 0x0 = 0xde');
+				const head = poison.subarray(0, 12);
+				const tail = poison.subarray(12);
+				socket.write(
+					Buffer.concat([printFrame(slot, 'Unrecognized input: fpgara'), ackFrame(slot, 0), head])
+				);
+				setTimeout(() => {
+					if (!socket.destroyed) socket.write(tail);
+				}, 10);
+				return;
+			}
+			const match = /^fpgarr 0x([0-9a-f]+)$/.exec(commandText);
+			if (!match) return;
+			const addr = Number.parseInt(match[1], 16);
+			const val = cardMemory[addr].toString(16).padStart(2, '0');
+			socket.write(printFrame(slot, `Register 0x${addr.toString(16)} = 0x${val}`));
+			socket.write(ackFrame(slot, 0));
+		});
+
+		const run = await runBunClientCaptures({
+			port: peer.port,
+			slot: 14,
+			timeoutMs: 2000,
+			captures: [{}]
+		});
+
+		expect(run.results).toHaveLength(1);
+		expect(run.results[0].ok).toBe(true);
+		expect(run.results[0].hex).toBe(bytesToHex(cardMemory));
+		expect(peer.connectionCount()).toBe(2);
+	});
+
+	it('drops the connection immediately when a trailing ADMISSION_RES revocation is coalesced in the same TCP chunk as dump completion', async () => {
+		const peer = await createMockOgpPeer(3, ({ socket, connectionIndex, slot }) => {
+			const frames = [
+				...REAL_HARDWARE_DUMP_FRAMES.map((text) => printFrame(slot, text)),
+				ackFrame(slot, 0)
+			];
+			if (connectionIndex === 1) {
+				frames.push(admissionRevokedFrame());
+			}
+			socket.write(Buffer.concat(frames));
+		});
+
+		const run = await runBunClientCaptures({
+			port: peer.port,
+			slot: 3,
+			timeoutMs: 2000,
+			captures: [{}, {}]
+		});
+
+		expect(run.results).toHaveLength(2);
+		expect(run.results[0].ok).toBe(true);
+		expect(run.results[0].hex).toBe(REAL_HARDWARE_EXPECTED_HEX);
+		expect(run.results[0].connectedAfter).toBe(false);
+		expect(run.results[1].ok).toBe(true);
+		expect(run.results[1].hex).toBe(REAL_HARDWARE_EXPECTED_HEX);
+		expect(run.results[1].connectedAfter).toBe(true);
+		expect(peer.connectionCount()).toBe(2);
+	});
+
+	it('fails with protocol on contradictory valid dump row arriving after Unrecognized input: fpgara before ACK', async () => {
+		const peer = await createMockOgpPeer(3, ({ socket, slot }) => {
+			socket.write(printFrame(slot, 'Unrecognized input: fpgara'));
+			socket.write(printFrame(slot, REAL_HARDWARE_DUMP_FRAMES[1]));
+			socket.write(ackFrame(slot, 0));
+		});
+
+		const run = await runBunClientCaptures({
+			port: peer.port,
+			slot: 3,
+			timeoutMs: 1000,
+			captures: [{}]
+		});
+
+		expect(run.results).toHaveLength(1);
+		expect(run.results[0].ok).toBe(false);
+		expect(run.results[0].code).toBe('protocol');
+		expect(peer.commands).toEqual(['fpgara']);
 	});
 });

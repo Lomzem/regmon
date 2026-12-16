@@ -338,7 +338,7 @@ async function verifyOgpSnapshots(
 }
 
 interface ProductionHydrationMetrics {
-	readonly cls: number;
+	readonly cls: number | null;
 	readonly shifts: readonly string[];
 	readonly cellCount: number;
 	readonly inspectorText: string;
@@ -399,8 +399,8 @@ async function verifyViewportHydrationCls(
 			const hasSerial = 'serial' in navigator && Boolean(navigator.serial);
 			const hasTransportToggle = document.querySelector('[aria-label="Transport"]') !== null;
 			return {
-				cls: w.__regmonCls ?? 0,
-				shifts: w.__regmonShifts ?? [],
+				cls: typeof w.__regmonCls === 'number' ? w.__regmonCls : null,
+				shifts: Array.isArray(w.__regmonShifts) ? w.__regmonShifts : [],
 				cellCount: cells,
 				inspectorText: inspector,
 				hasSerial,
@@ -423,8 +423,12 @@ async function verifyViewportHydrationCls(
 			`${label}: expected Transport toggle mounted when navigator.serial is present`
 		);
 		assertCondition(
+			typeof metrics.cls === 'number',
+			`${label}: expected CLS init script to report a number, got ${String(metrics.cls)}`
+		);
+		assertCondition(
 			metrics.cls === 0,
-			`${label}: expected production hydration CLS === 0, got ${metrics.cls} (shifts=${metrics.shifts.join(',')})`
+			`${label}: expected production hydration CLS === 0, got ${String(metrics.cls)} (shifts=${metrics.shifts.join(',')})`
 		);
 	})().finally(() => context.close());
 }
