@@ -108,7 +108,7 @@
 	tabindex={-1}
 	aria-label="Registers"
 	data-testid="register-grid"
-	class="overflow-x-auto rounded-md border border-border bg-card p-2 contain-layout contain-style outline-none"
+	class="h-full regmon-scroll overflow-x-auto rounded-md border border-border bg-card p-2 contain-layout contain-style outline-none"
 	onkeydown={handleGridKeydown}
 >
 	<div class="flex min-w-fit flex-col gap-1">

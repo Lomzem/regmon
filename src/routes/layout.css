@@ -203,12 +203,17 @@
 	}
 }
 
-@utility max-h-fields {
-	max-height: min(42vh, 28rem);
+@utility regmon-scroll {
+	scrollbar-gutter: stable;
 }
 
-@utility h-log-viewport {
-	height: 35rem;
+@utility regmon-panel-viewport {
+	height: 38.5rem;
+}
+
+@utility regmon-fields-viewport {
+	height: 18rem;
+	scrollbar-gutter: stable;
 }
 
 @utility h-log-row {
@@ -220,11 +225,19 @@
 	grid-template-columns: 2rem repeat(16, minmax(2.25rem, 1fr));
 }
 
-@utility grid-cols-field-row {
-	grid-template-columns: minmax(0, 1fr) auto auto auto;
+@utility regmon-field-row {
+	grid-template-columns: minmax(0, 1fr) 3.25rem 5.5rem 1.5rem;
+}
+
+@utility regmon-watch-row {
+	grid-template-columns: 3rem minmax(0, 1fr) 4.25rem 3.25rem 1.75rem;
 }
 
 @layer base {
+	html {
+		scrollbar-gutter: stable;
+	}
+
 	* {
 		@apply border-border outline-ring/50;
 	}

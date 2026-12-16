@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { copyToClipboard, formatCopyLabel } from './clipboard';
 import { createMonitorModel } from './model.svelte';
 import { RDL_STORAGE_KEY, SETTINGS_STORAGE_KEY } from './preferences';
 
@@ -31,6 +32,11 @@ class MemoryStorage implements Storage {
 		this.writes.push(key);
 	}
 }
+
+afterEach(() => {
+	vi.restoreAllMocks();
+	vi.unstubAllGlobals();
+});
 
 describe('createMonitorModel', () => {
 	it('clamps selection, treats unchanged selection as no-op, and toggles watched addresses', () => {
@@ -66,25 +72,109 @@ describe('createMonitorModel', () => {
 		expect(storage.writes).not.toContain(RDL_STORAGE_KEY);
 	});
 
-	it('controls LogStore visibility from activeTab and keeps search inspection separate from watchlist', () => {
+	it('controls LogStore visibility and rawLogEnabled from activeTab', () => {
 		const storage = new MemoryStorage();
 		const model = createMonitorModel({ storage, serial: null });
 
 		model.session.log.append('00: 01 02\n');
 		expect(model.session.log.lineCount).toBe(0);
+		expect(model.session.rawLogEnabled).toBe(false);
 
 		model.setActiveTab('log');
 		expect(model.activeTab).toBe('log');
 		expect(model.session.log.lineCount).toBe(1);
+		expect(model.session.rawLogEnabled).toBe(true);
 
 		model.inspectFromSearch(0x2a);
 		expect(model.selectedAddress).toBe(0x2a);
 		expect(model.activeTab).toBe('registers');
+		expect(model.session.rawLogEnabled).toBe(false);
 		expect(model.watchedList).toEqual([]);
 
 		model.session.log.append('10: 03 04\n');
 		expect(model.session.log.lineCount).toBe(1);
 
 		model.dispose();
+	});
+
+	it('defers storage and RDL hydration until initBrowser() when deferBrowserInit is enabled', () => {
+		const storage = new MemoryStorage();
+		storage.setItem(
+			SETTINGS_STORAGE_KEY,
+			JSON.stringify({
+				transportMode: 'network',
+				intervalMs: 1000,
+				host: '10.0.0.5',
+				port: '5259',
+				slot: '7',
+				watches: [0x01, 0x05]
+			})
+		);
+		storage.setItem(
+			RDL_STORAGE_KEY,
+			JSON.stringify({
+				fileName: 'board.rdl',
+				source: 'addrmap b { reg { field {} A[0:0]; } R @ 0x01; };'
+			})
+		);
+
+		const model = createMonitorModel({ storage, serial: null, deferBrowserInit: true });
+		expect(model.session.host).toBe('');
+		expect(model.session.port).toBe('5253');
+		expect(model.session.slot).toBe('1');
+		expect(model.watchedList).toEqual([]);
+		expect(model.registerMap.fileName).toBeNull();
+
+		model.initBrowser();
+		expect(model.session.host).toBe('10.0.0.5');
+		expect(model.session.port).toBe('5259');
+		expect(model.session.slot).toBe('7');
+		expect(model.session.intervalMs).toBe(1000);
+		expect(model.watchedList).toEqual([0x01, 0x05]);
+		expect(model.registerMap.fileName).toBe('board.rdl');
+
+		model.dispose();
+	});
+});
+
+describe('clipboard helper', () => {
+	it('formats compact copy labels and falls back to execCommand when navigator.clipboard is unavailable', async () => {
+		expect(formatCopyLabel('idle')).toBe('Copy');
+		expect(formatCopyLabel('copied')).toBe('Copied');
+		expect(formatCopyLabel('failed')).toBe('Failed');
+
+		let appended = false;
+		let removed = false;
+		let selectedText = '';
+		const fakeTextarea = {
+			value: '',
+			style: {} as Record<string, string>,
+			setAttribute: () => undefined,
+			select: () => {
+				selectedText = fakeTextarea.value;
+			},
+			setSelectionRange: () => undefined,
+			remove: () => {
+				removed = true;
+			}
+		};
+
+		vi.stubGlobal('navigator', {});
+		vi.stubGlobal('document', {
+			activeElement: null,
+			body: {
+				appendChild: () => {
+					appended = true;
+				}
+			},
+			createElement: () => fakeTextarea,
+			execCommand: (cmd: string) => cmd === 'copy'
+		});
+
+		const ok = await copyToClipboard('0x2E');
+		expect(ok).toBe(true);
+		expect(appended).toBe(true);
+		expect(removed).toBe(true);
+		expect(selectedText).toBe('0x2E');
 	});
 });

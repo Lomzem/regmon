@@ -1,19 +1,17 @@
-import type { SessionError, SessionErrorCode } from './types';
+import type { SessionError, SessionErrorCode, SessionStatus } from './types';
 
 const ERROR_LABELS: Record<SessionErrorCode, string> = {
+	'invalid-target': 'Invalid target',
+	unreachable: 'Unreachable',
 	timeout: 'Timeout',
 	refused: 'Refused',
-	dns: 'DNS',
 	revoked: 'Revoked',
-	nack: 'NACK',
-	incomplete: 'Incomplete',
-	busy: 'Busy',
 	protocol: 'Protocol',
-	'version-mismatch': 'Update bridge',
-	'ws-closed': 'Disconnected',
-	'ws-error': 'Bridge error',
-	'invalid-url': 'Bad URL',
-	'serial-unsupported': 'No Serial',
+	incomplete: 'Incomplete',
+	unsupported: 'Unsupported',
+	'server-error': 'Server error',
+	disconnected: 'Disconnected',
+	'serial-unsupported': 'No serial',
 	permission: 'Permission',
 	'port-busy': 'Port busy',
 	'port-lost': 'Port lost',
@@ -29,14 +27,17 @@ export function formatSessionErrorLabel(error: SessionError): string {
 	return base;
 }
 
-export function formatLiveAge(ageMs: number): string {
-	const clamped = Math.max(0, ageMs);
-	if (clamped < 1000) {
-		return `${(clamped / 1000).toFixed(1)}s`;
+export function formatSessionStatusLabel(status: SessionStatus): string {
+	switch (status.kind) {
+		case 'idle':
+			return 'Idle';
+		case 'connecting':
+			return 'Connecting';
+		case 'connected':
+			return '';
+		case 'paused':
+			return 'Paused';
+		case 'error':
+			return formatSessionErrorLabel(status.error);
 	}
-	return `${Math.floor(clamped / 1000)}s`;
-}
-
-export function isStaleAge(ageMs: number, intervalMs: number): boolean {
-	return ageMs >= Math.max(3000, intervalMs * 4);
 }

@@ -12,20 +12,21 @@ export default defineConfig({
 				runes: ({ filename }) =>
 					filename.split(/[/\\]/).includes('node_modules') ? undefined : true
 			},
-			adapter: adapter(),
+			adapter: adapter({
+				precompress: true
+			}),
 			paths: {
 				base: (process.env.BASE_PATH ?? '') as '' | `/${string}`
-			},
-			output: {
-				bundleStrategy: 'inline'
 			}
 		})
 	],
+	server: {
+		proxy: {
+			'/api': 'http://127.0.0.1:3000'
+		}
+	},
 	optimizeDeps: {
 		exclude: ['@lucide/svelte']
-	},
-	build: {
-		assetsInlineLimit: Infinity
 	},
 	test: {
 		expect: { requireAssertions: true },

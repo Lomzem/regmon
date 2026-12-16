@@ -1,27 +1,30 @@
 import { Effect, Either } from 'effect';
+import { DEFAULT_OGP_PORT } from '$lib/contracts/device-api';
 import { isValidRegisterAddress } from '$lib/contracts/register-values';
 import {
-	DEFAULT_BRIDGE_WS_URL,
 	DEFAULT_POLL_INTERVAL_MS,
 	POLL_INTERVALS,
-	normalizeBridgeWsUrl,
 	type PollIntervalMs,
 	type TransportMode
 } from '$lib/features/device-session';
 import type { PersistedRegisterMap } from '$lib/features/register-map';
 
-export const SETTINGS_STORAGE_KEY = 'regmon.settings.v2';
+export const SETTINGS_STORAGE_KEY = 'regmon.settings.v3';
+export const LEGACY_V2_SETTINGS_KEY = 'regmon.settings.v2';
 export const RDL_STORAGE_KEY = 'regmon.rdl.v2';
 export const LEGACY_STORAGE_KEY = 'regmon.monitor.v1';
 export const DEFAULT_PREFERENCES_DEBOUNCE_MS = 200;
 
+const DEFAULT_PORT_STRING = String(DEFAULT_OGP_PORT);
+const DEFAULT_SLOT_STRING = '1';
+
 export interface MonitorSettings {
-	readonly mode?: TransportMode;
+	readonly transportMode?: TransportMode;
 	readonly intervalMs: PollIntervalMs;
-	readonly bridgeHost: string;
-	readonly bridgeSlot: string;
-	readonly bridgeWsUrl: string;
-	readonly watchedAddresses: readonly number[];
+	readonly host: string;
+	readonly port: string;
+	readonly slot: string;
+	readonly watches: readonly number[];
 }
 
 export interface LoadedPreferences {
@@ -39,10 +42,10 @@ export interface PreferencesWriter {
 
 const DEFAULT_SETTINGS: MonitorSettings = {
 	intervalMs: DEFAULT_POLL_INTERVAL_MS,
-	bridgeHost: '',
-	bridgeSlot: '',
-	bridgeWsUrl: DEFAULT_BRIDGE_WS_URL,
-	watchedAddresses: []
+	host: '',
+	port: DEFAULT_PORT_STRING,
+	slot: DEFAULT_SLOT_STRING,
+	watches: []
 };
 
 function defaultStorage(): Storage | null {
@@ -75,7 +78,9 @@ function parseJsonRecord(raw: string | null): Record<string, unknown> | null {
 }
 
 function parseMode(value: unknown): TransportMode | undefined {
-	return value === 'serial' || value === 'bridge' ? value : undefined;
+	if (value === 'network' || value === 'serial') return value;
+	if (value === 'bridge') return 'network';
+	return undefined;
 }
 
 function parseInterval(value: unknown): PollIntervalMs {
@@ -90,9 +95,12 @@ function parseStringField(value: unknown): string {
 	return typeof value === 'string' ? value.trim() : '';
 }
 
-function parseWsUrl(value: unknown): string {
-	if (typeof value !== 'string') return DEFAULT_BRIDGE_WS_URL;
-	return normalizeBridgeWsUrl(value) ?? DEFAULT_BRIDGE_WS_URL;
+function parseIntOrStringField(value: unknown, fallback: string): string {
+	if (typeof value === 'number' && Number.isInteger(value)) {
+		return String(value);
+	}
+	const trimmed = parseStringField(value);
+	return trimmed.length > 0 ? trimmed : fallback;
 }
 
 function parseAddressList(value: unknown): readonly number[] {
@@ -107,16 +115,15 @@ function parseAddressList(value: unknown): readonly number[] {
 }
 
 function decodeSettings(record: Record<string, unknown>): MonitorSettings {
-	const mode = parseMode(record.mode);
-	const settings: MonitorSettings = {
-		...(mode ? { mode } : {}),
+	const transportMode = parseMode(record.transportMode ?? record.mode);
+	return {
+		...(transportMode ? { transportMode } : {}),
 		intervalMs: parseInterval(record.intervalMs),
-		bridgeHost: parseStringField(record.bridgeHost),
-		bridgeSlot: parseStringField(record.bridgeSlot),
-		bridgeWsUrl: parseWsUrl(record.bridgeWsUrl),
-		watchedAddresses: parseAddressList(record.watchedAddresses)
+		host: parseStringField(record.host ?? record.bridgeHost),
+		port: parseIntOrStringField(record.port, DEFAULT_PORT_STRING),
+		slot: parseIntOrStringField(record.slot ?? record.bridgeSlot, DEFAULT_SLOT_STRING),
+		watches: parseAddressList(record.watches ?? record.watchedAddresses ?? record.watchlist)
 	};
-	return settings;
 }
 
 function decodeRdl(record: Record<string, unknown>): PersistedRegisterMap | null {
@@ -126,21 +133,8 @@ function decodeRdl(record: Record<string, unknown>): PersistedRegisterMap | null
 	return { source, fileName };
 }
 
-function decodeLegacy(record: Record<string, unknown>): LoadedPreferences {
-	const mode = parseMode(record.transportMode ?? record.mode);
-	const slotRaw = record.bridgeSlot ?? record.slot;
-	const bridgeSlot =
-		typeof slotRaw === 'number' && Number.isInteger(slotRaw)
-			? String(slotRaw)
-			: parseStringField(slotRaw);
-	const settings: MonitorSettings = {
-		...(mode ? { mode } : {}),
-		intervalMs: parseInterval(record.intervalMs),
-		bridgeHost: parseStringField(record.bridgeHost ?? record.host),
-		bridgeSlot,
-		bridgeWsUrl: parseWsUrl(record.bridgeUrl ?? record.bridgeWsUrl),
-		watchedAddresses: parseAddressList(record.watchlist ?? record.watchedAddresses)
-	};
+function decodeLegacyV1(record: Record<string, unknown>): LoadedPreferences {
+	const settings = decodeSettings(record);
 	const rdlSource = typeof record.rdlSource === 'string' ? record.rdlSource : '';
 	const rdlFileName = typeof record.rdlFileName === 'string' ? record.rdlFileName.trim() : '';
 	const rdl =
@@ -152,22 +146,22 @@ function decodeLegacy(record: Record<string, unknown>): LoadedPreferences {
 
 function serializeSettings(settings: MonitorSettings): string {
 	return JSON.stringify({
-		...(settings.mode ? { mode: settings.mode } : {}),
+		...(settings.transportMode ? { transportMode: settings.transportMode } : {}),
 		intervalMs: settings.intervalMs,
-		bridgeHost: settings.bridgeHost,
-		bridgeSlot: settings.bridgeSlot,
-		bridgeWsUrl: normalizeBridgeWsUrl(settings.bridgeWsUrl) ?? DEFAULT_BRIDGE_WS_URL,
-		watchedAddresses: settings.watchedAddresses
+		host: settings.host,
+		port: settings.port.trim() || DEFAULT_PORT_STRING,
+		slot: settings.slot.trim() || DEFAULT_SLOT_STRING,
+		watches: settings.watches
 	});
 }
 
-function migrateLegacyStorage(storage: Storage, rawLegacy: string): LoadedPreferences {
+function migrateLegacyV1Storage(storage: Storage, rawLegacy: string): LoadedPreferences {
 	const legacyRecord = parseJsonRecord(rawLegacy);
 	if (!legacyRecord) {
 		removeStorageItem(storage, LEGACY_STORAGE_KEY);
 		return { settings: DEFAULT_SETTINGS, rdl: null };
 	}
-	const migrated = decodeLegacy(legacyRecord);
+	const migrated = decodeLegacyV1(legacyRecord);
 	const wroteSettings = writeStorageItem(
 		storage,
 		SETTINGS_STORAGE_KEY,
@@ -185,9 +179,22 @@ function migrateLegacyStorage(storage: Storage, rawLegacy: string): LoadedPrefer
 	return migrated;
 }
 
+function migrateLegacyV2Settings(storage: Storage, rawV2: string): MonitorSettings {
+	const v2Record = parseJsonRecord(rawV2);
+	if (!v2Record) {
+		removeStorageItem(storage, LEGACY_V2_SETTINGS_KEY);
+		return DEFAULT_SETTINGS;
+	}
+	const settings = decodeSettings(v2Record);
+	if (writeStorageItem(storage, SETTINGS_STORAGE_KEY, serializeSettings(settings))) {
+		removeStorageItem(storage, LEGACY_V2_SETTINGS_KEY);
+	}
+	return settings;
+}
+
 function recoverLegacyRdl(storage: Storage, rawLegacy: string): PersistedRegisterMap | null {
 	const legacyRecord = parseJsonRecord(rawLegacy);
-	const legacyRdl = legacyRecord ? decodeLegacy(legacyRecord).rdl : null;
+	const legacyRdl = legacyRecord ? decodeLegacyV1(legacyRecord).rdl : null;
 	if (!legacyRdl) {
 		removeStorageItem(storage, LEGACY_STORAGE_KEY);
 		return null;
@@ -198,19 +205,36 @@ function recoverLegacyRdl(storage: Storage, rawLegacy: string): PersistedRegiste
 	return legacyRdl;
 }
 
+function resolveSettings(
+	storage: Storage,
+	rawV3: string | null,
+	rawV2: string | null
+): MonitorSettings {
+	if (rawV3 !== null) {
+		if (rawV2 !== null) removeStorageItem(storage, LEGACY_V2_SETTINGS_KEY);
+		const record = parseJsonRecord(rawV3);
+		return record ? decodeSettings(record) : DEFAULT_SETTINGS;
+	}
+	if (rawV2 !== null) {
+		return migrateLegacyV2Settings(storage, rawV2);
+	}
+	return DEFAULT_SETTINGS;
+}
+
 export function loadMonitorPreferences(storageArg?: Storage | null): LoadedPreferences {
 	const storage = storageArg === undefined ? defaultStorage() : storageArg;
 	if (!storage) return { settings: DEFAULT_SETTINGS, rdl: null };
 
-	const rawSettings = readStorageItem(storage, SETTINGS_STORAGE_KEY);
+	const rawV3 = readStorageItem(storage, SETTINGS_STORAGE_KEY);
+	const rawV2 = readStorageItem(storage, LEGACY_V2_SETTINGS_KEY);
 	const rawRdl = readStorageItem(storage, RDL_STORAGE_KEY);
 	const rawLegacy = readStorageItem(storage, LEGACY_STORAGE_KEY);
 
-	if (rawSettings === null && rawRdl === null && rawLegacy !== null) {
-		return migrateLegacyStorage(storage, rawLegacy);
+	if (rawV3 === null && rawV2 === null && rawRdl === null && rawLegacy !== null) {
+		return migrateLegacyV1Storage(storage, rawLegacy);
 	}
 
-	const settingsRecord = parseJsonRecord(rawSettings);
+	const settings = resolveSettings(storage, rawV3, rawV2);
 	const rdlRecord = parseJsonRecord(rawRdl);
 	let rdl = rdlRecord ? decodeRdl(rdlRecord) : null;
 
@@ -222,10 +246,7 @@ export function loadMonitorPreferences(storageArg?: Storage | null): LoadedPrefe
 		}
 	}
 
-	return {
-		settings: settingsRecord ? decodeSettings(settingsRecord) : DEFAULT_SETTINGS,
-		rdl
-	};
+	return { settings, rdl };
 }
 
 export function createPreferencesWriter(

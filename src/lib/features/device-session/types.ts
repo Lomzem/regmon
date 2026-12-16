@@ -1,17 +1,14 @@
-import type { BridgeErrorCode, BridgeTarget } from '$lib/contracts/bridge-wire';
+import type { DeviceErrorCode, DeviceTarget } from '$lib/contracts/device-api';
 
-export type TransportMode = 'serial' | 'bridge';
+export type TransportMode = 'network' | 'serial';
 
 export const POLL_INTERVALS = [100, 250, 1000] as const;
 export type PollIntervalMs = (typeof POLL_INTERVALS)[number];
 export const DEFAULT_POLL_INTERVAL_MS: PollIntervalMs = 250;
 
 export type SessionErrorCode =
-	| BridgeErrorCode
-	| 'version-mismatch'
-	| 'ws-closed'
-	| 'ws-error'
-	| 'invalid-url'
+	| DeviceErrorCode
+	| 'disconnected'
 	| 'serial-unsupported'
 	| 'permission'
 	| 'port-busy'
@@ -27,8 +24,8 @@ export interface SessionError {
 export type SessionStatus =
 	| { readonly kind: 'idle' }
 	| { readonly kind: 'connecting' }
-	| { readonly kind: 'waiting' }
-	| { readonly kind: 'live' }
+	| { readonly kind: 'connected' }
+	| { readonly kind: 'paused' }
 	| { readonly kind: 'error'; readonly error: SessionError };
 
 export interface SerialPortOption {
@@ -43,23 +40,25 @@ export interface SnapshotPayload {
 }
 
 export interface DeviceSessionConfig {
-	readonly mode: TransportMode;
+	readonly transportMode: TransportMode;
 	readonly intervalMs: PollIntervalMs;
-	readonly bridgeHost: string;
-	readonly bridgeSlot: string;
-	readonly bridgeWsUrl: string;
+	readonly host: string;
+	readonly port: string;
+	readonly slot: string;
 }
 
 export interface DeviceSessionOptions {
 	readonly initialMode?: TransportMode;
 	readonly initialIntervalMs?: PollIntervalMs;
-	readonly initialBridgeHost?: string;
-	readonly initialBridgeSlot?: string;
-	readonly initialBridgeWsUrl?: string;
+	readonly initialHost?: string;
+	readonly initialPort?: string;
+	readonly initialSlot?: string;
+	readonly initialUrlSearch?: string;
+	readonly deferBrowserInit?: boolean;
+	readonly apiBaseUrl?: string;
 	readonly serial?: Serial | null;
-	readonly connectTimeoutMs?: number;
 	readonly requestTimeoutMs?: number;
 	readonly onConfigCommit?: (config: DeviceSessionConfig) => void;
 }
 
-export type { BridgeTarget };
+export type { DeviceTarget };

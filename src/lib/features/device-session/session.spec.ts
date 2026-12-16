@@ -1,133 +1,89 @@
-import { createHash } from 'node:crypto';
-import { createServer, type Server } from 'node:http';
-import type { AddressInfo, Socket } from 'node:net';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
-import { BRIDGE_PROTOCOL_VERSION } from '$lib/contracts/bridge-wire';
-import { bytesToHex } from '$lib/contracts/register-values';
+import {
+	HEADER_SNAPSHOT_CAPTURED_AT,
+	HEADER_SNAPSHOT_SEQ,
+	encodeSnapshotBase64,
+	encodeSseEvent,
+	type StreamEvent
+} from '$lib/contracts/device-api';
 import { FrameStore } from './frame.svelte';
 import { LOG_MAX_LINES, LogStore } from './log.svelte';
-import { createDeviceSession, type DeviceSession } from './session.svelte';
+import { ServerClientError, fetchDeviceSnapshot, openDeviceStream } from './server-client';
+import { createDeviceSession, formatTargetSearch, type DeviceSession } from './session.svelte';
 
-const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
-
-interface TestWsConnection {
-	sendText(text: string): void;
+interface StreamConnection {
+	readonly url: URL;
+	sendRaw(chunk: string): void;
+	sendEvent(event: StreamEvent): void;
 	close(): void;
 }
 
-interface TestWsServer {
-	readonly url: string;
-	readonly received: string[];
-	readonly sockets: TestWsConnection[];
+interface MockApiServer {
+	readonly baseUrl: string;
+	readonly snapshotRequests: Array<{ readonly url: URL; readonly ifNoneMatch: string | null }>;
+	readonly streamRequests: URL[];
+	readonly streams: StreamConnection[];
 	close(): Promise<void>;
 }
 
-function encodeWsTextFrame(text: string): Buffer {
-	const payload = Buffer.from(text, 'utf8');
-	if (payload.length < 126) {
-		return Buffer.concat([Buffer.from([0x81, payload.length]), payload]);
-	}
-	const header = Buffer.alloc(4);
-	header[0] = 0x81;
-	header[1] = 126;
-	header.writeUInt16BE(payload.length, 2);
-	return Buffer.concat([header, payload]);
+interface MockApiHandlers {
+	onSnapshot?: (req: IncomingMessage, url: URL, res: ServerResponse) => void;
+	onStream?: (conn: StreamConnection, res: ServerResponse) => void;
 }
 
-function unmaskPayload(payload: Buffer, mask: Buffer): void {
-	for (let index = 0; index < payload.length; index += 1) {
-		payload[index] ^= mask[index % 4];
-	}
-}
+async function startMockApiServer(handlers: MockApiHandlers = {}): Promise<MockApiServer> {
+	const snapshotRequests: Array<{ readonly url: URL; readonly ifNoneMatch: string | null }> = [];
+	const streamRequests: URL[] = [];
+	const streams: StreamConnection[] = [];
+	const openResponses = new Set<ServerResponse>();
 
-function readNextWsFrame(
-	buffer: Buffer,
-	offset: number
-): { readonly nextOffset: number; readonly opcode: number; readonly payload: Buffer } | null {
-	if (offset + 2 > buffer.length) return null;
-	const opcode = buffer[offset] & 0x0f;
-	const masked = (buffer[offset + 1] & 0x80) !== 0;
-	let length = buffer[offset + 1] & 0x7f;
-	let headerSize = 2;
-
-	if (length === 126) {
-		if (offset + 4 > buffer.length) return null;
-		length = buffer.readUInt16BE(offset + 2);
-		headerSize = 4;
-	}
-	const maskSize = masked ? 4 : 0;
-	const frameEnd = offset + headerSize + maskSize + length;
-	if (frameEnd > buffer.length) return null;
-
-	const payload = Buffer.from(buffer.subarray(offset + headerSize + maskSize, frameEnd));
-	if (masked) {
-		unmaskPayload(payload, buffer.subarray(offset + headerSize, offset + headerSize + 4));
-	}
-	return { nextOffset: frameEnd, opcode, payload };
-}
-
-function decodeWsFrames(
-	buffer: Buffer,
-	onText: (text: string) => void,
-	onClose: () => void
-): Buffer {
-	let offset = 0;
-	while (offset < buffer.length) {
-		const frame = readNextWsFrame(buffer, offset);
-		if (!frame) break;
-		offset = frame.nextOffset;
-		if (frame.opcode === 0x08) onClose();
-		else if (frame.opcode === 0x01) onText(frame.payload.toString('utf8'));
-	}
-	return buffer.subarray(offset);
-}
-
-async function startTestWsServer(
-	onOpen: (conn: TestWsConnection) => void,
-	onMessage?: (text: string, conn: TestWsConnection) => void
-): Promise<TestWsServer> {
-	const received: string[] = [];
-	const sockets: TestWsConnection[] = [];
-	const rawSockets = new Set<Socket>();
-
-	const server: Server = createServer();
-	server.on('upgrade', (request, socket: Socket) => {
-		const key = request.headers['sec-websocket-key'];
-		if (typeof key !== 'string') {
-			socket.destroy();
+	const server: Server = createServer((req, res) => {
+		const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+		if (url.pathname === '/api/snapshot') {
+			const header = req.headers['if-none-match'];
+			snapshotRequests.push({
+				url,
+				ifNoneMatch: typeof header === 'string' ? header : null
+			});
+			if (handlers.onSnapshot) {
+				handlers.onSnapshot(req, url, res);
+				return;
+			}
+			res.writeHead(404);
+			res.end();
 			return;
 		}
-		rawSockets.add(socket);
-		const accept = createHash('sha1')
-			.update(key + WS_GUID)
-			.digest('base64');
-		socket.write(
-			`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`
-		);
-
-		const conn: TestWsConnection = {
-			sendText(text: string) {
-				if (!socket.destroyed) socket.write(encodeWsTextFrame(text));
-			},
-			close() {
-				if (!socket.destroyed) socket.end();
-			}
-		};
-		sockets.push(conn);
-
-		let pending: Buffer = Buffer.alloc(0);
-		socket.on('data', (chunk: Buffer) => {
-			pending = decodeWsFrames(
-				Buffer.concat([pending, chunk]),
-				(text) => {
-					received.push(text);
-					onMessage?.(text, conn);
+		if (url.pathname === '/api/stream') {
+			streamRequests.push(url);
+			openResponses.add(res);
+			res.on('close', () => openResponses.delete(res));
+			const conn: StreamConnection = {
+				url,
+				sendRaw(chunk: string) {
+					if (!res.writableEnded) res.write(chunk);
 				},
-				() => socket.end()
-			);
-		});
-		socket.on('close', () => rawSockets.delete(socket));
-		onOpen(conn);
+				sendEvent(event: StreamEvent) {
+					if (!res.writableEnded) res.write(encodeSseEvent(event));
+				},
+				close() {
+					if (!res.writableEnded) res.end();
+				}
+			};
+			streams.push(conn);
+			if (handlers.onStream) {
+				handlers.onStream(conn, res);
+				return;
+			}
+			res.writeHead(200, {
+				'Content-Type': 'text/event-stream; charset=utf-8',
+				'Cache-Control': 'no-cache'
+			});
+			return;
+		}
+		res.writeHead(404);
+		res.end();
 	});
 
 	await new Promise<void>((resolve) => {
@@ -136,12 +92,15 @@ async function startTestWsServer(
 	const address = server.address() as AddressInfo;
 
 	return {
-		url: `ws://127.0.0.1:${address.port}`,
-		received,
-		sockets,
+		baseUrl: `http://127.0.0.1:${address.port}`,
+		snapshotRequests,
+		streamRequests,
+		streams,
 		close: async () => {
-			for (const socket of rawSockets) socket.destroy();
-			rawSockets.clear();
+			for (const res of openResponses) {
+				if (!res.writableEnded) res.end();
+			}
+			openResponses.clear();
 			await new Promise<void>((resolve) => server.close(() => resolve()));
 		}
 	};
@@ -160,7 +119,7 @@ function makeSnapshot(seed: number): Uint8Array {
 	return Uint8Array.from({ length: 256 }, (_, index) => (index + seed) & 0xff);
 }
 
-const activeServers: TestWsServer[] = [];
+const activeServers: MockApiServer[] = [];
 const activeSessions: DeviceSession[] = [];
 
 afterEach(async () => {
@@ -261,226 +220,314 @@ describe('LogStore ring buffer and lazy visibility', () => {
 	});
 });
 
-describe('DeviceSession bridge lifecycle', () => {
-	it('connects optimistically, reaches live, collapses setup, and detects target mismatch', async () => {
-		const snapBytes = makeSnapshot(1);
-		const snapHex = bytesToHex(snapBytes);
-		const server = await startTestWsServer(
-			(conn) => {
-				conn.sendText(
-					JSON.stringify({
-						v: BRIDGE_PROTOCOL_VERSION,
-						type: 'ready',
-						target: { host: '192.0.2.10', port: 5253, slot: 4 }
-					})
-				);
-			},
-			(text, conn) => {
-				const frame = JSON.parse(text) as { type: string; id: string };
-				if (frame.type === 'snapshot') {
-					conn.sendText(
-						JSON.stringify({
-							v: BRIDGE_PROTOCOL_VERSION,
-							type: 'snapshot',
-							id: frame.id,
-							bytes: snapHex,
-							raw: '00: 01 02\n'
-						})
-					);
+describe('server-client HTTP and SSE transport', () => {
+	it('fetches binary snapshots, handles 304 Not Modified, and decodes JSON errors', async () => {
+		const sample = makeSnapshot(7);
+		let mode: 'ok' | 'not-modified' | 'error' = 'ok';
+		const server = await startMockApiServer({
+			onSnapshot: (_req, _url, res) => {
+				if (mode === 'not-modified') {
+					res.writeHead(304, {
+						ETag: '"r1"',
+						[HEADER_SNAPSHOT_SEQ]: '4',
+						[HEADER_SNAPSHOT_CAPTURED_AT]: '123456'
+					});
+					res.end();
+					return;
+				}
+				if (mode === 'error') {
+					res.writeHead(502, { 'Content-Type': 'application/json' });
+					res.end(JSON.stringify({ code: 'incomplete', detail: '5/16', raw: '00: 01\n' }));
+					return;
+				}
+				res.writeHead(200, {
+					'Content-Type': 'application/octet-stream',
+					ETag: '"r1"',
+					[HEADER_SNAPSHOT_SEQ]: '3',
+					[HEADER_SNAPSHOT_CAPTURED_AT]: '123000'
+				});
+				res.end(Buffer.from(sample));
+			}
+		});
+		activeServers.push(server);
+
+		const target = { host: '10.0.0.5', port: 5253, slot: 2 };
+		const first = await fetchDeviceSnapshot(target, { fresh: true, baseUrl: server.baseUrl });
+		expect(first.unchanged).toBe(false);
+		if (!first.unchanged) {
+			expect(first.values).toEqual(sample);
+			expect(first.seq).toBe(3);
+			expect(first.capturedAt).toBe(123000);
+			expect(first.etag).toBe('"r1"');
+		}
+		expect(server.snapshotRequests[0]?.url.searchParams.get('fresh')).toBe('1');
+
+		mode = 'not-modified';
+		const cached = await fetchDeviceSnapshot(target, { etag: '"r1"', baseUrl: server.baseUrl });
+		expect(cached).toEqual({
+			unchanged: true,
+			seq: 4,
+			capturedAt: 123456,
+			etag: '"r1"'
+		});
+		expect(server.snapshotRequests[1]?.ifNoneMatch).toBe('"r1"');
+
+		mode = 'error';
+		const err = await fetchDeviceSnapshot(target, { baseUrl: server.baseUrl }).then(
+			() => null,
+			(cause: unknown) => cause
+		);
+		expect(err).toBeInstanceOf(ServerClientError);
+		expect(err).toMatchObject({ code: 'incomplete', detail: '5/16', raw: '00: 01\n' });
+	});
+
+	it('parses chunked SSE streams with comments and CRLF, resolves on abort, and rejects on EOF', async () => {
+		const sample = makeSnapshot(9);
+		const data = encodeSnapshotBase64(sample);
+		const server = await startMockApiServer({
+			onStream: (conn, res) => {
+				res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+				conn.sendRaw(': ping\r\n\r\n');
+				const payload = JSON.stringify({ type: 'snapshot', seq: 1, capturedAt: 500, data });
+				conn.sendRaw(`event: snapshot\r\ndata: ${payload.slice(0, 40)}`);
+				conn.sendRaw(`${payload.slice(40)}\r\n\r\n`);
+			}
+		});
+		activeServers.push(server);
+
+		const events: StreamEvent[] = [];
+		const controller = new AbortController();
+		const run = openDeviceStream(
+			{ host: '10.0.0.5', port: 5253, slot: 2 },
+			{
+				intervalMs: 250,
+				includeRaw: false,
+				signal: controller.signal,
+				baseUrl: server.baseUrl,
+				onEvent: (event) => {
+					events.push(event);
+					controller.abort();
 				}
 			}
 		);
-		activeServers.push(server);
+		await expect(run).resolves.toBeUndefined();
+		expect(events).toHaveLength(1);
+		expect(events[0]?.type).toBe('snapshot');
 
-		const commits: string[] = [];
-		const session = createDeviceSession({
-			initialMode: 'bridge',
-			initialBridgeHost: '192.0.2.10',
-			initialBridgeSlot: '4',
-			initialBridgeWsUrl: server.url,
-			serial: null,
-			onConfigCommit: (cfg) => commits.push(`${cfg.bridgeHost}:${cfg.bridgeSlot}`)
-		});
-		activeSessions.push(session);
-		session.setSetupOpen(true);
-
-		session.connect();
-		expect(session.status).toEqual({ kind: 'connecting' });
-
-		await waitFor(() => session.status.kind === 'live');
-		expect(session.connectedTarget).toEqual({ host: '192.0.2.10', port: 5253, slot: 4 });
-		expect(session.setupOpen).toBe(false);
-		expect(session.frame.read(0)).toBe(1);
-		expect(session.targetMismatch).toBe(false);
-
-		session.setBridgeHost('192.0.2.99');
-		expect(commits).toEqual([]);
-		expect(session.targetMismatch).toBe(true);
-
-		session.commitBridgeConfig();
-		expect(commits).toEqual(['192.0.2.99:4']);
-	});
-
-	it('sends cancel frame and returns synchronously to idle when cancelling an in-flight snapshot', async () => {
-		const server = await startTestWsServer((conn) => {
-			conn.sendText(
-				JSON.stringify({
-					v: BRIDGE_PROTOCOL_VERSION,
-					type: 'ready',
-					target: { host: '192.0.2.10', port: 5253, slot: 4 }
-				})
-			);
-		});
-		activeServers.push(server);
-
-		const session = createDeviceSession({
-			initialMode: 'bridge',
-			initialBridgeWsUrl: server.url,
-			serial: null
-		});
-		activeSessions.push(session);
-
-		session.connect();
-		await waitFor(() => server.received.length >= 1);
-		expect(session.status).toEqual({ kind: 'waiting' });
-
-		const cancelPromise = session.cancel();
-		expect(session.status).toEqual({ kind: 'idle' });
-		await cancelPromise;
-
-		await waitFor(() =>
-			server.received.some((raw) => (JSON.parse(raw) as { type: string }).type === 'cancel')
-		);
-		const cancelFrame = server.received
-			.map((raw) => JSON.parse(raw) as { v: number; type: string; id: string })
-			.find((frame) => frame.type === 'cancel');
-		expect(cancelFrame).toMatchObject({ v: BRIDGE_PROTOCOL_VERSION, type: 'cancel' });
-	});
-
-	it('transitions to ws-closed error on unexpected bridge disconnect', async () => {
-		const server = await startTestWsServer((conn) => {
-			conn.sendText(
-				JSON.stringify({
-					v: BRIDGE_PROTOCOL_VERSION,
-					type: 'ready',
-					target: { host: '192.0.2.10', port: 5253, slot: 4 }
-				})
-			);
-		});
-		activeServers.push(server);
-
-		const session = createDeviceSession({
-			initialMode: 'bridge',
-			initialBridgeWsUrl: server.url,
-			serial: null
-		});
-		activeSessions.push(session);
-
-		session.connect();
-		await waitFor(() => session.status.kind === 'waiting');
-
-		server.sockets[0]?.close();
-		await waitFor(() => session.status.kind === 'error');
-		expect(session.status).toEqual({ kind: 'error', error: { code: 'ws-closed' } });
-		expect(session.connectedTarget).toBeNull();
-	});
-
-	it('reports version-mismatch when bridge speaks legacy v1 protocol', async () => {
-		const server = await startTestWsServer((conn) => {
-			conn.sendText(
-				JSON.stringify({
-					version: 1,
-					type: 'ready',
-					target: { host: '192.0.2.10', port: 5253, slot: 4 }
-				})
-			);
-		});
-		activeServers.push(server);
-
-		const session = createDeviceSession({
-			initialMode: 'bridge',
-			initialBridgeWsUrl: server.url,
-			serial: null
-		});
-		activeSessions.push(session);
-
-		session.connect();
-		await waitFor(() => session.status.kind === 'error');
-		expect(session.status).toEqual({ kind: 'error', error: { code: 'version-mismatch' } });
-	});
-
-	it('aborts a silent WebSocket handshake immediately on cancel instead of waiting for deadline', async () => {
-		const server = await startTestWsServer(() => {
-			// Intentionally silent: never sends ready frame
-		});
-		activeServers.push(server);
-
-		const session = createDeviceSession({
-			initialMode: 'bridge',
-			initialBridgeWsUrl: server.url,
-			connectTimeoutMs: 700,
-			serial: null
-		});
-		activeSessions.push(session);
-
-		session.connect();
-		await waitFor(() => server.sockets.length === 1);
-		expect(session.status).toEqual({ kind: 'connecting' });
-
-		const startedAt = Date.now();
-		await session.cancel();
-		const elapsedMs = Date.now() - startedAt;
-
-		expect(session.status).toEqual({ kind: 'idle' });
-		expect(elapsedMs).toBeLessThan(150);
-	});
-
-	it('appends partial raw output from incomplete bridge errors into LogStore', async () => {
-		const partialRaw = '00: 2e 00 07 00\n10: 93 00 00 00\n';
-		const server = await startTestWsServer(
-			(conn) => {
-				conn.sendText(
-					JSON.stringify({
-						v: BRIDGE_PROTOCOL_VERSION,
-						type: 'ready',
-						target: { host: '192.0.2.10', port: 5253, slot: 4 }
-					})
-				);
-			},
-			(text, conn) => {
-				const frame = JSON.parse(text) as { type: string; id: string };
-				if (frame.type === 'snapshot') {
-					conn.sendText(
-						JSON.stringify({
-							v: BRIDGE_PROTOCOL_VERSION,
-							type: 'error',
-							id: frame.id,
-							code: 'incomplete',
-							message: 'incomplete register dump (2/16 rows)',
-							detail: '2/16',
-							raw: partialRaw
-						})
-					);
-				}
+		const eofController = new AbortController();
+		const eofPromise = openDeviceStream(
+			{ host: '10.0.0.5', port: 5253, slot: 2 },
+			{
+				intervalMs: 250,
+				includeRaw: false,
+				signal: eofController.signal,
+				baseUrl: server.baseUrl,
+				onEvent: () => undefined
 			}
 		);
+		await waitFor(() => server.streams.length === 2);
+		server.streams[1]?.close();
+		const eofErr = await eofPromise.then(
+			() => null,
+			(cause: unknown) => cause
+		);
+		expect(eofErr).toBeInstanceOf(ServerClientError);
+		expect(eofErr).toMatchObject({ code: 'disconnected' });
+	});
+});
+
+describe('DeviceSession network HTTP/SSE lifecycle', () => {
+	it('streams snapshots, handles ticks without redundant commits, and appends raw logs on error', async () => {
+		const snap = makeSnapshot(4);
+		const server = await startMockApiServer({
+			onStream: (_conn, res) => {
+				res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+			}
+		});
 		activeServers.push(server);
 
 		const session = createDeviceSession({
-			initialMode: 'bridge',
-			initialBridgeWsUrl: server.url,
+			initialMode: 'serial',
+			initialHost: '10.0.0.9',
+			initialSlot: '4',
+			apiBaseUrl: server.baseUrl,
 			serial: null
 		});
 		activeSessions.push(session);
-		session.setPaused(true);
+		expect(session.mode).toBe('network');
 
 		session.connect();
+		expect(session.status).toEqual({ kind: 'connecting' });
+		await waitFor(() => server.streams.length === 1);
+		expect(server.streamRequests[0]?.searchParams.get('host')).toBe('10.0.0.9');
+		expect(server.streamRequests[0]?.searchParams.get('port')).toBe('5253');
+		expect(server.streamRequests[0]?.searchParams.get('slot')).toBe('4');
+		expect(server.streamRequests[0]?.searchParams.get('raw')).toBe('0');
+
+		server.streams[0]?.sendEvent({
+			type: 'snapshot',
+			seq: 1,
+			capturedAt: 1000,
+			data: encodeSnapshotBase64(snap)
+		});
+		await waitFor(() => session.status.kind === 'connected');
+		expect(session.frame.read(0)).toBe(4);
+		expect(session.frame.revision).toBe(1);
+
+		server.streams[0]?.sendEvent({ type: 'tick', seq: 2, capturedAt: 1250 });
+		await waitFor(() => session.frame.capturedAt === 1250);
+		expect(session.frame.revision).toBe(1);
+		expect(session.status).toEqual({ kind: 'connected' });
+
+		server.streams[0]?.sendEvent({
+			type: 'error',
+			code: 'incomplete',
+			detail: '5/16',
+			raw: '00: 04 05\n'
+		});
 		await waitFor(() => session.status.kind === 'error');
 		expect(session.status).toEqual({
 			kind: 'error',
-			error: { code: 'incomplete', detail: '2/16' }
+			error: { code: 'incomplete', detail: '5/16' }
 		});
-		expect(session.log.text()).toBe('00: 2e 00 07 00\n10: 93 00 00 00');
+		expect(session.log.text()).toBe('00: 04 05');
+	});
+
+	it('pauses by aborting SSE, refreshes via fresh HTTP snapshot while paused, and resumes cleanly', async () => {
+		const firstSnap = makeSnapshot(1);
+		const freshSnap = makeSnapshot(0x40);
+		const server = await startMockApiServer({
+			onStream: (conn, res) => {
+				res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+				conn.sendEvent({
+					type: 'snapshot',
+					seq: 1,
+					capturedAt: 1000,
+					data: encodeSnapshotBase64(firstSnap)
+				});
+			},
+			onSnapshot: (_req, _url, res) => {
+				res.writeHead(200, {
+					'Content-Type': 'application/octet-stream',
+					ETag: '"r2"',
+					[HEADER_SNAPSHOT_SEQ]: '2',
+					[HEADER_SNAPSHOT_CAPTURED_AT]: '2000'
+				});
+				res.end(Buffer.from(freshSnap));
+			}
+		});
+		activeServers.push(server);
+
+		const session = createDeviceSession({
+			initialHost: '10.0.0.10',
+			initialSlot: '2',
+			apiBaseUrl: server.baseUrl,
+			serial: null
+		});
+		activeSessions.push(session);
+
+		session.connect();
+		await waitFor(() => session.status.kind === 'connected');
+		expect(session.frame.read(0)).toBe(1);
+
+		session.setPaused(true);
+		expect(session.paused).toBe(true);
+		expect(session.status).toEqual({ kind: 'paused' });
+		expect(session.frame.read(0)).toBe(1);
+
+		session.refreshNow();
+		await waitFor(() => session.frame.read(0) === 0x40);
+		expect(server.snapshotRequests).toHaveLength(1);
+		expect(server.snapshotRequests[0]?.url.searchParams.get('fresh')).toBe('1');
+		expect(session.status).toEqual({ kind: 'paused' });
+
+		session.setPaused(false);
+		await waitFor(() => server.streams.length === 2 && session.status.kind === 'connected');
+		expect(session.paused).toBe(false);
+	});
+
+	it('restarts SSE on interval and rawLogEnabled changes without clearing frame or flickering idle', async () => {
+		const snap = makeSnapshot(0x12);
+		const server = await startMockApiServer({
+			onStream: (conn, res) => {
+				res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+				conn.sendEvent({
+					type: 'snapshot',
+					seq: 1,
+					capturedAt: 1000,
+					data: encodeSnapshotBase64(snap),
+					...(conn.url.searchParams.get('raw') === '1' ? { raw: '00: 12 13\n' } : {})
+				});
+			}
+		});
+		activeServers.push(server);
+
+		const session = createDeviceSession({
+			initialHost: '10.0.0.11',
+			initialSlot: '3',
+			apiBaseUrl: server.baseUrl,
+			serial: null
+		});
+		activeSessions.push(session);
+
+		session.connect();
+		await waitFor(() => session.status.kind === 'connected');
+		expect(session.frame.read(0)).toBe(0x12);
+
+		session.setIntervalMs(100);
+		expect(session.status).toEqual({ kind: 'connected' });
+		expect(session.frame.read(0)).toBe(0x12);
+		await waitFor(() => server.streamRequests.length === 2);
+		expect(server.streamRequests[1]?.searchParams.get('interval')).toBe('100');
+
+		session.setRawLogEnabled(true);
+		expect(session.status).toEqual({ kind: 'connected' });
+		expect(session.frame.read(0)).toBe(0x12);
+		await waitFor(() => server.streamRequests.length === 3);
+		expect(server.streamRequests[2]?.searchParams.get('raw')).toBe('1');
+		await waitFor(() => session.log.text() === '00: 12 13');
+	});
+
+	it('auto-connects from URL search params and formats shareable target search strings', async () => {
+		const snap = makeSnapshot(0x55);
+		const server = await startMockApiServer({
+			onStream: (conn, res) => {
+				res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+				conn.sendEvent({
+					type: 'snapshot',
+					seq: 1,
+					capturedAt: 1000,
+					data: encodeSnapshotBase64(snap)
+				});
+			}
+		});
+		activeServers.push(server);
+
+		expect(formatTargetSearch({ host: 'frame.lab', port: 5253, slot: 3 })).toBe(
+			'?host=frame.lab&slot=3'
+		);
+		expect(formatTargetSearch({ host: 'frame.lab', port: 6001, slot: 3 })).toBe(
+			'?host=frame.lab&port=6001&slot=3'
+		);
+
+		const session = createDeviceSession({
+			initialUrlSearch: '?host=frame.lab&port=6001&slot=7',
+			apiBaseUrl: server.baseUrl,
+			serial: null
+		});
+		activeSessions.push(session);
+
+		expect(session.autoConnect).toBe(true);
+		expect(session.host).toBe('frame.lab');
+		expect(session.port).toBe('6001');
+		expect(session.slot).toBe('7');
+		expect(session.status).toEqual({ kind: 'connecting' });
+
+		await waitFor(() => session.status.kind === 'connected');
+		expect(server.streamRequests[0]?.searchParams.get('host')).toBe('frame.lab');
+		expect(server.streamRequests[0]?.searchParams.get('port')).toBe('6001');
+		expect(server.streamRequests[0]?.searchParams.get('slot')).toBe('7');
+		expect(session.frame.read(0)).toBe(0x55);
 	});
 });
 
@@ -539,7 +586,7 @@ describe('DeviceSession serial 1-click connect', () => {
 		session.connect();
 		expect(session.status).toEqual({ kind: 'connecting' });
 
-		await waitFor(() => session.status.kind === 'live');
+		await waitFor(() => session.status.kind === 'connected');
 		expect(requestCount).toBe(1);
 		expect(session.ports).toHaveLength(1);
 		expect(session.ports[0]?.label).toBe('USB 1234:5678');
@@ -591,7 +638,6 @@ describe('DeviceSession serial 1-click connect', () => {
 					}
 					return;
 				}
-				// Delayed final row from timed-out response A arrives first, then full response B
 				controller.enqueue(formatRow(15, 0xaa));
 				for (let row = 0; row < 16; row += 1) {
 					controller.enqueue(formatRow(row, 0x5b));
@@ -629,7 +675,7 @@ describe('DeviceSession serial 1-click connect', () => {
 			error: { code: 'incomplete', detail: '15/16' }
 		});
 
-		await waitFor(() => session.status.kind === 'live');
+		await waitFor(() => session.status.kind === 'connected');
 		expect(session.frame.read(0x00)).toBe(0x5b);
 		expect(session.frame.read(0xff)).toBe(0x5b);
 	});
@@ -671,7 +717,7 @@ describe('DeviceSession serial 1-click connect', () => {
 
 		session.selectPort(1);
 		session.connect();
-		await waitFor(() => session.status.kind === 'live');
+		await waitFor(() => session.status.kind === 'connected');
 		expect(session.frame.read(0)).toBe(0x22);
 		expect(portAOpens).toBe(0);
 
@@ -723,7 +769,7 @@ describe('DeviceSession serial 1-click connect', () => {
 
 		session.selectPort(0);
 		session.connect();
-		await waitFor(() => session.status.kind === 'live');
+		await waitFor(() => session.status.kind === 'connected');
 		expect(session.frame.read(0)).toBe(0x11);
 		expect(portBOpens).toBe(0);
 

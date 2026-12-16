@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
 	LEGACY_STORAGE_KEY,
+	LEGACY_V2_SETTINGS_KEY,
 	RDL_STORAGE_KEY,
 	SETTINGS_STORAGE_KEY,
 	createPreferencesWriter,
@@ -42,7 +43,7 @@ afterEach(() => {
 });
 
 describe('monitor preferences', () => {
-	it('stores settings and RDL under separate keys without cross-serialization', () => {
+	it('stores v3 settings and RDL under separate keys without cross-serialization', () => {
 		const storage = new MemoryStorage();
 		const writer = createPreferencesWriter(storage, 100);
 		const bigRdl = 'addrmap board { reg { field {} A[0:0]; } R @ 0x00; };\n'.repeat(600);
@@ -54,12 +55,12 @@ describe('monitor preferences', () => {
 
 		storage.writes.length = 0;
 		writer.saveSettingsNow({
-			mode: 'bridge',
+			transportMode: 'network',
 			intervalMs: 250,
-			bridgeHost: '10.0.0.9',
-			bridgeSlot: '6',
-			bridgeWsUrl: 'ws://127.0.0.1:8765',
-			watchedAddresses: [0, 15]
+			host: '10.0.0.9',
+			port: '5253',
+			slot: '6',
+			watches: [0, 15]
 		});
 
 		expect(storage.writes).toHaveLength(1);
@@ -67,13 +68,44 @@ describe('monitor preferences', () => {
 		expect(storage.writes[0].bytes).toBeLessThan(256);
 
 		const loaded = loadMonitorPreferences(storage);
-		expect(loaded.settings.bridgeHost).toBe('10.0.0.9');
-		expect(loaded.settings.bridgeSlot).toBe('6');
-		expect(loaded.settings.watchedAddresses).toEqual([0, 15]);
+		expect(loaded.settings.host).toBe('10.0.0.9');
+		expect(loaded.settings.port).toBe('5253');
+		expect(loaded.settings.slot).toBe('6');
+		expect(loaded.settings.watches).toEqual([0, 15]);
 		expect(loaded.rdl).toEqual({ source: bigRdl, fileName: 'board.rdl' });
 	});
 
-	it('migrates legacy regmon.monitor.v1 once and scrubs query tokens', () => {
+	it('migrates legacy v2 settings to v3 and drops legacy websocket URLs', () => {
+		const storage = new MemoryStorage();
+		const legacyWsKey = `${'bridge'}WsUrl`;
+		storage.setItem(
+			LEGACY_V2_SETTINGS_KEY,
+			JSON.stringify({
+				mode: 'bridge',
+				intervalMs: 100,
+				bridgeHost: '10.0.0.8',
+				bridgeSlot: '5',
+				[legacyWsKey]: 'ws://127.0.0.1:8765',
+				watchedAddresses: [9, 2, 9]
+			})
+		);
+
+		const loaded = loadMonitorPreferences(storage);
+		expect(loaded.settings).toEqual({
+			transportMode: 'network',
+			intervalMs: 100,
+			host: '10.0.0.8',
+			port: '5253',
+			slot: '5',
+			watches: [2, 9]
+		});
+		expect(storage.getItem(LEGACY_V2_SETTINGS_KEY)).toBeNull();
+		const persisted = storage.getItem(SETTINGS_STORAGE_KEY);
+		expect(persisted).toContain('10.0.0.8');
+		expect(persisted).not.toContain('8765');
+	});
+
+	it('migrates legacy regmon.monitor.v1 once and drops legacy websocket tokens', () => {
 		const storage = new MemoryStorage();
 		storage.setItem(
 			LEGACY_STORAGE_KEY,
@@ -92,12 +124,12 @@ describe('monitor preferences', () => {
 		const loaded = loadMonitorPreferences(storage);
 
 		expect(loaded.settings).toEqual({
-			mode: 'bridge',
+			transportMode: 'network',
 			intervalMs: 1000,
-			bridgeHost: 'frame.local',
-			bridgeSlot: '7',
-			bridgeWsUrl: 'ws://127.0.0.1:9001',
-			watchedAddresses: [3, 42]
+			host: 'frame.local',
+			port: '5253',
+			slot: '7',
+			watches: [3, 42]
 		});
 		expect(loaded.rdl).toEqual({
 			source: 'addrmap a { reg { field {} F[0:0]; } R @ 0x00; };',
@@ -141,7 +173,7 @@ describe('monitor preferences', () => {
 		);
 
 		const firstLoad = loadMonitorPreferences(quotaStorage);
-		expect(firstLoad.settings.bridgeHost).toBe('frame.local');
+		expect(firstLoad.settings.host).toBe('frame.local');
 		expect(firstLoad.rdl).toEqual({ source: legacyRdl, fileName: 'quota.rdl' });
 		expect(backing.getItem(LEGACY_STORAGE_KEY)).not.toBeNull();
 		expect(backing.getItem(SETTINGS_STORAGE_KEY)).toBeNull();
@@ -153,7 +185,7 @@ describe('monitor preferences', () => {
 
 		failRdlWrites = false;
 		const recoveredReload = loadMonitorPreferences(quotaStorage);
-		expect(recoveredReload.settings.bridgeHost).toBe('frame.local');
+		expect(recoveredReload.settings.host).toBe('frame.local');
 		expect(recoveredReload.rdl).toEqual({ source: legacyRdl, fileName: 'quota.rdl' });
 		expect(backing.getItem(LEGACY_STORAGE_KEY)).toBeNull();
 		expect(backing.getItem(SETTINGS_STORAGE_KEY)).toContain('frame.local');
@@ -197,18 +229,18 @@ describe('monitor preferences', () => {
 		expect(backing.getItem(LEGACY_STORAGE_KEY)).not.toBeNull();
 
 		const writer = createPreferencesWriter(quotaStorage, 50);
-		writer.saveSettingsNow({ ...firstLoad.settings, bridgeHost: 'updated.local' });
+		writer.saveSettingsNow({ ...firstLoad.settings, host: 'updated.local' });
 		expect(backing.getItem(SETTINGS_STORAGE_KEY)).toContain('updated.local');
 		expect(backing.getItem(RDL_STORAGE_KEY)).toBeNull();
 
 		const reloadWhileFull = loadMonitorPreferences(quotaStorage);
-		expect(reloadWhileFull.settings.bridgeHost).toBe('updated.local');
+		expect(reloadWhileFull.settings.host).toBe('updated.local');
 		expect(reloadWhileFull.rdl).toEqual({ source: legacyRdl, fileName: 'preserved.rdl' });
 		expect(backing.getItem(LEGACY_STORAGE_KEY)).not.toBeNull();
 
 		failRdlWrites = false;
 		const reloadAfterSpace = loadMonitorPreferences(quotaStorage);
-		expect(reloadAfterSpace.settings.bridgeHost).toBe('updated.local');
+		expect(reloadAfterSpace.settings.host).toBe('updated.local');
 		expect(reloadAfterSpace.rdl).toEqual({ source: legacyRdl, fileName: 'preserved.rdl' });
 		expect(backing.getItem(LEGACY_STORAGE_KEY)).toBeNull();
 		expect(backing.getItem(RDL_STORAGE_KEY)).toContain('preserved.rdl');
@@ -221,12 +253,12 @@ describe('monitor preferences', () => {
 
 		for (let step = 0; step < 10; step += 1) {
 			writer.saveSettings({
-				mode: 'bridge',
+				transportMode: 'network',
 				intervalMs: 250,
-				bridgeHost: `frame-${step}.local`,
-				bridgeSlot: '3',
-				bridgeWsUrl: 'ws://127.0.0.1:8765',
-				watchedAddresses: [step]
+				host: `frame-${step}.local`,
+				port: '5253',
+				slot: '3',
+				watches: [step]
 			});
 		}
 
@@ -236,12 +268,12 @@ describe('monitor preferences', () => {
 		expect(storage.getItem(SETTINGS_STORAGE_KEY)).toContain('frame-9.local');
 
 		writer.saveSettings({
-			mode: 'bridge',
+			transportMode: 'network',
 			intervalMs: 100,
-			bridgeHost: 'final.local',
-			bridgeSlot: '4',
-			bridgeWsUrl: 'ws://127.0.0.1:8765',
-			watchedAddresses: []
+			host: 'final.local',
+			port: '6000',
+			slot: '4',
+			watches: []
 		});
 		vi.advanceTimersByTime(150);
 		expect(storage.writes).toHaveLength(2);
@@ -254,7 +286,8 @@ describe('monitor preferences', () => {
 		corrupt.setItem(RDL_STORAGE_KEY, 'not-an-object');
 
 		const loaded = loadMonitorPreferences(corrupt);
-		expect(loaded.settings.bridgeWsUrl).toBe('ws://127.0.0.1:8765');
+		expect(loaded.settings.port).toBe('5253');
+		expect(loaded.settings.slot).toBe('1');
 		expect(loaded.rdl).toBeNull();
 
 		const throwingStorage = {

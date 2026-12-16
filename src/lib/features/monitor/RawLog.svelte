@@ -8,7 +8,7 @@
 	import type { MonitorModel } from './model.svelte';
 
 	const ROW_HEIGHT = 20;
-	const VISIBLE_ROWS = 28;
+	const VISIBLE_ROWS = 30;
 	const OVERSCAN = 4;
 
 	let { model }: { model: MonitorModel } = $props();
@@ -80,26 +80,34 @@
 	}
 </script>
 
-<div class="flex flex-col gap-2">
-	<div class="flex items-center justify-between gap-2">
-		<span class="font-mono text-xs text-muted-foreground tabular-nums">{totalLines} lines</span>
-		<div class="flex items-center gap-1.5">
+<div class="flex h-full flex-col gap-2">
+	<div class="flex h-6 shrink-0 items-center justify-between gap-2">
+		<span class="w-24 shrink-0 font-mono text-xs text-muted-foreground tabular-nums">
+			{totalLines} lines
+		</span>
+		<div class="flex shrink-0 items-center gap-1.5">
 			<button
 				type="button"
-				class={cn(buttonVariants({ variant: 'outline', size: 'xs' }))}
+				class={cn(
+					buttonVariants({ variant: 'outline', size: 'xs' }),
+					'w-20 shrink-0 justify-start px-2 contain-strict'
+				)}
 				disabled={totalLines === 0}
 				onclick={handleCopy}
 			>
 				{#if copyState === 'copied'}
-					<Check />
+					<Check class="shrink-0" />
 				{:else}
-					<Copy />
+					<Copy class="shrink-0" />
 				{/if}
-				{formatCopyLabel(copyState)}
+				<span class="truncate text-left">{formatCopyLabel(copyState)}</span>
 			</button>
 			<button
 				type="button"
-				class={cn(buttonVariants({ variant: 'outline', size: 'xs' }))}
+				class={cn(
+					buttonVariants({ variant: 'outline', size: 'xs' }),
+					'w-16 shrink-0 justify-center'
+				)}
 				disabled={totalLines === 0}
 				onclick={handleClear}
 			>
@@ -113,7 +121,7 @@
 		bind:this={viewport}
 		role="log"
 		data-testid="raw-log"
-		class="h-log-viewport overflow-auto rounded-md border border-border bg-card font-mono text-xs contain-strict"
+		class="min-h-0 flex-1 regmon-scroll overflow-auto rounded-md border border-border bg-card font-mono text-xs contain-strict"
 		onscroll={handleScroll}
 	>
 		<div class="relative min-w-full" style:height={`${totalHeight}px`}>

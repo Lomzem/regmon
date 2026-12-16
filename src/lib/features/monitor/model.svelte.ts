@@ -17,6 +17,9 @@ export type MonitorTab = 'registers' | 'watch' | 'log';
 export interface MonitorModelOptions {
 	readonly storage?: Storage | null;
 	readonly serial?: Serial | null;
+	readonly initialUrlSearch?: string;
+	readonly deferBrowserInit?: boolean;
+	readonly apiBaseUrl?: string;
 	readonly debounceMs?: number;
 }
 
@@ -34,6 +37,7 @@ export interface MonitorModel {
 	inspectFromSearch(address: number): void;
 	setActiveTab(tab: MonitorTab): void;
 	setHighlightedField(index: number | null): void;
+	initBrowser(): void;
 	dispose(): void;
 }
 
@@ -43,8 +47,11 @@ function clampAddress(address: number): number {
 }
 
 export function createMonitorModel(options: MonitorModelOptions = {}): MonitorModel {
-	const loaded = loadMonitorPreferences(options.storage);
-	const writer = createPreferencesWriter(options.storage, options.debounceMs);
+	const deferBrowser = options.deferBrowserInit === true;
+	const loaded = deferBrowser
+		? loadMonitorPreferences(null)
+		: loadMonitorPreferences(options.storage);
+	let writer = createPreferencesWriter(deferBrowser ? null : options.storage, options.debounceMs);
 
 	let selectedAddress = $state(0);
 	const selectedFlags = $state<boolean[]>(
@@ -52,27 +59,31 @@ export function createMonitorModel(options: MonitorModelOptions = {}): MonitorMo
 	);
 	let activeTab = $state<MonitorTab>('registers');
 	let highlightedFieldIndex = $state<number | null>(null);
-	const watched = new SvelteSet<number>(loaded.settings.watchedAddresses);
+	const watched = new SvelteSet<number>(loaded.settings.watches);
 	let watchedList = $derived(Array.from(watched).sort((left, right) => left - right));
+	let browserInitialized = !deferBrowser;
 	let disposed = false;
 
 	function currentSettings(config?: DeviceSessionConfig): MonitorSettings {
 		return {
-			mode: config?.mode ?? session.mode,
+			transportMode: config?.transportMode ?? session.mode,
 			intervalMs: config?.intervalMs ?? session.intervalMs,
-			bridgeHost: config?.bridgeHost ?? session.bridgeHost,
-			bridgeSlot: config?.bridgeSlot ?? session.bridgeSlot,
-			bridgeWsUrl: config?.bridgeWsUrl ?? session.bridgeWsUrl,
-			watchedAddresses: Array.from(watched).sort((left, right) => left - right)
+			host: config?.host ?? session.host,
+			port: config?.port ?? session.port,
+			slot: config?.slot ?? session.slot,
+			watches: Array.from(watched).sort((left, right) => left - right)
 		};
 	}
 
 	const session = createDeviceSession({
-		initialMode: loaded.settings.mode,
+		initialMode: loaded.settings.transportMode,
 		initialIntervalMs: loaded.settings.intervalMs,
-		initialBridgeHost: loaded.settings.bridgeHost,
-		initialBridgeSlot: loaded.settings.bridgeSlot,
-		initialBridgeWsUrl: loaded.settings.bridgeWsUrl,
+		initialHost: loaded.settings.host,
+		initialPort: loaded.settings.port,
+		initialSlot: loaded.settings.slot,
+		initialUrlSearch: options.initialUrlSearch,
+		deferBrowserInit: deferBrowser,
+		apiBaseUrl: options.apiBaseUrl,
 		serial: options.serial,
 		onConfigCommit: (config) => writer.saveSettingsNow(currentSettings(config))
 	});
@@ -82,6 +93,21 @@ export function createMonitorModel(options: MonitorModelOptions = {}): MonitorMo
 	});
 	if (loaded.rdl !== null) {
 		registerMap.restore(loaded.rdl);
+	}
+
+	function initBrowser(): void {
+		if (disposed || browserInitialized) return;
+		browserInitialized = true;
+		writer.dispose();
+		writer = createPreferencesWriter(options.storage, options.debounceMs);
+		const browserLoaded = loadMonitorPreferences(options.storage);
+		for (const addr of browserLoaded.settings.watches) {
+			watched.add(addr);
+		}
+		if (browserLoaded.rdl !== null) {
+			registerMap.restore(browserLoaded.rdl);
+		}
+		session.initBrowser(browserLoaded.settings);
 	}
 
 	function isSelected(address: number): boolean {
@@ -100,7 +126,9 @@ export function createMonitorModel(options: MonitorModelOptions = {}): MonitorMo
 	function setActiveTab(tab: MonitorTab): void {
 		if (tab === activeTab) return;
 		activeTab = tab;
-		session.log.setVisible(tab === 'log');
+		const logActive = tab === 'log';
+		session.log.setVisible(logActive);
+		session.setRawLogEnabled(logActive);
 	}
 
 	function inspectFromSearch(address: number): void {
@@ -158,6 +186,7 @@ export function createMonitorModel(options: MonitorModelOptions = {}): MonitorMo
 		inspectFromSearch,
 		setActiveTab,
 		setHighlightedField,
+		initBrowser,
 		dispose
 	};
 }

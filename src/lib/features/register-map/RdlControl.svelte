@@ -31,7 +31,10 @@
 	}
 </script>
 
-<div class="inline-flex items-center gap-1">
+<div
+	data-testid="rdl-control"
+	class="flex h-8 w-52 shrink-0 items-center justify-end gap-1 overflow-hidden"
+>
 	<input
 		bind:this={fileInput}
 		class="sr-only"
@@ -42,24 +45,36 @@
 		onchange={handleFileChange}
 	/>
 	{#if registerMap.pendingFileName}
-		<Button variant="outline" size="sm" disabled>
-			<LoaderCircle class="animate-spin" />
-			<span class="max-w-36 truncate font-mono">{registerMap.pendingFileName}</span>
+		<Button variant="outline" size="sm" class="max-w-full min-w-0" disabled>
+			<LoaderCircle class="shrink-0 animate-spin" />
+			<span class="truncate font-mono">{registerMap.pendingFileName}</span>
 		</Button>
 	{:else if registerMap.fileName}
-		<Button variant="outline" size="sm" onclick={openPicker} aria-label="Replace RDL">
-			<FileCode />
-			<span class="max-w-36 truncate font-mono">{registerMap.fileName}</span>
-			<span class="text-muted-foreground">·</span>
-			<span class="font-mono text-muted-foreground tabular-nums">
+		<Button
+			variant="outline"
+			size="sm"
+			class="min-w-0 flex-1 justify-start"
+			onclick={openPicker}
+			aria-label="Replace RDL"
+		>
+			<FileCode class="shrink-0" />
+			<span class="min-w-0 flex-1 truncate font-mono">{registerMap.fileName}</span>
+			<span class="shrink-0 text-muted-foreground">·</span>
+			<span class="shrink-0 font-mono text-muted-foreground tabular-nums">
 				{registerMap.catalog.mappedCount}
 			</span>
 		</Button>
-		<Button variant="ghost" size="icon-sm" onclick={clearMap} aria-label="Clear RDL">
+		<Button
+			variant="ghost"
+			size="icon-sm"
+			class="shrink-0"
+			onclick={clearMap}
+			aria-label="Clear RDL"
+		>
 			<X />
 		</Button>
 	{:else}
-		<Button variant="outline" size="sm" onclick={openPicker}>
+		<Button variant="outline" size="sm" class="shrink-0" onclick={openPicker}>
 			<Upload />
 			Load RDL
 		</Button>

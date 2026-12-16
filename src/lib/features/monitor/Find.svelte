@@ -130,7 +130,7 @@
 			{#if hits.length === 0}
 				<div class="px-2.5 py-2 text-xs text-muted-foreground">No match</div>
 			{:else}
-				{#each hits as hit, index (hit.address)}
+				{#each hits as hit, index (`${index}:${hit.address}`)}
 					{@const watched = model.isWatched(hit.address)}
 					<div
 						role="option"
