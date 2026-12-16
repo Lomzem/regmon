@@ -6,6 +6,7 @@
 	"scripts": {
 		"dev": "vite dev",
 		"bridge": "bun scripts/ogreg-bridge.ts",
+		"bench": "bun tools/bench/run.ts",
 		"build": "vite build",
 		"preview": "vite preview",
 		"prepare": "svelte-kit sync && lefthook install",
