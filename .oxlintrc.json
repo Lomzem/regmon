@@ -5,7 +5,7 @@
 	"options": {
 		"typeAware": true
 	},
-	"ignorePatterns": [".svelte-kit/**", "build/**", "dist/**", "coverage/**"],
+	"ignorePatterns": [".svelte-kit/**", "build/**", "dist/**", "coverage/**", "static/bridge.js"],
 	"rules": {
 		"eslint/max-depth": ["error", { "max": 2 }],
 		"regmon/no-try": "error",

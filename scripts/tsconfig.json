@@ -8,5 +8,11 @@
 		"skipLibCheck": true,
 		"types": ["bun"]
 	},
-	"include": ["./**/*.ts", "../src/lib/bridge/protocol.ts"]
+	"include": [
+		"./**/*.ts",
+		"../src/lib/bridge/protocol.ts",
+		"../src/lib/contracts/**/*.ts",
+		"../src/lib/features/bridge-service/**/*.ts"
+	],
+	"exclude": ["../src/**/*.spec.ts"]
 }

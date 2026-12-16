@@ -5,9 +5,11 @@
 	"type": "module",
 	"scripts": {
 		"dev": "vite dev",
-		"bridge": "bun scripts/ogreg-bridge.ts",
+		"bridge": "bun scripts/bridge.ts",
+		"build:bridge": "bun build scripts/bridge.ts --target=bun --minify --outfile=static/bridge.js",
+		"smoke:bridge": "bun tools/smoke-bridge-bundle.ts",
 		"bench": "bun tools/bench/run.ts",
-		"build": "vite build",
+		"build": "bun run build:bridge && vite build",
 		"preview": "vite preview",
 		"prepare": "svelte-kit sync && lefthook install",
 		"format": "oxfmt .",
