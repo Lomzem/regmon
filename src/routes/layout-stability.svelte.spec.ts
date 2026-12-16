@@ -210,6 +210,7 @@ function captureLandmarks(includeGridCells: boolean): Record<string, RectSnapsho
 		['tab-watch', tabs[1] ?? null],
 		['tab-log', tabs[2] ?? null],
 		['rdl-control', document.querySelector('[data-testid="rdl-control"]')],
+		['rdl-primary', document.querySelector('[data-testid="rdl-control"] button')],
 		['workspace-panel', document.querySelector('[data-testid="workspace-panel"]')],
 		['register-inspector', document.querySelector('[data-testid="register-inspector"]')],
 		['tile-hex', document.querySelector('[aria-label="Copy Hex"]')],
@@ -528,7 +529,8 @@ describe('zero layout shift contract', () => {
 		await userEvent.selectOptions(intervalSelect, '250');
 		await check('interval 250ms');
 
-		// 5. RDL load, register selection (unmapped -> 0 fields -> 8 fields -> long enum), keyboard navigation
+		// 5. RDL load (after >500ms so async file.text() runs outside Chromium hadRecentInput), register selection, keyboard navigation
+		await sleep(550);
 		const fileInput = document.querySelector<HTMLInputElement>('input[type="file"]');
 		expect(fileInput).not.toBeNull();
 		await userEvent.upload(
@@ -681,7 +683,8 @@ describe('zero layout shift contract', () => {
 		await expect.element(page.getByTestId('register-grid')).toBeVisible();
 		await check('switch back to Registers tab', true);
 
-		// 10. RDL replace, invalid file, clear
+		// 10. RDL replace (after >500ms outside hadRecentInput), invalid file, clear
+		await sleep(550);
 		await userEvent.upload(
 			fileInput as HTMLInputElement,
 			new File([REPLACEMENT_RDL_SOURCE], 'alt-very-long-register-definition-name.rdl', {

@@ -13,6 +13,9 @@
 	let { registerMap }: Props = $props();
 	let fileInput = $state<HTMLInputElement | null>(null);
 
+	const isPending = $derived(registerMap.pendingFileName !== null);
+	const isLoaded = $derived(!isPending && registerMap.fileName !== null);
+
 	function openPicker(): void {
 		fileInput?.click();
 	}
@@ -31,10 +34,7 @@
 	}
 </script>
 
-<div
-	data-testid="rdl-control"
-	class="flex h-8 w-52 shrink-0 items-center justify-end gap-1 overflow-hidden"
->
+<div data-testid="rdl-control" class="flex h-8 w-52 shrink-0 items-center gap-1 overflow-hidden">
 	<input
 		bind:this={fileInput}
 		class="sr-only"
@@ -44,39 +44,41 @@
 		aria-hidden="true"
 		onchange={handleFileChange}
 	/>
-	{#if registerMap.pendingFileName}
-		<Button variant="outline" size="sm" class="max-w-full min-w-0" disabled>
+	<Button
+		variant="outline"
+		size="sm"
+		class="h-8 min-w-0 flex-1 justify-start contain-strict"
+		disabled={isPending}
+		aria-label={isLoaded ? 'Replace RDL' : undefined}
+		onclick={openPicker}
+	>
+		{#if registerMap.pendingFileName}
 			<LoaderCircle class="shrink-0 animate-spin" />
-			<span class="truncate font-mono">{registerMap.pendingFileName}</span>
-		</Button>
-	{:else if registerMap.fileName}
-		<Button
-			variant="outline"
-			size="sm"
-			class="min-w-0 flex-1 justify-start"
-			onclick={openPicker}
-			aria-label="Replace RDL"
-		>
+			<span class="min-w-0 flex-1 truncate text-left font-mono">
+				{registerMap.pendingFileName}
+			</span>
+		{:else if registerMap.fileName}
 			<FileCode class="shrink-0" />
-			<span class="min-w-0 flex-1 truncate font-mono">{registerMap.fileName}</span>
+			<span class="min-w-0 flex-1 truncate text-left font-mono">{registerMap.fileName}</span>
 			<span class="shrink-0 text-muted-foreground">·</span>
-			<span class="shrink-0 font-mono text-muted-foreground tabular-nums">
+			<span class="w-6 shrink-0 text-right font-mono text-muted-foreground tabular-nums">
 				{registerMap.catalog.mappedCount}
 			</span>
-		</Button>
-		<Button
-			variant="ghost"
-			size="icon-sm"
-			class="shrink-0"
-			onclick={clearMap}
-			aria-label="Clear RDL"
-		>
-			<X />
-		</Button>
-	{:else}
-		<Button variant="outline" size="sm" class="shrink-0" onclick={openPicker}>
-			<Upload />
-			Load RDL
-		</Button>
-	{/if}
+		{:else}
+			<Upload class="shrink-0" />
+			<span class="truncate text-left">Load RDL</span>
+		{/if}
+	</Button>
+	<Button
+		variant="ghost"
+		size="icon-sm"
+		class={isLoaded ? 'shrink-0' : 'pointer-events-none invisible shrink-0'}
+		disabled={!isLoaded}
+		tabindex={isLoaded ? 0 : -1}
+		aria-hidden={!isLoaded}
+		onclick={clearMap}
+		aria-label="Clear RDL"
+	>
+		<X />
+	</Button>
 </div>
