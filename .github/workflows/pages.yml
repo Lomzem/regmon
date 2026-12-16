@@ -61,6 +61,8 @@ jobs:
         run: bunx playwright install --with-deps chromium firefox
       - name: Run thorough CI and build static site
         run: bun run ci:thorough
+      - name: Verify hosted bridge bundle in build output
+        run: test -s build/bridge.js
       - name: Upload site
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: actions/upload-pages-artifact@v4

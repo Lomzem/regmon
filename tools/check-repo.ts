@@ -1,5 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
+import { checkFeatureBoundaries } from './feature-boundaries';
+import { checkUiProse } from './ui-prose';
 
 const FORBIDDEN_LOCKFILES = ['package-lock.json', 'yarn.lock', 'pnpm-lock.yaml'] as const;
 const FORBIDDEN_DIRS = ['src-tauri', '.husky', '.opencode', '.vscode'] as const;
@@ -280,7 +282,9 @@ function main(): void {
 		...checkForbiddenPaths(rootDir, FORBIDDEN_DIRS, 'legacy directory'),
 		...checkNoNonBunInvocations(rootDir),
 		...checkRequiredFiles(rootDir, REQUIRED_FIXTURES),
-		...checkSvelteMarkup(rootDir)
+		...checkSvelteMarkup(rootDir),
+		...checkUiProse(rootDir),
+		...checkFeatureBoundaries(rootDir)
 	];
 
 	if (errors.length === 0) {

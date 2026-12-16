@@ -2,16 +2,25 @@ import './layout.css';
 import { page, userEvent } from 'vitest/browser';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render } from 'vitest-browser-svelte';
-import { BRIDGE_PROTOCOL_VERSION } from '$lib/bridge/protocol';
+import { BRIDGE_PROTOCOL_VERSION } from '$lib/contracts/bridge-wire';
+import { bytesToHex } from '$lib/contracts/register-values';
 import Page from './+page.svelte';
 
-function buildHexDump(base: number): string {
+function buildSnapshotBytes(base: number): Uint8Array {
+	const bytes = new Uint8Array(256);
+	for (let index = 0; index < 256; index += 1) {
+		bytes[index] = (base + index) & 0xff;
+	}
+	return bytes;
+}
+
+function buildHexDump(bytes: Uint8Array): string {
 	return Array.from({ length: 16 }, (_, row) => {
 		const offset = row * 16;
-		const bytes = Array.from({ length: 16 }, (_, column) =>
-			((base + offset + column) & 0xff).toString(16).padStart(2, '0')
+		const line = Array.from({ length: 16 }, (_, col) =>
+			bytes[offset + col].toString(16).padStart(2, '0')
 		).join(' ');
-		return `${offset.toString(16).padStart(2, '0')}: ${bytes}\n`;
+		return `${offset.toString(16).padStart(2, '0')}: ${line}\n`;
 	}).join('');
 }
 
@@ -64,7 +73,7 @@ function installFakeBridgeWebSocket(): FakeBridgeController {
 				this.dispatchEvent(
 					new MessageEvent('message', {
 						data: JSON.stringify({
-							version: BRIDGE_PROTOCOL_VERSION,
+							v: BRIDGE_PROTOCOL_VERSION,
 							type: 'ready',
 							target: { host: '10.0.0.9', port: 5253, slot: 6 }
 						})
@@ -74,8 +83,12 @@ function installFakeBridgeWebSocket(): FakeBridgeController {
 		}
 
 		send(raw: string): void {
-			const parsed = JSON.parse(raw) as { type?: string; id?: string };
-			if (parsed.type === 'snapshot' && typeof parsed.id === 'string') {
+			const parsed = JSON.parse(raw) as { v?: number; type?: string; id?: string };
+			if (
+				parsed.v === BRIDGE_PROTOCOL_VERSION &&
+				parsed.type === 'snapshot' &&
+				typeof parsed.id === 'string'
+			) {
 				pendingId = parsed.id;
 			}
 		}
@@ -100,22 +113,15 @@ function installFakeBridgeWebSocket(): FakeBridgeController {
 			if (!pendingId) return;
 			const id = pendingId;
 			pendingId = null;
+			const bytes = buildSnapshotBytes(base);
 			bus.dispatchEvent(
 				new CustomEvent('server-message', {
 					detail: JSON.stringify({
-						version: BRIDGE_PROTOCOL_VERSION,
-						type: 'chunk',
+						v: BRIDGE_PROTOCOL_VERSION,
+						type: 'snapshot',
 						id,
-						text: buildHexDump(base)
-					})
-				})
-			);
-			bus.dispatchEvent(
-				new CustomEvent('server-message', {
-					detail: JSON.stringify({
-						version: BRIDGE_PROTOCOL_VERSION,
-						type: 'done',
-						id
+						bytes: bytesToHex(bytes),
+						raw: buildHexDump(bytes)
 					})
 				})
 			);
@@ -126,201 +132,171 @@ function installFakeBridgeWebSocket(): FakeBridgeController {
 	};
 }
 
+async function ensureBridgeMode(): Promise<void> {
+	const bridgeBtn = page.getByRole('button', { name: 'Bridge', exact: true });
+	if (bridgeBtn.element().getAttribute('aria-pressed') !== 'true') {
+		await bridgeBtn.click();
+	}
+}
+
 beforeEach(() => {
 	window.localStorage.clear();
 });
 
 afterEach(() => {
+	vi.restoreAllMocks();
 	vi.unstubAllGlobals();
 	window.localStorage.clear();
 });
 
 describe('Regmon page', () => {
-	it('renders the header, transport switcher, and register workspace tabs', async () => {
-		render(Page);
+	it('updates the bridge setup command live and copies it on demand', async () => {
+		const copied: string[] = [];
+		Object.defineProperty(navigator, 'clipboard', {
+			configurable: true,
+			value: {
+				writeText: (text: string) => {
+					copied.push(text);
+					return Promise.resolve();
+				}
+			}
+		});
 
-		await expect.element(page.getByRole('heading', { name: 'regmon' })).toBeVisible();
-		await expect.element(page.getByRole('button', { name: 'Web Serial' })).toBeVisible();
-		await expect.element(page.getByRole('button', { name: 'OGP Bridge' })).toBeVisible();
-		await expect.element(page.getByRole('tab', { name: 'All registers' })).toBeVisible();
-		await expect.element(page.getByRole('tab', { name: /Watchlist/ })).toBeVisible();
-		await expect.element(page.getByRole('tab', { name: 'Raw log' })).toBeVisible();
+		render(Page);
+		await ensureBridgeMode();
+
+		const hostInput = page.getByLabelText('Host');
+		const slotInput = page.getByLabelText('Slot');
+		await userEvent.type(hostInput, '10.0.0.9');
+		await userEvent.type(slotInput, '6');
+		await hostInput.click();
+		await slotInput.click();
+		(slotInput.element() as HTMLInputElement).blur();
+
+		const commandEl = page.getByTestId('bridge-command');
+		await expect
+			.element(commandEl)
+			.toHaveTextContent(
+				/curl -fsSLo regmon-bridge\.js .+bridge\.js && bun regmon-bridge\.js --host 10\.0\.0\.9 --slot 6/
+			);
+
+		const copyBtn = page.getByTestId('copy-bridge-command');
+		await copyBtn.click();
+		await expect.element(copyBtn).toHaveTextContent('Copied');
+		expect(copied).toHaveLength(1);
+		expect(copied[0]).toContain('--host 10.0.0.9 --slot 6');
+		expect(window.localStorage.getItem('regmon.settings.v2')).toContain('10.0.0.9');
 	});
 
-	it('switches to OGP Bridge mode, edits the WebSocket URL, and opens setup instructions', async () => {
+	it('connects over bridge v2, collapses setup to target chip, and renders live bytes', async () => {
+		const fakeBridge = installFakeBridgeWebSocket();
 		render(Page);
+		await ensureBridgeMode();
 
-		const bridgeButton = page.getByRole('button', { name: 'OGP Bridge' });
-		await bridgeButton.click();
-		await expect.element(bridgeButton).toHaveAttribute('aria-pressed', 'true');
+		await page.getByRole('button', { name: 'Connect' }).click();
+		await expect.element(page.getByTestId('bridge-target-chip')).toHaveTextContent('10.0.0.9 · 6');
 
-		const urlInput = page.getByLabelText('Bridge WebSocket URL');
-		await expect.element(urlInput).toBeVisible();
-		await userEvent.clear(urlInput);
-		await userEvent.type(urlInput, 'ws://127.0.0.1:9123');
-		await expect.element(urlInput).toHaveValue('ws://127.0.0.1:9123');
+		await expect.poll(() => fakeBridge.pendingSnapshotId()).not.toBeNull();
+		fakeBridge.emitSnapshot(0x2e);
 
-		const stored = window.localStorage.getItem('regmon.monitor.v1');
-		expect(stored).toContain('ws://127.0.0.1:9123');
+		await expect.element(page.getByTestId('bridge-setup')).not.toBeInTheDocument();
+		await expect
+			.element(page.getByRole('gridcell', { name: 'Register 0x00' }))
+			.toHaveTextContent('2E');
 
-		await page.getByRole('button', { name: 'Bridge setup instructions' }).click();
-		await expect.element(page.getByText(/bun run bridge -- --host/)).toBeVisible();
+		const inspector = page.getByTestId('register-inspector');
+		await expect.element(inspector).toHaveTextContent('0x2E');
+		await expect.element(inspector).toHaveTextContent('46');
+		await expect.element(inspector).toHaveTextContent('0010 1110');
+		expect(document.querySelector('[role="dialog"]')).toBeNull();
+
+		fakeBridge.serverClose(1006, 'bridge stopped');
+		await expect.element(page.getByRole('button', { name: 'Connect' })).toBeVisible();
+		await expect.element(page.getByRole('button', { name: 'Retry' })).toBeVisible();
 	});
 
-	it('loads a valid SystemRDL file and displays mapped register names and fields', async () => {
+	it('navigates the 16x16 grid with a single tab stop and arrow keys', async () => {
 		render(Page);
 
-		const rdlFile = new File(
+		const grid = page.getByTestId('register-grid');
+		await expect.element(grid).toBeVisible();
+		const cells = grid.element().querySelectorAll<HTMLButtonElement>('[data-register-address]');
+		expect(cells).toHaveLength(256);
+
+		const tabStops = Array.from(cells).filter((cell) => cell.tabIndex === 0);
+		expect(tabStops).toHaveLength(1);
+		expect(cells[0].textContent?.trim()).toBe('--');
+
+		cells[0].focus();
+		await userEvent.keyboard('{ArrowRight}');
+		expect(document.activeElement).toBe(cells[1]);
+		await expect.element(page.getByTestId('register-inspector')).toHaveTextContent('0x01');
+
+		await userEvent.keyboard('{ArrowDown}');
+		expect(document.activeElement).toBe(cells[17]);
+		await expect.element(page.getByTestId('register-inspector')).toHaveTextContent('0x11');
+
+		await userEvent.keyboard('p');
+		await expect.element(page.getByRole('tab', { name: 'Watch (1)' })).toBeVisible();
+	});
+
+	it('renders pre-snapshot RDL fields, collapsed Details, and ignores malformed RDL without warnings', async () => {
+		render(Page);
+
+		const validRdl = new File(
 			[
 				`addrmap board {
 					reg {
 						name = "System Control";
+						desc = "Primary control register.";
 						field { name = "Enable Output"; } OUT_EN[0:0];
 						field { name = "Clock Mode"; } CLK_MODE[3:1];
 					} SYS_CTRL @ 0x00;
+					reg {
+						name = "Status Flags";
+						field { name = "Ready"; } RDY[0:0];
+					} STATUS @ 0x05;
 				};`
 			],
 			'board.rdl',
 			{ type: 'text/plain' }
 		);
 
-		const fileInput = document.querySelector<HTMLInputElement>('#rdl-file');
+		const fileInput = document.querySelector<HTMLInputElement>('input[type="file"]');
 		expect(fileInput).not.toBeNull();
-		await userEvent.upload(fileInput as HTMLInputElement, rdlFile);
+		await userEvent.upload(fileInput as HTMLInputElement, validRdl);
 
 		await expect.element(page.getByText('board.rdl')).toBeVisible();
-		await expect.element(page.getByText('1 mapped')).toBeVisible();
+		const inspector = page.getByTestId('register-inspector');
+		await expect.element(inspector).toHaveTextContent('System Control');
+		await expect.element(inspector).toHaveTextContent('Enable Output');
+		await expect.element(inspector).toHaveTextContent('Clock Mode');
+		await expect.element(page.getByTestId('bit-grid')).toBeVisible();
 
-		await page.getByRole('button', { name: /Register 0x00,/ }).click();
-		await expect.element(page.getByText('System Control')).toBeVisible();
-		await expect.element(page.getByText('Enable Output')).toBeVisible();
-		await expect.element(page.getByText('Clock Mode')).toBeVisible();
-	});
+		const detailsEl = inspector.element().querySelector('details');
+		expect(detailsEl).not.toBeNull();
+		expect(detailsEl?.open).toBe(false);
 
-	it('scrolls decoded fields when a register has more than four fields', async () => {
-		render(Page);
-
-		const fields = Array.from(
-			{ length: 8 },
-			(_, bit) =>
-				`field { name = "Status Bit ${bit}"; desc = "Detailed description for field ${bit}."; } BIT_${bit}[${bit}:${bit}];`
-		).join('\n');
-		const rdlFile = new File(
-			[
-				`addrmap board {
-					reg {
-						name = "Status Flags";
-						${fields}
-					} STATUS @ 0x00;
-				};`
-			],
-			'status.rdl',
-			{ type: 'text/plain' }
-		);
-
-		const fileInput = document.querySelector<HTMLInputElement>('#rdl-file');
-		expect(fileInput).not.toBeNull();
-		await userEvent.upload(fileInput as HTMLInputElement, rdlFile);
-
-		await page.getByRole('button', { name: /Register 0x00,/ }).click();
-		await expect.element(page.getByText('8 fields')).toBeVisible();
-
-		const viewport = document.querySelector<HTMLElement>('[data-slot="scroll-area-viewport"]');
-		expect(viewport).not.toBeNull();
-		const scroller = viewport as HTMLElement;
-		await expect.poll(() => scroller.scrollHeight > scroller.clientHeight).toBe(true);
-
-		scroller.scrollTop = scroller.scrollHeight;
-		await expect.poll(() => scroller.scrollTop).toBeGreaterThan(0);
-
-		const lastField = page.getByText('Status Bit 7');
-		await expect.element(lastField).toBeVisible();
-		const lastFieldRect = lastField.element().getBoundingClientRect();
-		const viewportRect = scroller.getBoundingClientRect();
-		expect(lastFieldRect.top).toBeGreaterThanOrEqual(viewportRect.top - 1);
-		expect(lastFieldRect.bottom).toBeLessThanOrEqual(viewportRect.bottom + 1);
-	});
-
-	it('displays a located RDL error alert when loading a malformed SystemRDL file', async () => {
-		render(Page);
-
-		const badFile = new File(
-			['addrmap broken {\n\treg { field {} A[0]; } R @ 0x00;\n'],
+		const malformedRdl = new File(
+			['addrmap broken { reg { field {} A[0]; } R @ 0x00;'],
 			'bad.rdl',
 			{
 				type: 'text/plain'
 			}
 		);
+		await userEvent.upload(fileInput as HTMLInputElement, malformedRdl);
+		await expect.element(page.getByText('board.rdl')).toBeVisible();
+		expect(document.body.textContent).not.toContain('parse error');
+		expect(document.body.textContent).not.toContain('warning');
 
-		const fileInput = document.querySelector<HTMLInputElement>('#rdl-file');
-		expect(fileInput).not.toBeNull();
-		await userEvent.upload(fileInput as HTMLInputElement, badFile);
+		await userEvent.keyboard('/');
+		const findInput = page.getByRole('combobox', { name: 'Find register' });
+		expect(document.activeElement).toBe(findInput.element());
+		await userEvent.type(findInput, '0x05');
+		await userEvent.keyboard('{Enter}');
 
-		await expect.element(page.getByText('SystemRDL parse error')).toBeVisible();
-		await expect.element(page.getByText(/at \d+:\d+/)).toBeVisible();
-		await expect.element(page.getByRole('heading', { name: 'regmon' })).toBeVisible();
-	});
-
-	it('renders null-snapshot placeholders, connects over OGP Bridge with live updates, and handles unexpected close', async () => {
-		const fakeBridge = installFakeBridgeWebSocket();
-		window.localStorage.setItem(
-			'regmon.monitor.v1',
-			JSON.stringify({
-				intervalMs: 5_000,
-				watchlist: [0x00],
-				rdlSource: `addrmap board {
-					reg {
-						name = "System Control";
-						field { name = "Enable Output"; } OUT_EN[0:0];
-					} SYS_CTRL @ 0x00;
-				};`,
-				rdlFileName: 'board.rdl',
-				transportMode: 'bridge',
-				bridgeUrl: 'ws://127.0.0.1:8765'
-			})
-		);
-
-		render(Page);
-
-		const tokenInput = page.getByLabelText('Bridge token');
-		await userEvent.type(tokenInput, 'browser-secret');
-		expect(window.localStorage.getItem('regmon.monitor.v1')).not.toContain('browser-secret');
-
-		await page.getByRole('button', { name: 'Connect' }).click();
-		await expect.element(page.getByRole('button', { name: 'Disconnect' })).toBeVisible();
-		await expect.element(page.getByText('10.0.0.9:5253 · slot 6').first()).toBeVisible();
-		expect(fakeBridge.lastUrl()).toContain('token=browser-secret');
-
-		await page.getByRole('tab', { name: /Watchlist/ }).click();
-		const watchCard = page.getByRole('button', { name: 'Inspect register 0x00' });
-		await expect.element(watchCard).toHaveTextContent('--');
-		await expect.element(watchCard).not.toHaveTextContent(/System Control\s*00/);
-
-		await watchCard.click();
-		await expect
-			.element(page.getByText('No snapshot received yet. Connect to read live register values.'))
-			.toBeVisible();
-		await expect.element(page.getByText('System Control (8-bit)')).toBeVisible();
-		await expect.element(page.getByText('Enable Output')).not.toBeInTheDocument();
-
-		await expect.poll(() => fakeBridge.pendingSnapshotId()).not.toBeNull();
-		fakeBridge.emitSnapshot(0xab);
-
-		await expect.element(page.getByText('0xAB')).toBeVisible();
-		await expect.element(page.getByText('Enable Output')).toBeVisible();
-
-		await page.getByRole('button', { name: 'Close dialog' }).click();
-		await expect.element(page.getByRole('dialog')).not.toBeInTheDocument();
-		await expect.element(watchCard).toHaveTextContent('AB');
-
-		await page.getByRole('tab', { name: 'All registers' }).click();
-		await expect
-			.element(page.getByRole('button', { name: /Register 0x00, value 0xAB/ }))
-			.toBeVisible();
-
-		fakeBridge.serverClose(1006, 'bridge stopped');
-		await expect.element(page.getByRole('button', { name: 'Connect' })).toBeVisible();
-		await expect.element(page.getByText('Bridge transport error')).toBeVisible();
-		await expect.element(page.getByText(/bridge stopped/)).toBeVisible();
+		await expect.element(inspector).toHaveTextContent('0x05');
+		await expect.element(inspector).toHaveTextContent('Status Flags');
+		await expect.element(page.getByRole('tab', { name: 'Watch (0)' })).toBeVisible();
 	});
 });

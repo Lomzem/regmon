@@ -1,0 +1,334 @@
+<script lang="ts">
+	import Check from '@lucide/svelte/icons/check';
+	import Copy from '@lucide/svelte/icons/copy';
+	import Star from '@lucide/svelte/icons/star';
+	import { formatHexByte } from '$lib/contracts/register-values';
+	import { decodeRegister, type BitOwner, type FieldDefinition } from '$lib/features/register-map';
+	import { Badge } from '$lib/components/ui/badge';
+	import { buttonVariants } from '$lib/components/ui/button';
+	import { cn } from '$lib/utils';
+	import { copyToClipboard, type CopyState } from './clipboard';
+	import type { MonitorModel } from './model.svelte';
+
+	let { model }: { model: MonitorModel } = $props();
+
+	let copiedTarget = $state<string | null>(null);
+	let copyStatus = $state<CopyState>('idle');
+	let copyTimer: ReturnType<typeof setTimeout> | undefined;
+
+	$effect(() => {
+		return () => {
+			if (copyTimer !== undefined) clearTimeout(copyTimer);
+		};
+	});
+
+	let decoded = $derived(
+		decodeRegister(
+			model.registerMap.catalog,
+			model.selectedAddress,
+			model.session.frame.read(model.selectedAddress),
+			model.session.frame.readPrevious(model.selectedAddress)
+		)
+	);
+	let watched = $derived(model.isWatched(model.selectedAddress));
+	let formattedBin = $derived(
+		decoded.bin ? `${decoded.bin.slice(0, 4)} ${decoded.bin.slice(4)}` : null
+	);
+	let highNibble = $derived(decoded.bitOwners.slice(0, 4));
+	let lowNibble = $derived(decoded.bitOwners.slice(4, 8));
+	let hasDiff = $derived(
+		decoded.previousByte !== null && decoded.byte !== null && decoded.previousByte !== decoded.byte
+	);
+
+	function triggerCopy(key: string, text: string): void {
+		void copyToClipboard(text).then((ok) => {
+			copiedTarget = key;
+			copyStatus = ok ? 'copied' : 'failed';
+			if (copyTimer !== undefined) clearTimeout(copyTimer);
+			copyTimer = setTimeout(() => {
+				copyTimer = undefined;
+				copiedTarget = null;
+				copyStatus = 'idle';
+			}, 1500);
+		});
+	}
+
+	function copyFeedback(key: string, fallback: string): string {
+		if (copiedTarget !== key) return fallback;
+		return copyStatus === 'copied' ? 'Copied' : 'Copy failed';
+	}
+
+	function formatBitRange(field: FieldDefinition): string {
+		return field.highBit === field.lowBit
+			? `[${field.lowBit}]`
+			: `[${field.highBit}:${field.lowBit}]`;
+	}
+
+	function formatFieldValue(value: number, width: number): string {
+		if (width === 1) return String(value);
+		const digits = Math.max(1, Math.ceil(width / 4));
+		return `0x${value.toString(16).toUpperCase().padStart(digits, '0')}`;
+	}
+
+	function bitChanged(bit: number): boolean {
+		return ((decoded.changedBits >> bit) & 1) === 1;
+	}
+
+	function bitHighlighted(owner: BitOwner): boolean {
+		return owner.fieldIndex >= 0 && model.highlightedFieldIndex === owner.fieldIndex;
+	}
+
+	function bitValueLabel(bit: number): string {
+		if (!decoded.bits) return '-';
+		return decoded.bits[7 - bit] ? '1' : '0';
+	}
+</script>
+
+<aside
+	data-testid="register-inspector"
+	class="flex w-full flex-col gap-3 rounded-md border border-border bg-card p-3 xl:sticky xl:top-14 xl:w-96 xl:shrink-0"
+>
+	<div class="flex items-center justify-between gap-2">
+		<div class="flex min-w-0 items-center gap-2">
+			<button
+				type="button"
+				aria-label="Copy address"
+				class={cn(
+					buttonVariants({ variant: 'outline', size: 'xs' }),
+					'shrink-0 font-mono tabular-nums'
+				)}
+				onclick={() => triggerCopy('addr', decoded.hexAddress)}
+			>
+				{copyFeedback('addr', decoded.hexAddress)}
+			</button>
+			<span class="truncate text-sm font-medium text-foreground">
+				{decoded.register?.displayName ?? decoded.register?.name ?? '--'}
+			</span>
+		</div>
+
+		<button
+			type="button"
+			aria-label={watched ? 'Unpin' : 'Pin'}
+			aria-pressed={watched}
+			class={cn(
+				buttonVariants({ variant: watched ? 'secondary' : 'ghost', size: 'icon-xs' }),
+				watched && 'text-primary'
+			)}
+			onclick={() => model.toggleWatch(decoded.address)}
+		>
+			<Star class={cn(watched && 'fill-current')} />
+		</button>
+	</div>
+
+	<div class="flex flex-col gap-1.5">
+		<div class="grid grid-cols-3 gap-1.5">
+			<button
+				type="button"
+				aria-label="Copy Hex"
+				disabled={decoded.hex === null}
+				class="flex flex-col items-start rounded-sm border border-border bg-background px-2 py-1.5 text-left hover:bg-muted disabled:opacity-60"
+				onclick={() => decoded.hex && triggerCopy('hex', decoded.hex)}
+			>
+				<span class="flex w-full items-center justify-between text-xs text-muted-foreground">
+					<span>Hex</span>
+					{#if copiedTarget === 'hex' && copyStatus === 'copied'}
+						<Check class="size-3 text-primary" />
+					{:else}
+						<Copy class="size-3" />
+					{/if}
+				</span>
+				<span class="font-mono text-sm font-semibold text-foreground tabular-nums">
+					{copyFeedback('hex', decoded.hex ?? '--')}
+				</span>
+			</button>
+
+			<button
+				type="button"
+				aria-label="Copy Dec"
+				disabled={decoded.dec === null}
+				class="flex flex-col items-start rounded-sm border border-border bg-background px-2 py-1.5 text-left hover:bg-muted disabled:opacity-60"
+				onclick={() => decoded.dec !== null && triggerCopy('dec', String(decoded.dec))}
+			>
+				<span class="flex w-full items-center justify-between text-xs text-muted-foreground">
+					<span>Dec</span>
+					{#if copiedTarget === 'dec' && copyStatus === 'copied'}
+						<Check class="size-3 text-primary" />
+					{:else}
+						<Copy class="size-3" />
+					{/if}
+				</span>
+				<span class="font-mono text-sm font-semibold text-foreground tabular-nums">
+					{copyFeedback('dec', decoded.dec !== null ? String(decoded.dec) : '--')}
+				</span>
+			</button>
+
+			<button
+				type="button"
+				aria-label="Copy Bin"
+				disabled={formattedBin === null}
+				class="flex flex-col items-start rounded-sm border border-border bg-background px-2 py-1.5 text-left hover:bg-muted disabled:opacity-60"
+				onclick={() => formattedBin && triggerCopy('bin', formattedBin)}
+			>
+				<span class="flex w-full items-center justify-between text-xs text-muted-foreground">
+					<span>Bin</span>
+					{#if copiedTarget === 'bin' && copyStatus === 'copied'}
+						<Check class="size-3 text-primary" />
+					{:else}
+						<Copy class="size-3" />
+					{/if}
+				</span>
+				<span class="font-mono text-xs font-semibold text-foreground tabular-nums">
+					{copyFeedback('bin', formattedBin ?? '--')}
+				</span>
+			</button>
+		</div>
+
+		{#if hasDiff && decoded.previousByte !== null && decoded.byte !== null}
+			<div class="flex items-center justify-end">
+				<Badge variant="warning" class="font-mono tabular-nums">
+					0x{formatHexByte(decoded.previousByte)} → 0x{formatHexByte(decoded.byte)}
+				</Badge>
+			</div>
+		{/if}
+	</div>
+
+	<div class="flex items-center gap-2" data-testid="bit-grid">
+		{#each [highNibble, lowNibble] as nibble, groupIndex (groupIndex)}
+			<div class="grid flex-1 grid-cols-4 gap-1">
+				{#each nibble as owner (owner.bit)}
+					<button
+						type="button"
+						data-bit={owner.bit}
+						aria-label={`Bit ${owner.bit}`}
+						title={owner.fieldName ?? undefined}
+						class={cn(
+							'flex flex-col items-center rounded-sm border px-1 py-1 font-mono tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-ring',
+							bitHighlighted(owner)
+								? 'border-primary bg-primary/15 text-foreground ring-1 ring-primary'
+								: bitChanged(owner.bit)
+									? 'border-warning bg-warning/20 text-foreground'
+									: 'border-border bg-background text-foreground'
+						)}
+						onmouseenter={() =>
+							model.setHighlightedField(owner.fieldIndex >= 0 ? owner.fieldIndex : null)}
+						onmouseleave={() => model.setHighlightedField(null)}
+						onfocus={() =>
+							model.setHighlightedField(owner.fieldIndex >= 0 ? owner.fieldIndex : null)}
+						onblur={() => model.setHighlightedField(null)}
+					>
+						<span class="text-xs text-muted-foreground">{owner.bit}</span>
+						<span class="text-xs font-semibold">{bitValueLabel(owner.bit)}</span>
+					</button>
+				{/each}
+			</div>
+		{/each}
+	</div>
+
+	{#if decoded.fields.length > 0}
+		<div class="flex flex-col gap-1">
+			<div class="flex items-center justify-between text-xs text-muted-foreground">
+				<span class="font-medium">Fields</span>
+				<span class="font-mono tabular-nums">{decoded.fields.length}</span>
+			</div>
+			<div
+				role="table"
+				aria-label="Fields"
+				data-testid="inspector-fields"
+				class="max-h-fields divide-y divide-border overflow-y-auto rounded-sm border border-border bg-background"
+			>
+				{#each decoded.fields as entry, index (entry.field.name)}
+					{@const formattedValue =
+						entry.value !== null ? formatFieldValue(entry.value, entry.field.width) : '--'}
+					{@const copyKey = `field-${index}`}
+					<div
+						role="row"
+						tabindex={-1}
+						class={cn(
+							'grid grid-cols-field-row items-center gap-2 px-2 py-1.5 text-xs',
+							model.highlightedFieldIndex === index && 'bg-primary/10',
+							entry.changed && 'bg-warning/15'
+						)}
+						onmouseenter={() => model.setHighlightedField(index)}
+						onmouseleave={() => model.setHighlightedField(null)}
+						onfocusin={() => model.setHighlightedField(index)}
+						onfocusout={() => model.setHighlightedField(null)}
+					>
+						<span class="truncate font-medium text-foreground">
+							{entry.field.displayName ?? entry.field.name}
+						</span>
+						<span class="font-mono text-muted-foreground tabular-nums">
+							{formatBitRange(entry.field)}
+						</span>
+						<span class="max-w-28 truncate font-mono text-foreground tabular-nums">
+							{entry.enumName ?? formattedValue}
+						</span>
+						<button
+							type="button"
+							aria-label={`Copy ${entry.field.name}`}
+							disabled={entry.value === null}
+							class="rounded-sm p-1 text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-40"
+							onclick={() =>
+								entry.value !== null && triggerCopy(copyKey, entry.enumName ?? formattedValue)}
+						>
+							{#if copiedTarget === copyKey && copyStatus === 'copied'}
+								<Check class="size-3 text-primary" />
+							{:else}
+								<Copy class="size-3" />
+							{/if}
+						</button>
+					</div>
+				{/each}
+			</div>
+		</div>
+	{/if}
+
+	{#if decoded.register}
+		<details class="border-t border-border pt-2 text-xs">
+			<summary class="cursor-pointer font-medium text-muted-foreground select-none">
+				Details
+			</summary>
+			<div class="mt-2 flex flex-col gap-2 text-muted-foreground">
+				<dl class="grid grid-cols-2 gap-x-2 gap-y-1">
+					<dt>Name</dt>
+					<dd class="truncate font-mono text-foreground">{decoded.register.name}</dd>
+					{#if decoded.register.reset !== undefined}
+						<dt>Reset</dt>
+						<dd class="font-mono text-foreground tabular-nums">
+							0x{formatHexByte(decoded.register.reset)}
+						</dd>
+					{/if}
+					{#if decoded.register.softwareAccess}
+						<dt>Access</dt>
+						<dd class="font-mono text-foreground">{decoded.register.softwareAccess}</dd>
+					{/if}
+				</dl>
+
+				{#if decoded.register.description}
+					<div class="text-foreground">{decoded.register.description}</div>
+				{/if}
+
+				{#each decoded.register.fields as field (field.name)}
+					{#if field.description || field.encode}
+						<div class="flex flex-col gap-1 border-t border-border/60 pt-1.5">
+							<div class="font-mono font-medium text-foreground">
+								{field.name}
+								{formatBitRange(field)}
+							</div>
+							{#if field.description}
+								<div>{field.description}</div>
+							{/if}
+							{#if field.encode}
+								<dl class="grid grid-cols-2 gap-x-2 gap-y-0.5 font-mono">
+									{#each field.encode.entries as item (item.value)}
+										<dt class="tabular-nums">{formatFieldValue(item.value, field.width)}</dt>
+										<dd class="truncate text-foreground">{item.name}</dd>
+									{/each}
+								</dl>
+							{/if}
+						</div>
+					{/if}
+				{/each}
+			</div>
+		</details>
+	{/if}
+</aside>

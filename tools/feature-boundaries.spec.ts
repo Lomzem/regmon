@@ -1,0 +1,142 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { checkFeatureBoundaries } from './feature-boundaries';
+
+const tempDirs: string[] = [];
+
+function createFixtureWorkspace(files: Record<string, string>): string {
+	const root = mkdtempSync(join(tmpdir(), 'regmon-boundaries-'));
+	tempDirs.push(root);
+
+	const defaults: Record<string, string> = {
+		'src/lib/contracts/register-values.ts': 'export const REGISTER_COUNT = 256;\n',
+		'src/lib/components/ui/button/index.ts': 'export const Button = {};\n',
+		'src/lib/features/device-session/index.ts': "export { session } from './session';\n",
+		'src/lib/features/device-session/session.ts':
+			"import { REGISTER_COUNT } from '$lib/contracts/register-values';\nexport const session = REGISTER_COUNT;\n",
+		'src/lib/features/register-map/index.ts': "export { map } from './map';\n",
+		'src/lib/features/register-map/map.ts': 'export const map = 1;\n',
+		'src/lib/features/monitor/index.ts': "export { Monitor } from './Monitor';\n",
+		'src/lib/features/monitor/Monitor.ts':
+			"import { session } from '$lib/features/device-session';\nimport { map } from '$lib/features/register-map';\nexport const Monitor = { session, map };\n",
+		'src/lib/features/bridge-service/index.server.ts': 'export function runBridgeCli() {}\n',
+		'src/routes/+page.svelte':
+			'<script lang="ts">\nimport { Monitor } from \'$lib/features/monitor\';\nvoid Monitor;\n</script>\n',
+		'scripts/bridge.ts':
+			"import { runBridgeCli } from '../src/lib/features/bridge-service/index.server';\nrunBridgeCli();\n"
+	};
+
+	const merged = { ...defaults, ...files };
+	for (const [relPath, content] of Object.entries(merged)) {
+		const fullPath = join(root, relPath);
+		mkdirSync(dirname(fullPath), { recursive: true });
+		writeFileSync(fullPath, content, 'utf8');
+	}
+	return root;
+}
+
+afterEach(() => {
+	while (tempDirs.length > 0) {
+		const dir = tempDirs.pop();
+		if (dir) rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+describe('feature-boundaries', () => {
+	it('passes on a valid DAG workspace', () => {
+		const root = createFixtureWorkspace({});
+		expect(checkFeatureBoundaries(root)).toEqual([]);
+	});
+
+	it('rejects private cross-feature imports and disallowed DAG edges', () => {
+		const privateImportRoot = createFixtureWorkspace({
+			'src/lib/features/monitor/Monitor.ts':
+				"import { session } from '$lib/features/device-session/session';\nexport const Monitor = session;\n"
+		});
+		expect(checkFeatureBoundaries(privateImportRoot).join('\n')).toContain(
+			'must target public entry'
+		);
+
+		const disallowedEdgeRoot = createFixtureWorkspace({
+			'src/lib/features/device-session/session.ts':
+				"import { map } from '$lib/features/register-map';\nexport const session = map;\n"
+		});
+		expect(checkFeatureBoundaries(disallowedEdgeRoot).join('\n')).toContain(
+			'cannot import feature "register-map"'
+		);
+	});
+
+	it('rejects self-barrel, contracts-to-feature, and route-to-non-monitor imports', () => {
+		const selfBarrelRoot = createFixtureWorkspace({
+			'src/lib/features/monitor/Monitor.ts':
+				"import { Monitor as Self } from './index';\nexport const Monitor = Self;\n"
+		});
+		expect(checkFeatureBoundaries(selfBarrelRoot).join('\n')).toContain('Self-barrel import');
+
+		const contractsRoot = createFixtureWorkspace({
+			'src/lib/contracts/register-values.ts':
+				"import { map } from '$lib/features/register-map';\nexport const REGISTER_COUNT = map;\n"
+		});
+		expect(checkFeatureBoundaries(contractsRoot).join('\n')).toContain(
+			'contracts cannot import feature'
+		);
+
+		const routeRoot = createFixtureWorkspace({
+			'src/routes/+page.svelte':
+				'<script lang="ts">\nimport { session } from \'$lib/features/device-session\';\nvoid session;\n</script>\n'
+		});
+		expect(checkFeatureBoundaries(routeRoot).join('\n')).toContain(
+			'Routes may only import monitor public entry'
+		);
+	});
+
+	it('rejects browser-to-server imports, non-literal dynamic imports, and unresolved local imports', () => {
+		const browserToNodeRoot = createFixtureWorkspace({
+			'src/lib/features/monitor/Monitor.ts':
+				"import { readFileSync } from 'node:fs';\nexport const Monitor = readFileSync;\n"
+		});
+		expect(checkFeatureBoundaries(browserToNodeRoot).join('\n')).toContain(
+			'Browser code cannot import server runtime'
+		);
+
+		const browserToBridgeRoot = createFixtureWorkspace({
+			'src/lib/features/monitor/Monitor.ts':
+				"import { runBridgeCli } from '$lib/features/bridge-service/index.server';\nexport const Monitor = runBridgeCli;\n"
+		});
+		expect(checkFeatureBoundaries(browserToBridgeRoot).join('\n')).toContain(
+			'Browser code cannot import server module'
+		);
+
+		const dynamicRoot = createFixtureWorkspace({
+			'src/lib/features/monitor/Monitor.ts':
+				'export function load(p: string) { return import(p); }\nexport const Monitor = load;\n'
+		});
+		expect(checkFeatureBoundaries(dynamicRoot).join('\n')).toContain(
+			'Non-literal dynamic import()'
+		);
+
+		const unresolvedRoot = createFixtureWorkspace({
+			'src/lib/features/monitor/Monitor.ts':
+				"import { missing } from './does-not-exist';\nexport const Monitor = missing;\n"
+		});
+		expect(checkFeatureBoundaries(unresolvedRoot).join('\n')).toContain('Unresolved local import');
+	});
+
+	it('rejects undeclared feature directories and legacy paths', () => {
+		const undeclaredRoot = createFixtureWorkspace({
+			'src/lib/features/rogue/index.ts': 'export const rogue = 1;\n'
+		});
+		expect(checkFeatureBoundaries(undeclaredRoot).join('\n')).toContain(
+			'Undeclared feature directory: src/lib/features/rogue'
+		);
+
+		const legacyRoot = createFixtureWorkspace({
+			'src/lib/rdl/parser.ts': 'export const legacy = 1;\n'
+		});
+		expect(checkFeatureBoundaries(legacyRoot).join('\n')).toContain(
+			'Forbidden legacy path present: src/lib/rdl'
+		);
+	});
+});

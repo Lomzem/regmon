@@ -10,7 +10,6 @@
 	},
 	"include": [
 		"./**/*.ts",
-		"../src/lib/bridge/protocol.ts",
 		"../src/lib/contracts/**/*.ts",
 		"../src/lib/features/bridge-service/**/*.ts"
 	],

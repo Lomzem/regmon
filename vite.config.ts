@@ -21,6 +21,9 @@ export default defineConfig({
 			}
 		})
 	],
+	optimizeDeps: {
+		exclude: ['@lucide/svelte']
+	},
 	build: {
 		assetsInlineLimit: Infinity
 	},
@@ -49,7 +52,7 @@ export default defineConfig({
 				test: {
 					name: 'server',
 					environment: 'node',
-					include: ['src/**/*.{test,spec}.{js,ts}'],
+					include: ['src/**/*.{test,spec}.{js,ts}', 'tools/**/*.{test,spec}.{js,ts}'],
 					exclude: ['src/**/*.svelte.{test,spec}.{js,ts}']
 				}
 			}

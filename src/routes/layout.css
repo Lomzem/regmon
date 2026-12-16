@@ -177,32 +177,40 @@
 	}
 }
 
-@utility w-anchor {
-	width: var(--anchor-width);
+@keyframes reg-flash {
+	0% {
+		background-color: color-mix(in oklch, var(--warning) 35%, transparent);
+		border-color: color-mix(in oklch, var(--warning) 75%, transparent);
+	}
+	100% {
+		background-color: color-mix(in oklch, var(--warning) 12%, transparent);
+		border-color: color-mix(in oklch, var(--warning) 40%, transparent);
+	}
 }
 
-@utility min-w-anchor {
-	min-width: var(--anchor-width);
-}
-
-@utility max-h-dialog {
-	max-height: calc(100dvh - 2rem);
+@utility animate-reg-flash {
+	animation: reg-flash 1s ease-out forwards;
 }
 
 @utility max-h-fields {
 	max-height: min(42vh, 28rem);
 }
 
+@utility h-log-viewport {
+	height: 35rem;
+}
+
+@utility h-log-row {
+	height: 1.25rem;
+	line-height: 1.25rem;
+}
+
 @utility grid-cols-registers {
-	grid-template-columns: 2rem repeat(16, 2.5rem);
+	grid-template-columns: 2rem repeat(16, minmax(2.25rem, 1fr));
 }
 
-@utility grid-cols-alert {
-	grid-template-columns: auto 1fr;
-}
-
-@utility grid-cols-dialog-header {
-	grid-template-columns: minmax(0, 1fr) auto;
+@utility grid-cols-field-row {
+	grid-template-columns: minmax(0, 1fr) auto auto auto;
 }
 
 @layer base {
