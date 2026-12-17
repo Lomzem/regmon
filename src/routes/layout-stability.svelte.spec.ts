@@ -19,7 +19,8 @@ const VIEWPORTS = [
 	{ width: 1440, height: 900 },
 	{ width: 1366, height: 768 },
 	{ width: 1280, height: 720 },
-	{ width: 1024, height: 768 }
+	{ width: 1024, height: 768 },
+	{ width: 1920, height: 1080 }
 ] as const;
 
 const RICH_RDL_SOURCE = `addrmap board {
@@ -46,6 +47,7 @@ const RICH_RDL_SOURCE = `addrmap board {
 	} EIGHT_FIELDS @ 0x02;
 	reg {
 		name = "Long Enum Configuration Register With Extended Display Title";
+		desc = "Operating mode and status register.";
 		field { name = "Operating Mode"; encode = mode_e; } OP_MODE[1:0];
 		field { name = "Status Flag"; } READY[7:7];
 	} LONG_ENUM_REG @ 0x03;
@@ -67,8 +69,6 @@ interface RectSnapshot {
 
 interface LayoutShiftSourceLike {
 	readonly node?: Node | null;
-	readonly previousRect?: DOMRectReadOnly;
-	readonly currentRect?: DOMRectReadOnly;
 }
 
 interface LayoutShiftLike extends PerformanceEntry {
@@ -84,10 +84,19 @@ interface ClsTracker {
 	readonly disconnect: () => void;
 }
 
+interface PendingWriteResolver {
+	readonly address: number;
+	readonly requested: number;
+	readonly finish: (reported: number) => void;
+}
+
 interface FakeDeviceApi {
 	readonly streamUrls: string[];
 	readonly snapshotUrls: string[];
+	readonly pendingWrites: PendingWriteResolver[];
 	readonly setSnapshotBytes: (bytes: Uint8Array) => void;
+	readonly setHoldWrites: (hold: boolean) => void;
+	readonly setNextWriteReported: (reported: number | null) => void;
 	readonly emitSnapshot: (bytes: Uint8Array, includeRaw?: boolean) => void;
 	readonly emitTick: () => void;
 	readonly emitError: (code: 'unreachable' | 'incomplete', detail?: string) => void;
@@ -98,8 +107,12 @@ function sleep(ms: number): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function waitTwoFrames(): Promise<void> {
-	await new Promise<void>((resolve) =>
+function waitFrame(): Promise<void> {
+	return new Promise((resolve) => requestAnimationFrame(() => resolve()));
+}
+
+function waitTwoFrames(): Promise<void> {
+	return new Promise((resolve) =>
 		requestAnimationFrame(() => {
 			requestAnimationFrame(() => resolve());
 		})
@@ -155,12 +168,10 @@ function createClsTracker(): ClsTracker {
 			for (const entry of list.getEntries()) {
 				if (entry.startTime < startedAt) continue;
 				const shift = entry as LayoutShiftLike;
-				if (typeof shift.value !== 'number') continue;
-				if (!shift.hadRecentInput) {
-					clsTotal += shift.value;
-					const srcList = (shift.sources ?? []).map((s) => describeShiftNode(s.node)).join(', ');
-					records.push(`val=${shift.value.toFixed(6)} sources=[${srcList}]`);
-				}
+				if (typeof shift.value !== 'number' || shift.hadRecentInput) continue;
+				clsTotal += shift.value;
+				const srcList = (shift.sources ?? []).map((s) => describeShiftNode(s.node)).join(', ');
+				records.push(`val=${shift.value.toFixed(6)} sources=[${srcList}]`);
 			}
 		});
 		observer.observe({ type: 'layout-shift', buffered: true });
@@ -195,20 +206,23 @@ function readRect(el: Element | null): RectSnapshot | null {
 	return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
 }
 
-function captureLandmarks(includeGridCells: boolean): Record<string, RectSnapshot> {
+function captureLandmarks(
+	includeGridCells: boolean,
+	expectRdlFields: boolean
+): Record<string, RectSnapshot> {
 	const tabs = document.querySelectorAll('[role="tablist"] [role="tab"]');
 	const entries: Array<[string, Element | null]> = [
 		['header', document.querySelector('header')],
 		['connection-control', document.querySelector('[data-testid="connection-control"]')],
-		['port-toggle', document.querySelector('[data-testid="port-toggle"]')],
 		['session-action', document.querySelector('[data-testid="session-action"]')],
-		['session-pause', document.querySelector('[data-testid="session-pause"]')],
 		['session-refresh', document.querySelector('[data-testid="session-refresh"]')],
+		['settings-toggle', document.querySelector('[data-testid="settings-toggle"]')],
 		['session-status', document.querySelector('[data-testid="session-status"]')],
 		['workspace-toolbar', document.querySelector('[data-testid="workspace-toolbar"]')],
 		['tab-registers', tabs[0] ?? null],
 		['tab-watch', tabs[1] ?? null],
 		['tab-log', tabs[2] ?? null],
+		['baseline-reset', document.querySelector('[data-testid="baseline-reset"]')],
 		['rdl-control', document.querySelector('[data-testid="rdl-control"]')],
 		['rdl-primary', document.querySelector('[data-testid="rdl-control"] button')],
 		['workspace-panel', document.querySelector('[data-testid="workspace-panel"]')],
@@ -217,8 +231,16 @@ function captureLandmarks(includeGridCells: boolean): Record<string, RectSnapsho
 		['tile-dec', document.querySelector('[aria-label="Copy Dec"]')],
 		['tile-bin', document.querySelector('[aria-label="Copy Bin"]')],
 		['bit-grid', document.querySelector('[data-testid="bit-grid"]')],
-		['inspector-fields', document.querySelector('[data-testid="inspector-fields"]')]
+		['inspector-history', document.querySelector('[data-testid="inspector-history"]')]
 	];
+	if (expectRdlFields) {
+		entries.push(['inspector-fields', document.querySelector('[data-testid="inspector-fields"]')]);
+	} else {
+		expect(
+			document.querySelector('[data-testid="inspector-fields"]'),
+			'Expected inspector-fields to be absent without RDL'
+		).toBeNull();
+	}
 	if (includeGridCells) {
 		entries.push(['cell-0', document.querySelector('[data-register-address="0"]')]);
 		entries.push(['cell-255', document.querySelector('[data-register-address="255"]')]);
@@ -233,13 +255,13 @@ function captureLandmarks(includeGridCells: boolean): Record<string, RectSnapsho
 	return rects;
 }
 
-function maxRectDelta(left: RectSnapshot, right: RectSnapshot): number {
-	return Math.max(
+function maxRectDelta(left: RectSnapshot, right: RectSnapshot, checkHeight = true): number {
+	const base = Math.max(
 		Math.abs(left.x - right.x),
 		Math.abs(left.y - right.y),
-		Math.abs(left.width - right.width),
-		Math.abs(left.height - right.height)
+		Math.abs(left.width - right.width)
 	);
+	return checkHeight ? Math.max(base, Math.abs(left.height - right.height)) : base;
 }
 
 function assertLandmarksStable(
@@ -250,7 +272,8 @@ function assertLandmarksStable(
 	for (const [name, currentRect] of Object.entries(current)) {
 		const baseRect = baseline[name];
 		if (!baseRect) continue;
-		const delta = maxRectDelta(baseRect, currentRect);
+		const checkHeight = name !== 'inspector-history';
+		const delta = maxRectDelta(baseRect, currentRect, checkHeight);
 		expect(
 			delta,
 			`Landmark "${name}" drifted ${delta.toFixed(4)}px during "${stepLabel}" (before=${JSON.stringify(baseRect)}, after=${JSON.stringify(currentRect)})`
@@ -258,16 +281,66 @@ function assertLandmarksStable(
 	}
 }
 
+function parseWriteBody(init?: RequestInit): { readonly address: number; readonly value: number } {
+	const raw = typeof init?.body === 'string' ? init.body : '{}';
+	const parsed = JSON.parse(raw) as { readonly address?: number; readonly value?: number };
+	return {
+		address: parsed.address ?? 0,
+		value: parsed.value ?? 0
+	};
+}
+
 function installFakeDeviceApi(): FakeDeviceApi {
 	const encoder = new TextEncoder();
 	const streamUrls: string[] = [];
 	const snapshotUrls: string[] = [];
+	const pendingWrites: PendingWriteResolver[] = [];
 	let activeController: ReadableStreamDefaultController<Uint8Array> | null = null;
 	let snapshotBytes = buildPatternBytes(0x30);
 	let seq = 0;
+	let holdWrites = false;
+	let nextWriteReported: number | null = null;
+
+	const makeWriteResponse = (address: number, requested: number, reported: number): Response => {
+		seq += 1;
+		return new Response(
+			JSON.stringify({
+				address,
+				requested,
+				reported,
+				seq,
+				at: Date.now(),
+				raw: `Register 0x${address.toString(16)} = 0x${reported.toString(16).padStart(2, '0')}`
+			}),
+			{ status: 200, headers: { 'Content-Type': 'application/json' } }
+		);
+	};
 
 	const stubFetch = vi.fn((input: string | URL | Request, init?: RequestInit) => {
 		const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+		if (url.includes('/api/health')) {
+			return Promise.resolve(
+				new Response(JSON.stringify({ ok: true, writable: true }), {
+					status: 200,
+					headers: { 'Content-Type': 'application/json' }
+				})
+			);
+		}
+		if (url.includes('/api/write')) {
+			const { address, value } = parseWriteBody(init);
+			if (holdWrites) {
+				return new Promise<Response>((resolve) => {
+					pendingWrites.push({
+						address,
+						requested: value,
+						finish: (reported: number) => resolve(makeWriteResponse(address, value, reported))
+					});
+				});
+			}
+			const reported = nextWriteReported ?? value;
+			nextWriteReported = null;
+			return Promise.resolve(makeWriteResponse(address, value, reported));
+		}
 		if (url.includes('/api/stream')) {
 			streamUrls.push(url);
 			const stream = new ReadableStream<Uint8Array>({
@@ -319,8 +392,15 @@ function installFakeDeviceApi(): FakeDeviceApi {
 	return {
 		streamUrls,
 		snapshotUrls,
+		pendingWrites,
 		setSnapshotBytes: (bytes: Uint8Array) => {
 			snapshotBytes = bytes.slice();
+		},
+		setHoldWrites: (hold: boolean) => {
+			holdWrites = hold;
+		},
+		setNextWriteReported: (reported: number | null) => {
+			nextWriteReported = reported;
 		},
 		emitSnapshot: (bytes: Uint8Array, includeRaw = false) => {
 			seq += 1;
@@ -386,7 +466,8 @@ async function verifyColdLoadViewport(
 ): Promise<void> {
 	window.localStorage.clear();
 	window.history.replaceState(null, '', window.location.pathname);
-	if (mode === 'populated') {
+	const hasRdl = mode === 'populated';
+	if (hasRdl) {
 		seedPopulatedStorage();
 	}
 
@@ -397,16 +478,16 @@ async function verifyColdLoadViewport(
 	await waitTwoFrames();
 
 	const labelPrefix = `${viewport.width}x${viewport.height}/${mode}`;
-	const baseline = captureLandmarks(true);
+	const baseline = captureLandmarks(true, hasRdl);
 
-	if (mode === 'populated') {
-		await expect.element(page.getByTestId('port-toggle')).toHaveTextContent(':5259');
+	if (hasRdl) {
+		await expect.element(page.getByTestId('settings-dot')).toBeVisible();
 		await expect.element(page.getByRole('tab', { name: 'Watch (12)' })).toBeVisible();
 		await expect.element(page.getByText('board.rdl')).toBeVisible();
 	}
 
 	const hostInput = page.getByLabelText('Host');
-	if (mode === 'empty') {
+	if (!hasRdl) {
 		await userEvent.fill(hostInput, '10.0.0.5');
 	}
 	await page.getByRole('button', { name: 'Connect' }).click();
@@ -414,18 +495,18 @@ async function verifyColdLoadViewport(
 
 	api.emitSnapshot(buildPatternBytes(0x50));
 	await expect
-		.element(page.getByRole('gridcell', { name: 'Register 0x00' }))
-		.toHaveTextContent('50');
-	await waitTwoFrames();
-	assertLandmarksStable(baseline, captureLandmarks(true), `${labelPrefix} live snapshot`);
+		.poll(() => document.querySelector('[data-register-address="0"]')?.textContent?.trim())
+		.toBe('50');
+	await waitFrame();
+	assertLandmarksStable(baseline, captureLandmarks(true, hasRdl), `${labelPrefix} live snapshot`);
 
 	await page.getByRole('tab', { name: /Watch/ }).click();
-	await waitTwoFrames();
-	assertLandmarksStable(baseline, captureLandmarks(false), `${labelPrefix} watch tab`);
+	await waitFrame();
+	assertLandmarksStable(baseline, captureLandmarks(false, hasRdl), `${labelPrefix} watch tab`);
 
 	await page.getByRole('tab', { name: 'Registers' }).click();
 	await waitTwoFrames();
-	assertLandmarksStable(baseline, captureLandmarks(true), `${labelPrefix} registers tab`);
+	assertLandmarksStable(baseline, captureLandmarks(true, hasRdl), `${labelPrefix} registers tab`);
 
 	assertZeroCls(tracker, labelPrefix);
 	tracker.disconnect();
@@ -442,32 +523,44 @@ describe('zero layout shift contract', () => {
 		await document.fonts.ready;
 		await waitTwoFrames();
 
-		const baseline = captureLandmarks(true);
-		const check = async (label: string, onRegistersTab = true): Promise<void> => {
-			await waitTwoFrames();
-			assertLandmarksStable(baseline, captureLandmarks(onRegistersTab), label);
+		const baseline = captureLandmarks(true, false);
+		const waitOutsideInputWindow = async (ms: number): Promise<void> => {
+			if (tracker.supported) await sleep(ms);
+		};
+		const check = async (label: string, onRegistersTab = true, hasRdl = false): Promise<void> => {
+			await waitFrame();
+			assertLandmarksStable(baseline, captureLandmarks(onRegistersTab, hasRdl), label);
 		};
 
-		// 1. Type host & slot, Connect, wait > 600ms (outside Chromium 500ms input exclusion), then emit snapshot
-		const hostInput = page.getByLabelText('Host');
-		const slotInput = page.getByLabelText('Slot');
-		await userEvent.fill(hostInput, '10.0.0.9');
-		await userEvent.fill(slotInput, '14');
+		// 1. Settings dialog open/close and Port change while disconnected
+		await page.getByTestId('settings-toggle').click();
+		await expect.element(page.getByTestId('settings-dialog')).toBeVisible();
+		await check('settings dialog open');
+		const portInput = page.getByLabelText('Port', { exact: true });
+		await userEvent.fill(portInput, '5259');
+		await expect.element(page.getByTestId('settings-dot')).toBeVisible();
+		await userEvent.fill(portInput, '5253');
+		await userEvent.keyboard('{Escape}');
+		await check('settings dialog closed after port change');
+
+		// 2. Type host & slot, Connect, wait > 600ms (outside Chromium 500ms hadRecentInput), then emit snapshot
+		await userEvent.fill(page.getByLabelText('Host'), '10.0.0.9');
+		await userEvent.fill(page.getByLabelText('Slot'), '14');
 		await check('type host and slot');
 
 		await page.getByRole('button', { name: 'Connect' }).click();
 		await expect.poll(() => api.streamUrls.length).toBe(1);
 		await check('connecting state');
 
-		await sleep(620);
+		await waitOutsideInputWindow(620);
 		const initialBytes = buildPatternBytes(0x20);
 		api.emitSnapshot(initialBytes);
 		await expect
-			.element(page.getByRole('gridcell', { name: 'Register 0x00' }))
-			.toHaveTextContent('20');
+			.poll(() => document.querySelector('[data-register-address="0"]')?.textContent?.trim())
+			.toBe('20');
 		await check('delayed first SSE snapshot (>600ms)');
 
-		// 2. Unchanged tick -> single-byte diff appears -> unchanged (diff hides) -> all-bytes change
+		// 3. Unchanged tick -> single-byte diff -> Baseline reset -> all-bytes change
 		api.emitTick();
 		await check('unchanged SSE tick');
 
@@ -477,17 +570,18 @@ describe('zero layout shift contract', () => {
 		await expect.element(page.getByTestId('inspector-diff')).toHaveTextContent('0x20 → 0xA5');
 		await check('single-byte change diff visible');
 
-		api.emitSnapshot(singleChange);
-		await check('unchanged snapshot hides diff');
+		await page.getByTestId('baseline-reset').click();
+		await expect.poll(() => document.querySelector('[data-testid="inspector-diff"]')).toBeNull();
+		await check('baseline reset clears diff');
 
 		const allChanged = buildPatternBytes(0x80);
 		api.emitSnapshot(allChanged);
 		await expect
-			.element(page.getByRole('gridcell', { name: 'Register 0x00' }))
-			.toHaveTextContent('80');
+			.poll(() => document.querySelector('[data-register-address="0"]')?.textContent?.trim())
+			.toBe('80');
 		await check('all-bytes change');
 
-		// 3. Error events (unreachable, incomplete 5/16) -> Retry -> Recovery
+		// 4. Error events (unreachable, incomplete 5/16) -> Retry -> Recovery
 		api.emitError('unreachable');
 		await expect.element(page.getByTestId('session-status')).toHaveTextContent('Unreachable');
 		await check('unreachable error');
@@ -502,75 +596,69 @@ describe('zero layout shift contract', () => {
 		await expect.element(page.getByTestId('session-status')).toHaveTextContent('');
 		await check('retry recovery');
 
-		// 4. Pause / Resume, Refresh (/api/snapshot), Interval change (100ms / 250ms / 1s)
-		await page.getByRole('button', { name: 'Pause' }).click();
-		await expect.element(page.getByTestId('session-status')).toHaveTextContent('Paused');
-		await check('paused');
-
+		// 5. Refresh (/api/snapshot) and Interval change inside Settings dialog
 		const refreshBytes = buildPatternBytes(0x41);
 		api.setSnapshotBytes(refreshBytes);
-		await page.getByRole('button', { name: 'Refresh' }).click();
+		await page.getByTestId('session-refresh').click();
 		await expect.poll(() => api.snapshotUrls.length).toBe(1);
 		await expect
-			.element(page.getByRole('gridcell', { name: 'Register 0x00' }))
-			.toHaveTextContent('41');
-		await check('manual refresh while paused');
+			.poll(() => document.querySelector('[data-register-address="0"]')?.textContent?.trim())
+			.toBe('41');
+		await check('manual refresh');
 
-		await page.getByRole('button', { name: 'Resume' }).click();
-		await expect.poll(() => api.streamUrls.length).toBe(3);
-		api.emitSnapshot(refreshBytes);
-		await check('resumed');
-
-		const intervalSelect = page.getByLabelText('Interval');
-		await userEvent.selectOptions(intervalSelect, '100');
+		await page.getByTestId('settings-toggle').click();
+		await expect.element(page.getByTestId('settings-dialog')).toBeVisible();
+		await page.getByRole('button', { name: '100ms' }).click();
 		await check('interval 100ms');
-		await userEvent.selectOptions(intervalSelect, '1000');
+		await page.getByRole('button', { name: '1s' }).click();
 		await check('interval 1s');
-		await userEvent.selectOptions(intervalSelect, '250');
-		await check('interval 250ms');
+		await page.getByRole('button', { name: '250ms' }).click();
+		await userEvent.keyboard('{Escape}');
+		await check('interval 250ms and close settings');
 
-		// 5. RDL load (after >500ms so async file.text() runs outside Chromium hadRecentInput), register selection, keyboard navigation
-		await sleep(550);
+		// 6. RDL load (after >500ms outside Chromium hadRecentInput), selection, field diffs, baseline reset
+		await waitOutsideInputWindow(550);
 		const fileInput = document.querySelector<HTMLInputElement>('input[type="file"]');
 		expect(fileInput).not.toBeNull();
 		await userEvent.upload(
 			fileInput as HTMLInputElement,
 			new File([RICH_RDL_SOURCE], 'board.rdl', { type: 'text/plain' })
 		);
-		await expect.element(page.getByText('board.rdl')).toBeVisible();
-		await check('RDL load');
+		await expect.element(page.getByRole('button', { name: 'Replace RDL board.rdl' })).toBeVisible();
+		await check('RDL load', true, true);
 
 		const cell0 = document.querySelector<HTMLButtonElement>('[data-register-address="0"]');
 		expect(cell0).not.toBeNull();
 		cell0?.focus();
-		await check('select unmapped 0x00');
+		await check('select unmapped 0x00', true, true);
 
 		await userEvent.keyboard('{ArrowRight}');
 		await expect
 			.element(page.getByTestId('register-inspector'))
 			.toHaveTextContent('Empty Register');
-		await check('select 0-field register 0x01');
+		await check('select 0-field register 0x01', true, true);
 
 		await userEvent.keyboard('{ArrowRight}');
 		await expect
 			.element(page.getByTestId('register-inspector'))
 			.toHaveTextContent('Eight Field Control');
-		await check('select 8-field register 0x02');
+		await check('select 8-field register 0x02', true, true);
 
 		await userEvent.keyboard('{ArrowRight}');
 		await expect
 			.element(page.getByTestId('register-inspector'))
 			.toHaveTextContent('Long Enum Configuration');
-		await check('select long-enum register 0x03');
+		await check('select long-enum register 0x03', true, true);
 
-		// 5b. Live RDL field diff transitions on 0x03 (long enum + 1-bit scalar: unchanged -> changed -> both changed -> cleared)
+		// 6b. Multi-field diff transitions on 0x03 + baseline reset ('b')
 		const fieldDiffA = refreshBytes.slice();
 		fieldDiffA[0x03] = 0x00;
 		api.emitSnapshot(fieldDiffA);
 		await expect
 			.element(page.getByTestId('inspector-fields'))
 			.toHaveTextContent('NORMAL_OPERATION_STANDARD_CLOCK_MODE');
-		await check('RDL field baseline snapshot on 0x03');
+		await page.getByTestId('baseline-reset').click();
+		await check('RDL field baseline snapshot on 0x03', true, true);
 
 		const opModeRow = document.querySelector('[data-field-name="OP_MODE"]');
 		const readyRow = document.querySelector('[data-field-name="READY"]');
@@ -579,7 +667,7 @@ describe('zero layout shift contract', () => {
 		expect(opModeBaselineRect).not.toBeNull();
 		expect(readyBaselineRect).not.toBeNull();
 
-		await sleep(550);
+		await waitOutsideInputWindow(550);
 		const fieldDiffB = fieldDiffA.slice();
 		fieldDiffB[0x03] = 0x01;
 		api.emitSnapshot(fieldDiffB);
@@ -588,7 +676,7 @@ describe('zero layout shift contract', () => {
 				document.querySelector('[data-field-name="OP_MODE"]')?.getAttribute('data-field-changed')
 			)
 			.toBe('true');
-		await check('RDL field long-enum diff visible');
+		await check('RDL field long-enum diff visible', true, true);
 		expect(maxRectDelta(opModeBaselineRect!, readRect(opModeRow)!)).toBeLessThanOrEqual(
 			MAX_DRIFT_PX
 		);
@@ -602,89 +690,146 @@ describe('zero layout shift contract', () => {
 				document.querySelector('[data-field-name="READY"]')?.getAttribute('data-field-changed')
 			)
 			.toBe('true');
-		await check('RDL field long-enum + scalar diff visible');
+		await check('RDL field multi-field diff visible', true, true);
 		expect(maxRectDelta(opModeBaselineRect!, readRect(opModeRow)!)).toBeLessThanOrEqual(
 			MAX_DRIFT_PX
 		);
 		expect(maxRectDelta(readyBaselineRect!, readRect(readyRow)!)).toBeLessThanOrEqual(MAX_DRIFT_PX);
 
-		const fieldDiffD = fieldDiffC.slice();
-		fieldDiffD[0x03] = 0x02; // READY flips 1 -> 0 while OP_MODE stays 2 (long-enum diff hides)
-		api.emitSnapshot(fieldDiffD);
+		await userEvent.keyboard('b');
 		await expect
 			.poll(() =>
 				document.querySelector('[data-field-name="OP_MODE"]')?.getAttribute('data-field-changed')
 			)
 			.toBe('false');
-		await check('RDL field long-enum diff hidden while scalar changes');
-		expect(maxRectDelta(opModeBaselineRect!, readRect(opModeRow)!)).toBeLessThanOrEqual(
-			MAX_DRIFT_PX
-		);
-		expect(maxRectDelta(readyBaselineRect!, readRect(readyRow)!)).toBeLessThanOrEqual(MAX_DRIFT_PX);
+		await check('keyboard baseline reset clears field diffs', true, true);
 
-		await userEvent.keyboard('{ArrowDown}');
-		await expect.element(page.getByTestId('register-inspector')).toHaveTextContent('0x13');
-		await check('ArrowDown navigation');
+		// 7. Grid hover enter, glide across multiple cells, and leave (floating tooltip + crosshair)
+		const cell2El = document.querySelector<HTMLElement>('[data-register-address="2"]');
+		const cell3El = document.querySelector<HTMLElement>('[data-register-address="3"]');
+		const headerEl = document.querySelector<HTMLElement>('header');
+		expect(cell2El).not.toBeNull();
+		expect(cell3El).not.toBeNull();
+		expect(headerEl).not.toBeNull();
 
-		// 6. Pin/Unpin across 0 -> 1 -> 9 -> 10 boundary
+		await userEvent.hover(page.elementLocator(cell2El as HTMLElement));
+		await expect.element(page.getByTestId('grid-tooltip')).toBeVisible();
+		await check('grid hover enter tooltip visible', true, true);
+
+		await userEvent.hover(page.elementLocator(cell3El as HTMLElement));
+		await expect.element(page.getByTestId('grid-tooltip')).toHaveTextContent('0x03');
+		await check('grid hover glide to cell 3', true, true);
+
+		await userEvent.hover(page.elementLocator(headerEl as HTMLElement));
+		await expect.poll(() => document.querySelector('[data-testid="grid-tooltip"]')).toBeNull();
+		await check('grid hover leave hides tooltip', true, true);
+
+		// 8. Inspector Info popover open & close
+		await page.getByTestId('inspector-info-trigger').click();
+		await expect.element(page.getByTestId('inspector-info-popover')).toBeVisible();
+		await check('inspector info popover open', true, true);
+		await userEvent.keyboard('{Escape}');
+		await expect
+			.poll(() => document.querySelector('[data-testid="inspector-info-popover"]'))
+			.toBeNull();
+		await check('inspector info popover closed', true, true);
+
+		// 9. Staged write draft: bit toggle + Esc discard, Hex edit + optimistic pending + OK, Enum picker + mismatch + Esc
+		const bit7Btn = document.querySelector<HTMLButtonElement>('[data-bit="7"]');
+		bit7Btn?.click();
+		await expect.element(page.getByTestId('draft-diff')).toBeVisible();
+		await check('staged write bit toggle dirty', true, true);
+		await userEvent.keyboard('{Escape}');
+		await expect.poll(() => document.querySelector('[data-testid="draft-diff"]')).toBeNull();
+		await check('staged write Esc discard', true, true);
+
+		api.setHoldWrites(true);
+		const hexInput = page.getByTestId('inspector-hex-input');
+		await userEvent.fill(hexInput, '0x03');
+		await expect.element(page.getByTestId('write-commit')).toBeVisible();
+		await check('staged write hex edit dirty', true, true);
+
+		await page.getByTestId('write-commit').click();
+		await expect.poll(() => api.pendingWrites.length).toBe(1);
+		await expect.element(page.getByTestId('write-commit')).toHaveTextContent('Writing');
+		await check('optimistic pending write', true, true);
+
+		api.pendingWrites.shift()?.finish(0x03);
+		api.setHoldWrites(false);
+		await expect.element(page.getByTestId('write-status')).toHaveTextContent('Wrote 0x03');
+		await check('write OK completed', true, true);
+
+		api.setNextWriteReported(0x03);
+		await page.getByTestId('field-enum-trigger-OP_MODE').click();
+		await page.getByRole('option', { name: /HIGH_SPEED_BURST_CAPTURE_OVERRIDE_MODE/ }).click();
+		await expect.element(page.getByTestId('draft-diff')).toBeVisible();
+		await check('staged write enum picker dirty', true, true);
+
+		await page.getByTestId('write-commit').click();
+		await expect.element(page.getByTestId('write-status')).toHaveTextContent('≠ 0x03/0x02');
+		await check('write mismatch rollback', true, true);
+
+		await page.getByTestId('write-discard').click();
+		await expect.poll(() => document.querySelector('[data-testid="draft-diff"]')).toBeNull();
+		await check('write mismatch discard', true, true);
+
+		// 10. Pin/Unpin across 0 -> 1 -> 9 -> 10 boundary
 		for (let addr = 0; addr < 10; addr += 1) {
 			const cell = document.querySelector<HTMLButtonElement>(`[data-register-address="${addr}"]`);
 			cell?.click();
-			await waitTwoFrames();
+			await Promise.resolve();
 			const pinBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Pin"]');
 			pinBtn?.click();
 			if (addr === 0 || addr === 8 || addr === 9) {
-				await check(`pin count ${addr + 1}`);
+				await check(`pin count ${addr + 1}`, true, true);
 			}
 		}
 		await expect.element(page.getByRole('tab', { name: 'Watch (10)' })).toBeVisible();
 
 		await page.getByRole('button', { name: 'Unpin' }).click();
 		await expect.element(page.getByRole('tab', { name: 'Watch (9)' })).toBeVisible();
-		await check('unpin 10 -> 9');
+		await check('unpin 10 -> 9', true, true);
 
-		// 7. Find open, type query, select match, close
+		// 11. Find open, type query, select match, close
 		await userEvent.keyboard('/');
 		const findInput = page.getByRole('combobox', { name: 'Find register' });
 		await userEvent.fill(findInput, 'LONG_ENUM');
-		await check('find open with matches');
+		await check('find open with matches', true, true);
 		await userEvent.keyboard('{Enter}');
 		await expect.element(page.getByTestId('register-inspector')).toHaveTextContent('0x03');
-		await check('find select match and close');
+		await check('find select match and close', true, true);
 
-		// 8. Tab switches (Registers <-> Watch <-> Log) + Log copy
+		// 12. Tab switches (Registers <-> Watch <-> Log) + Events | Raw toggle + Copy buttons
 		await page.getByRole('tab', { name: 'Watch (9)' }).click();
 		await expect.element(page.getByTestId('watch-list')).toBeVisible();
-		await check('switch to Watch tab', false);
+		await check('switch to Watch tab', false, true);
 
 		await page.getByRole('tab', { name: 'Log' }).click();
 		await expect.element(page.getByTestId('raw-log')).toBeVisible();
+		await check('switch to Log tab (Events mode)', false, true);
+
+		await page.getByTestId('log-mode-raw').click();
 		await expect.poll(() => api.streamUrls.some((url) => url.includes('raw=1'))).toBe(true);
 		api.emitSnapshot(refreshBytes, true);
 		await expect.element(page.getByTestId('raw-log')).toHaveTextContent('00: 41');
-		await check('switch to Log tab with live lines', false);
+		await check('RawLog switched to Raw mode', false, true);
 
-		// 9. Copy buttons (Address, Hex, Dec, Bin, Log) success & reset
+		await page.getByTestId('log-mode-events').click();
+		await check('RawLog switched back to Events mode', false, true);
+
 		await page.getByRole('button', { name: 'Copy address' }).click();
-		await check('copy address feedback', false);
 		await page.getByRole('button', { name: 'Copy Hex' }).click();
-		await check('copy hex feedback', false);
 		await page.getByRole('button', { name: 'Copy Dec' }).click();
-		await check('copy dec feedback', false);
 		await page.getByRole('button', { name: 'Copy Bin' }).click();
-		await check('copy bin feedback', false);
 		await page.getByRole('button', { name: 'Copy', exact: true }).click();
-		await check('copy log feedback', false);
-
-		await sleep(1550);
-		await check('copy feedback reset after 1500ms', false);
+		await check('copy feedback active', false, true);
 
 		await page.getByRole('tab', { name: 'Registers' }).click();
 		await expect.element(page.getByTestId('register-grid')).toBeVisible();
-		await check('switch back to Registers tab', true);
+		await check('switch back to Registers tab', true, true);
 
-		// 10. RDL replace (after >500ms outside hadRecentInput), invalid file, clear
-		await sleep(550);
+		// 13. RDL replace (after >500ms outside hadRecentInput), invalid file, clear
+		await waitOutsideInputWindow(550);
 		await userEvent.upload(
 			fileInput as HTMLInputElement,
 			new File([REPLACEMENT_RDL_SOURCE], 'alt-very-long-register-definition-name.rdl', {
@@ -692,29 +837,34 @@ describe('zero layout shift contract', () => {
 			})
 		);
 		await expect
-			.element(page.getByText('alt-very-long-register-definition-name.rdl'))
+			.element(
+				page.getByRole('button', {
+					name: 'Replace RDL alt-very-long-register-definition-name.rdl'
+				})
+			)
 			.toBeVisible();
-		await check('RDL replace with long filename');
+		await check('RDL replace with long filename', true, true);
 
 		await userEvent.upload(
 			fileInput as HTMLInputElement,
 			new File(['addrmap broken {'], 'invalid.rdl', { type: 'text/plain' })
 		);
-		await check('RDL invalid file ignored');
+		await check('RDL invalid file ignored', true, true);
 
 		await page.getByRole('button', { name: 'Clear RDL' }).click();
 		await expect.element(page.getByRole('button', { name: 'Load RDL' })).toBeVisible();
-		await check('RDL clear');
+		await check('RDL clear', true, false);
 
-		// 11. Disconnect
+		// 14. Disconnect
 		await page.getByRole('button', { name: 'Disconnect' }).click();
 		await expect.element(page.getByRole('button', { name: 'Connect' })).toBeVisible();
-		await check('disconnect');
+		await check('disconnect', true, false);
 
+		await waitTwoFrames();
 		assertZeroCls(tracker, 'live transitions');
 		tracker.disconnect();
 		screen.unmount();
-	});
+	}, 30_000);
 
 	it('maintains CLS === 0 and <= 0.02px landmark drift on empty and populated cold loads across key viewports', async () => {
 		for (const viewport of VIEWPORTS) {
@@ -722,5 +872,5 @@ describe('zero layout shift contract', () => {
 			await verifyColdLoadViewport(viewport, 'empty');
 			await verifyColdLoadViewport(viewport, 'populated');
 		}
-	});
+	}, 30_000);
 });

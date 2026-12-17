@@ -3,6 +3,7 @@ import { join, relative } from 'node:path';
 import { checkFeatureBoundaries } from './feature-boundaries';
 import { checkLayoutStability } from './layout-stability';
 import { checkUiProse } from './ui-prose';
+import { checkUiTruncation } from './ui-truncation';
 
 const FORBIDDEN_LOCKFILES = ['package-lock.json', 'yarn.lock', 'pnpm-lock.yaml'] as const;
 const FORBIDDEN_DIRS = ['src-tauri', '.husky', '.opencode', '.vscode'] as const;
@@ -289,6 +290,7 @@ function main(): void {
 		...checkRequiredFiles(rootDir, REQUIRED_STRUCTURAL_FILES, 'structural file'),
 		...checkSvelteMarkup(rootDir),
 		...checkUiProse(rootDir),
+		...checkUiTruncation(rootDir),
 		...checkLayoutStability(rootDir),
 		...checkFeatureBoundaries(rootDir)
 	];
