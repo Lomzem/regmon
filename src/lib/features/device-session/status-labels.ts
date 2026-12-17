@@ -9,6 +9,8 @@ const ERROR_LABELS: Record<SessionErrorCode, string> = {
 	protocol: 'Protocol',
 	incomplete: 'Incomplete',
 	unsupported: 'Unsupported',
+	'read-only': 'Read-only',
+	busy: 'Busy',
 	'server-error': 'Server error',
 	disconnected: 'Disconnected',
 	'serial-unsupported': 'No serial',
@@ -35,8 +37,6 @@ export function formatSessionStatusLabel(status: SessionStatus): string {
 			return 'Connecting';
 		case 'connected':
 			return '';
-		case 'paused':
-			return 'Paused';
 		case 'error':
 			return formatSessionErrorLabel(status.error);
 	}

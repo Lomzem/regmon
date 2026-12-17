@@ -7,6 +7,7 @@ import type {
 	BitOwner,
 	DecodedField,
 	DecodedRegister,
+	FieldDefinition,
 	RegisterCatalog,
 	RegisterDefinition
 } from './records';
@@ -21,6 +22,42 @@ const UNOWNED_BIT_OWNERS: readonly BitOwner[] = [
 	{ bit: 1, fieldIndex: -1, fieldName: null },
 	{ bit: 0, fieldIndex: -1, fieldName: null }
 ];
+
+function effectiveAccess(register: RegisterDefinition, field: FieldDefinition): string | undefined {
+	return (field.softwareAccess ?? register.softwareAccess)?.toLowerCase();
+}
+
+function findMaxEnumLabel(field: FieldDefinition): string | null {
+	const entries = field.encode?.entries;
+	if (!entries || entries.length === 0) return null;
+	let longest = entries[0].name;
+	for (let index = 1; index < entries.length; index += 1) {
+		if (entries[index].name.length > longest.length) {
+			longest = entries[index].name;
+		}
+	}
+	return longest;
+}
+
+function computeAccessBitMasks(
+	register: RegisterDefinition | null,
+	ownerIndices: readonly number[] | null
+): { readonly readOnlyBitMask: number; readonly writeOnlyBitMask: number } {
+	if (!register) return { readOnlyBitMask: 0, writeOnlyBitMask: 0 };
+	const regSw = register.softwareAccess?.toLowerCase();
+	let readOnlyBitMask = 0;
+	let writeOnlyBitMask = 0;
+
+	for (let bit = 0; bit < 8; bit += 1) {
+		const ownerIndex = ownerIndices?.[bit] ?? -1;
+		const owner = ownerIndex >= 0 ? register.fields[ownerIndex] : undefined;
+		const sw = owner ? effectiveAccess(register, owner) : regSw;
+		if (sw === 'r') readOnlyBitMask |= 1 << bit;
+		else if (sw === 'w') writeOnlyBitMask |= 1 << bit;
+	}
+
+	return { readOnlyBitMask, writeOnlyBitMask };
+}
 
 function buildDecodedBitOwners(
 	register: RegisterDefinition | null,
@@ -55,27 +92,43 @@ export function formatFieldValue(value: number, width: number): string {
 	return `0x${value.toString(16).toUpperCase().padStart(digits, '0')}`;
 }
 
+export function computeWriteEditMask(
+	draft: number,
+	current: number | null,
+	writeOnlyBitMask: number
+): number {
+	const editableMask = ~writeOnlyBitMask & 0xff;
+	if (current === null) return editableMask;
+	return (draft ^ current) & editableMask & 0xff;
+}
+
 function decodeFieldsWithoutByte(register: RegisterDefinition | null): readonly DecodedField[] {
 	if (!register) return [];
-	return register.fields.map((field) => ({
-		field,
-		value: null,
-		hexValue: null,
-		enumName: null,
-		displayValue: null,
-		previousValue: null,
-		previousHexValue: null,
-		previousEnumName: null,
-		previousDisplayValue: null,
-		changed: false
-	}));
+	return register.fields.map((field) => {
+		const sw = effectiveAccess(register, field);
+		return {
+			field,
+			value: null,
+			hexValue: null,
+			enumName: null,
+			displayValue: null,
+			baselineValue: null,
+			baselineHexValue: null,
+			baselineEnumName: null,
+			baselineDisplayValue: null,
+			changed: false,
+			readOnly: sw === 'r',
+			writeOnly: sw === 'w',
+			maxEnumLabel: findMaxEnumLabel(field)
+		};
+	});
 }
 
 function decodeFieldsWithByte(
 	catalog: RegisterCatalog,
 	register: RegisterDefinition | null,
 	byte: number,
-	previousByte: number | null
+	baselineByte: number | null
 ): readonly DecodedField[] {
 	if (!register) return [];
 	return register.fields.map((field) => {
@@ -85,14 +138,15 @@ function decodeFieldsWithByte(
 		const enumName = enumLookup?.get(value) ?? null;
 		const displayValue = enumName ?? hexValue;
 
-		const previousValue =
-			previousByte === null ? null : (previousByte & field.mask) >>> field.lowBit;
-		const previousHexValue =
-			previousValue === null ? null : formatFieldValue(previousValue, field.width);
-		const previousEnumName =
-			previousValue === null ? null : (enumLookup?.get(previousValue) ?? null);
-		const previousDisplayValue = previousEnumName ?? previousHexValue;
-		const changed = previousValue !== null && previousValue !== value;
+		const baselineValue =
+			baselineByte === null ? null : (baselineByte & field.mask) >>> field.lowBit;
+		const baselineHexValue =
+			baselineValue === null ? null : formatFieldValue(baselineValue, field.width);
+		const baselineEnumName =
+			baselineValue === null ? null : (enumLookup?.get(baselineValue) ?? null);
+		const baselineDisplayValue = baselineEnumName ?? baselineHexValue;
+		const changed = baselineValue !== null && baselineValue !== value;
+		const sw = effectiveAccess(register, field);
 
 		return {
 			field,
@@ -100,11 +154,14 @@ function decodeFieldsWithByte(
 			hexValue,
 			enumName,
 			displayValue,
-			previousValue,
-			previousHexValue,
-			previousEnumName,
-			previousDisplayValue,
-			changed
+			baselineValue,
+			baselineHexValue,
+			baselineEnumName,
+			baselineDisplayValue,
+			changed,
+			readOnly: sw === 'r',
+			writeOnly: sw === 'w',
+			maxEnumLabel: findMaxEnumLabel(field)
 		};
 	});
 }
@@ -113,13 +170,15 @@ export function decodeRegister(
 	catalog: RegisterCatalog,
 	address: number,
 	byte: number | null,
-	previousByte: number | null
+	baselineByte: number | null
 ): DecodedRegister {
 	const register = catalog.register(address);
 	const ownerIndices = isValidRegisterAddress(address) ? catalog.bitOwnersByAddress[address] : null;
 	const bitOwners = buildDecodedBitOwners(register, ownerIndices);
 	const hexAddress = formatHexAddress(address);
-	const normalizedPrevious = previousByte === null ? null : previousByte & 0xff;
+	const normalizedBaseline = baselineByte === null ? null : baselineByte & 0xff;
+	const { readOnlyBitMask, writeOnlyBitMask } = computeAccessBitMasks(register, ownerIndices);
+	const readOnly = register !== null && readOnlyBitMask === 0xff;
 
 	if (byte === null) {
 		return {
@@ -127,32 +186,38 @@ export function decodeRegister(
 			hexAddress,
 			register,
 			byte: null,
-			previousByte: normalizedPrevious,
+			baselineByte: normalizedBaseline,
 			hex: null,
 			dec: null,
 			bin: null,
 			bits: null,
-			changedBits: 0,
+			diffBitMask: 0,
+			readOnly,
+			readOnlyBitMask,
+			writeOnlyBitMask,
 			bitOwners,
 			fields: decodeFieldsWithoutByte(register)
 		};
 	}
 
 	const normalizedByte = byte & 0xff;
-	const changedBits = normalizedPrevious === null ? 0 : normalizedByte ^ normalizedPrevious;
+	const diffBitMask = normalizedBaseline === null ? 0 : normalizedByte ^ normalizedBaseline;
 
 	return {
 		address,
 		hexAddress,
 		register,
 		byte: normalizedByte,
-		previousByte: normalizedPrevious,
+		baselineByte: normalizedBaseline,
 		hex: `0x${formatHexByte(normalizedByte)}`,
 		dec: normalizedByte,
 		bin: normalizedByte.toString(2).padStart(8, '0'),
 		bits: decodeBits(normalizedByte),
-		changedBits,
+		diffBitMask,
+		readOnly,
+		readOnlyBitMask,
+		writeOnlyBitMask,
 		bitOwners,
-		fields: decodeFieldsWithByte(catalog, register, normalizedByte, normalizedPrevious)
+		fields: decodeFieldsWithByte(catalog, register, normalizedByte, normalizedBaseline)
 	};
 }

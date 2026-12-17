@@ -1,3 +1,6 @@
+import { formatTimestampMs } from './time';
+import type { LogEntry, LogEntryKind } from './types';
+
 export const LOG_MAX_LINES = 1000;
 export const LOG_MAX_CHARS = 65_536;
 const MAX_LINE_LENGTH = 512;
@@ -7,29 +10,43 @@ export class LogStore {
 	lineCount = $state(0);
 	charCount = $state(0);
 
-	private readonly ring: string[] = Array.from({ length: LOG_MAX_LINES }, () => '');
+	private readonly ring: Array<LogEntry | undefined> = Array.from(
+		{ length: LOG_MAX_LINES },
+		() => undefined
+	);
 	private head = 0;
 	private count = 0;
 	private storedChars = 0;
 	private pending = '';
+	private pendingAt = 0;
+	private pendingKind: LogEntryKind = 'rx';
 	private visible = false;
 	private flushScheduled = false;
 	private pendingFrameId: number | null = null;
 
-	append(chunk: string): void {
+	append(chunk: string, at: number = Date.now(), kind: LogEntryKind = 'rx'): void {
 		if (chunk.length === 0) return;
+		if (this.pending.length > 0 && this.pendingKind !== kind) {
+			this.flushPendingLine();
+		}
 		let cursor = 0;
 
 		while (cursor < chunk.length) {
 			const newlineIndex = chunk.indexOf('\n', cursor);
 			if (newlineIndex === -1) {
-				this.appendPending(chunk.slice(cursor));
+				this.appendPending(chunk.slice(cursor), at, kind);
 				break;
 			}
-			this.finishLine(chunk.slice(cursor, newlineIndex));
+			this.finishLine(chunk.slice(cursor, newlineIndex), at, kind);
 			cursor = newlineIndex + 1;
 		}
 
+		if (this.visible) this.scheduleFlush();
+	}
+
+	appendLine(line: string, at: number = Date.now(), kind: LogEntryKind = 'rx'): void {
+		const clean = line.endsWith('\r') ? line.slice(0, -1) : line;
+		this.pushWrappedLine(clean, at, kind);
 		if (this.visible) this.scheduleFlush();
 	}
 
@@ -40,14 +57,26 @@ export class LogStore {
 		if (next) this.syncReactive();
 	}
 
-	sliceLines(start: number, count: number): string[] {
+	lineAt(index: number): LogEntry | undefined {
+		if (index < 0) return undefined;
+		if (index < this.count) {
+			return this.ring[(this.head + index) % LOG_MAX_LINES];
+		}
+		if (index === this.count && this.pending.length > 0) {
+			return { at: this.pendingAt, kind: this.pendingKind, text: this.pending };
+		}
+		return undefined;
+	}
+
+	sliceLines(start: number, count: number): LogEntry[] {
 		const total = this.logicalLineCount();
 		const from = Math.max(0, Math.min(start, total));
 		const end = Math.max(from, Math.min(from + count, total));
-		const result: string[] = [];
+		const result: LogEntry[] = [];
 
 		for (let index = from; index < end; index += 1) {
-			result.push(this.lineAt(index));
+			const entry = this.lineAt(index);
+			if (entry) result.push(entry);
 		}
 		return result;
 	}
@@ -57,17 +86,21 @@ export class LogStore {
 		if (total === 0) return '';
 		const lines: string[] = [];
 		for (let index = 0; index < total; index += 1) {
-			lines.push(this.lineAt(index));
+			const entry = this.lineAt(index);
+			if (entry) lines.push(`${formatTimestampMs(entry.at)}  ${entry.text}`);
 		}
 		return lines.join('\n');
 	}
 
 	clear(): void {
 		this.cancelPendingFlush();
+		this.ring.fill(undefined);
 		this.head = 0;
 		this.count = 0;
 		this.storedChars = 0;
 		this.pending = '';
+		this.pendingAt = 0;
+		this.pendingKind = 'rx';
 
 		if (this.visible || this.lineCount !== 0 || this.charCount !== 0) {
 			this.lineCount = 0;
@@ -85,47 +118,59 @@ export class LogStore {
 		return this.count + (this.pending.length > 0 ? 1 : 0);
 	}
 
-	private lineAt(index: number): string {
-		if (index < this.count) {
-			return this.ring[(this.head + index) % LOG_MAX_LINES];
-		}
-		return this.pending;
+	private flushPendingLine(): void {
+		const raw = this.pending;
+		const at = this.pendingAt;
+		const kind = this.pendingKind;
+		this.pending = '';
+		this.pendingAt = 0;
+		const clean = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+		this.pushWrappedLine(clean, at, kind);
 	}
 
-	private appendPending(segment: string): void {
+	private appendPending(segment: string, at: number, kind: LogEntryKind): void {
+		if (this.pending.length === 0) {
+			this.pendingAt = at;
+			this.pendingKind = kind;
+		}
 		let combined = this.pending.length === 0 ? segment : this.pending + segment;
 		while (combined.length > MAX_LINE_LENGTH) {
-			this.pushLine(combined.slice(0, MAX_LINE_LENGTH));
+			this.pushLine(combined.slice(0, MAX_LINE_LENGTH), this.pendingAt, this.pendingKind);
 			combined = combined.slice(MAX_LINE_LENGTH);
+			this.pendingAt = at;
 		}
 		this.pending = combined;
 		this.trimByCharBudget();
 	}
 
-	private finishLine(segment: string): void {
-		const raw = this.pending.length === 0 ? segment : this.pending + segment;
+	private finishLine(segment: string, at: number, kind: LogEntryKind): void {
+		const hasPending = this.pending.length > 0;
+		const raw = hasPending ? this.pending + segment : segment;
+		const lineAt = hasPending ? this.pendingAt : at;
+		const lineKind = hasPending ? this.pendingKind : kind;
 		this.pending = '';
+		this.pendingAt = 0;
 		const clean = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
-		this.pushWrappedLine(clean);
+		this.pushWrappedLine(clean, lineAt, lineKind);
 	}
 
-	private pushWrappedLine(line: string): void {
+	private pushWrappedLine(line: string, at: number, kind: LogEntryKind): void {
 		if (line.length <= MAX_LINE_LENGTH) {
-			this.pushLine(line);
+			this.pushLine(line, at, kind);
 			return;
 		}
 		for (let offset = 0; offset < line.length; offset += MAX_LINE_LENGTH) {
-			this.pushLine(line.slice(offset, offset + MAX_LINE_LENGTH));
+			this.pushLine(line.slice(offset, offset + MAX_LINE_LENGTH), at, kind);
 		}
 	}
 
-	private pushLine(line: string): void {
-		const lineCost = line.length + 1;
+	private pushLine(text: string, at: number, kind: LogEntryKind): void {
+		const lineCost = text.length + 1;
 		if (this.count === LOG_MAX_LINES) {
 			this.evictOldest();
 		}
 		const tail = (this.head + this.count) % LOG_MAX_LINES;
-		this.ring[tail] = line;
+		this.ring[tail] = { at, kind, text };
 		this.count += 1;
 		this.storedChars += lineCost;
 		this.trimByCharBudget();
@@ -139,10 +184,12 @@ export class LogStore {
 
 	private evictOldest(): void {
 		const removed = this.ring[this.head];
-		this.ring[this.head] = '';
+		this.ring[this.head] = undefined;
 		this.head = (this.head + 1) % LOG_MAX_LINES;
 		this.count -= 1;
-		this.storedChars = Math.max(0, this.storedChars - (removed.length + 1));
+		if (removed) {
+			this.storedChars = Math.max(0, this.storedChars - (removed.text.length + 1));
+		}
 	}
 
 	private scheduleFlush(): void {

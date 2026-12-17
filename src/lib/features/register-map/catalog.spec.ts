@@ -1,7 +1,7 @@
 import { Effect } from 'effect';
 import { describe, expect, it, vi } from 'vitest';
 import { EMPTY_CATALOG, buildRegisterCatalog } from './catalog';
-import { decodeRegister } from './decode';
+import { computeWriteEditMask, decodeRegister } from './decode';
 import { createRegisterMap } from './model.svelte';
 import { parseRdl } from './parser';
 import type { PersistedRegisterMap } from './records';
@@ -29,6 +29,100 @@ addrmap device_map {
     desc = "Firmware revision byte";
     field {} REV[7:0];
   } FW_REV @ 0xFF;
+};
+`;
+
+const RECALL_RDL = `
+enum video_fmt_e {
+  FMT_AUTO = 0 { name = "Automatic Scan"; };
+  FMT_1920X1080P = 1 { name = "Full HD 1080p"; };
+  FMT_3840X2160P = 2 { name = "Ultra HD 4K"; };
+  FMT_1280X720P = 3 { name = "HD Ready 720p"; };
+};
+enum frame_rate_e {
+  FPS_23_98 = 0;
+  FPS_29_97 = 1;
+  FPS_59_94 = 2;
+  FPS_60_00 = 3;
+};
+enum diag_mode_e {
+  DIAG_OFF = 0;
+  EXTENDED_DIAGNOSTIC_LOOPBACK_CALIBRATION_MODE = 1;
+  STANDARD_BYPASS_MODE = 2;
+};
+addrmap ux_baseline {
+  default regwidth = 8;
+
+  reg {
+    name = "Video Format Configuration";
+    desc = "Primary output timing and resolution control";
+    sw = rw;
+    field {
+      name = "Preferred Video Format";
+      desc = "Output scan geometry selector";
+      encode = video_fmt_e;
+      sw = rw;
+    } VIDEO_FMT[3:0];
+    field {
+      name = "Frame Rate";
+      desc = "Nominal vertical cadence selector";
+      encode = frame_rate_e;
+      sw = rw;
+    } FRAME_RATE[6:4];
+    field {
+      name = "Output Enable";
+      desc = "Master video transmitter gate";
+      sw = rw;
+    } OUT_EN[7:7];
+  } VIDEO_FMT_CFG @ 0x10;
+
+  reg {
+    name = "Long Enum Configuration Register With Extended Display Title";
+    desc = "Stress register verifying long register names and long enum tokens";
+    sw = rw;
+    field {
+      name = "Diagnostic Calibration Mode Selection";
+      desc = "Self-test signal path selector";
+      encode = diag_mode_e;
+      sw = rw;
+    } DIAG_MODE[3:0];
+    field {
+      name = "Secondary Clock Divider";
+      desc = "Auxiliary prescaler ratio";
+      sw = rw;
+    } AUX_DIV[7:4];
+  } LONG_ENUM_CFG @ 0x11;
+
+  reg {
+    name = "System Status";
+    desc = "Live board telemetry flags";
+    sw = r;
+    field {
+      name = "PLL Lock";
+      desc = "Main phase-locked loop status";
+      sw = r;
+    } PLL_LOCK[0:0];
+    field {
+      name = "Heartbeat Counter";
+      desc = "Rolling telemetry tick counter";
+      sw = r;
+    } HEARTBEAT[7:1];
+  } SYS_STATUS @ 0x20;
+
+  reg {
+    name = "Mixed Access Control";
+    sw = rw;
+    field { sw = w; } STROBE[7];
+    field { sw = r; } BUSY[6:5];
+    field { sw = rw; } LEVEL[3:0];
+  } MIXED_CTRL @ 0x30;
+
+  reg {
+    name = "Read Only With Override";
+    sw = r;
+    field { sw = rw; } CLEAR_ERR[0];
+    field {} LATCHED[7:1];
+  } RO_OVERRIDE @ 0x31;
 };
 `;
 
@@ -71,12 +165,23 @@ describe('EMPTY_CATALOG and buildRegisterCatalog', () => {
 
 		const initial = EMPTY_CATALOG.search('');
 		expect(initial).toHaveLength(20);
-		expect(initial[0]).toEqual({ address: 0x00, name: null, matchedField: null });
-		expect(initial[19]).toEqual({ address: 0x13, name: null, matchedField: null });
+		expect(initial[0]).toEqual({
+			address: 0x00,
+			name: null,
+			matchedField: null,
+			matchedEnum: null
+		});
+		expect(initial[19]).toEqual({
+			address: 0x13,
+			name: null,
+			matchedField: null,
+			matchedEnum: null
+		});
 		expect(EMPTY_CATALOG.search('0x2a')[0]).toEqual({
 			address: 0x2a,
 			name: null,
-			matchedField: null
+			matchedField: null,
+			matchedEnum: null
 		});
 	});
 
@@ -105,17 +210,33 @@ describe('EMPTY_CATALOG and buildRegisterCatalog', () => {
 
 		for (const query of ['0x2a', '0X2A', '2a', '42']) {
 			const hits = catalog.search(query);
-			expect(hits[0]).toEqual({ address: 0x2a, name: 'CTRL', matchedField: null });
+			expect(hits[0]).toEqual({
+				address: 0x2a,
+				name: 'CTRL',
+				matchedField: null,
+				matchedEnum: null
+			});
 			expect(new Set(hits.map((hit) => hit.address)).size).toBe(hits.length);
 		}
 
-		expect(catalog.search('ff')[0]).toEqual({ address: 0xff, name: 'FW_REV', matchedField: null });
+		expect(catalog.search('ff')[0]).toEqual({
+			address: 0xff,
+			name: 'FW_REV',
+			matchedField: null,
+			matchedEnum: null
+		});
 		expect(catalog.search('16')[0]).toEqual({
 			address: 0x10,
 			name: 'GAIN_CAL',
-			matchedField: null
+			matchedField: null,
+			matchedEnum: null
 		});
-		expect(catalog.search('255')[0]).toEqual({ address: 0xff, name: 'FW_REV', matchedField: null });
+		expect(catalog.search('255')[0]).toEqual({
+			address: 0xff,
+			name: 'FW_REV',
+			matchedField: null,
+			matchedEnum: null
+		});
 	});
 
 	it('returns mapped registers on empty query and searches names, fields, and hidden descriptions', () => {
@@ -126,19 +247,81 @@ describe('EMPTY_CATALOG and buildRegisterCatalog', () => {
 		expect(catalog.search('LOCK')[0]).toEqual({
 			address: 0x2a,
 			name: 'CTRL',
-			matchedField: 'LOCK'
+			matchedField: 'LOCK',
+			matchedEnum: null
 		});
 		expect(catalog.search('synthesizer')[0]).toMatchObject({ address: 0x2a, name: 'CTRL' });
 		expect(catalog.search('phase lock')[0]).toEqual({
 			address: 0x2a,
 			name: 'CTRL',
-			matchedField: 'LOCK'
+			matchedField: 'LOCK',
+			matchedEnum: null
 		});
+	});
+
+	it('achieves 10/10 recall across addresses, register/field display names, enum IDs, and enum display names', () => {
+		const catalog = buildFixtureCatalog(RECALL_RDL);
+
+		const cases: ReadonlyArray<{
+			readonly query: string;
+			readonly address: number;
+			readonly matchedField?: string | null;
+			readonly matchedEnum?: string | null;
+		}> = [
+			{ query: '0x10', address: 0x10, matchedField: null, matchedEnum: null },
+			{ query: 'VIDEO_FMT_CFG', address: 0x10 },
+			{ query: 'Long Enum Configuration', address: 0x11 },
+			{ query: 'VIDEO_FMT', address: 0x10, matchedField: 'VIDEO_FMT' },
+			{ query: 'phase-locked loop', address: 0x20, matchedField: 'PLL_LOCK' },
+			{ query: 'Preferred Video', address: 0x10, matchedField: 'VIDEO_FMT', matchedEnum: null },
+			{
+				query: 'Secondary Clock Divider',
+				address: 0x11,
+				matchedField: 'AUX_DIV',
+				matchedEnum: null
+			},
+			{
+				query: 'FMT_1920X1080P',
+				address: 0x10,
+				matchedField: 'VIDEO_FMT',
+				matchedEnum: 'FMT_1920X1080P'
+			},
+			{
+				query: 'FPS_59_94',
+				address: 0x10,
+				matchedField: 'FRAME_RATE',
+				matchedEnum: 'FPS_59_94'
+			},
+			{
+				query: 'LOOPBACK_CALIBRATION',
+				address: 0x11,
+				matchedField: 'DIAG_MODE',
+				matchedEnum: 'EXTENDED_DIAGNOSTIC_LOOPBACK_CALIBRATION_MODE'
+			},
+			{
+				query: 'Ultra HD 4K',
+				address: 0x10,
+				matchedField: 'VIDEO_FMT',
+				matchedEnum: 'FMT_3840X2160P'
+			}
+		];
+
+		for (const testCase of cases) {
+			const hit = catalog.search(testCase.query)[0];
+			expect(hit, `query "${testCase.query}"`).toBeDefined();
+			expect(hit.address, `query "${testCase.query}"`).toBe(testCase.address);
+			if (testCase.matchedField !== undefined) {
+				expect(hit.matchedField, `query "${testCase.query}"`).toBe(testCase.matchedField);
+			}
+			if (testCase.matchedEnum !== undefined) {
+				expect(hit.matchedEnum, `query "${testCase.query}"`).toBe(testCase.matchedEnum);
+			}
+		}
 	});
 });
 
 describe('decodeRegister', () => {
-	it('renders field definitions and MSB-first bit owners even before any snapshot arrives', () => {
+	it('renders field definitions, access masks, maxEnumLabel, and MSB-first bit owners before any snapshot', () => {
 		const catalog = buildFixtureCatalog();
 		const decoded = decodeRegister(catalog, 0x2a, null, null);
 
@@ -146,12 +329,15 @@ describe('decodeRegister', () => {
 			address: 0x2a,
 			hexAddress: '0x2A',
 			byte: null,
-			previousByte: null,
+			baselineByte: null,
 			hex: null,
 			dec: null,
 			bin: null,
 			bits: null,
-			changedBits: 0
+			diffBitMask: 0,
+			readOnly: false,
+			readOnlyBitMask: 0,
+			writeOnlyBitMask: 0
 		});
 		expect(decoded.bitOwners).toEqual([
 			{ bit: 7, fieldIndex: 0, fieldName: 'LOCK' },
@@ -163,34 +349,49 @@ describe('decodeRegister', () => {
 			{ bit: 1, fieldIndex: -1, fieldName: null },
 			{ bit: 0, fieldIndex: 2, fieldName: 'ENABLE' }
 		]);
-		expect(decoded.fields.map((f) => [f.field.name, f.value, f.enumName, f.changed])).toEqual([
-			['LOCK', null, null, false],
-			['MODE', null, null, false],
-			['ENABLE', null, null, false]
+		expect(
+			decoded.fields.map((f) => [f.field.name, f.value, f.enumName, f.maxEnumLabel, f.changed])
+		).toEqual([
+			['LOCK', null, null, null, false],
+			['MODE', null, null, 'ACTIVE', false],
+			['ENABLE', null, null, null, false]
 		]);
 	});
 
-	it('decodes hex/dec/bin/bits, clips byte, resolves enums, and flags XOR field changes', () => {
+	it('decodes baseline diffs independently per field so multi-field transitions preserve earlier diffs', () => {
 		const catalog = buildFixtureCatalog();
-		const decoded = decodeRegister(catalog, 0x2a, 0x100 | 0b1000_1001, 0b1000_0100);
+		const baselineByte = 0b1000_0100; // LOCK=1, MODE=ACTIVE(1), ENABLE=0
 
-		expect(decoded.byte).toBe(0x89);
-		expect(decoded.hex).toBe('0x89');
-		expect(decoded.dec).toBe(0x89);
-		expect(decoded.bin).toBe('10001001');
-		expect(decoded.bits).toEqual([true, false, false, false, true, false, false, true]);
-		expect(decoded.changedBits).toBe(0x0d);
-		expect(decoded.fields).toMatchObject([
+		// Step 1: MODE changes ACTIVE -> BYPASS
+		const step1 = decodeRegister(catalog, 0x2a, 0b1000_1000, baselineByte);
+		expect(step1.diffBitMask).toBe(0x0c);
+		expect(
+			step1.fields.map((f) => [f.field.name, f.changed, f.baselineDisplayValue, f.displayValue])
+		).toEqual([
+			['LOCK', false, '1', '1'],
+			['MODE', true, 'ACTIVE', 'BYPASS'],
+			['ENABLE', false, '0', '0']
+		]);
+
+		// Step 2: ENABLE also changes 0 -> 1; MODE diff against baseline is STILL preserved
+		const step2 = decodeRegister(catalog, 0x2a, 0x100 | 0b1000_1001, baselineByte);
+		expect(step2.byte).toBe(0x89);
+		expect(step2.hex).toBe('0x89');
+		expect(step2.dec).toBe(0x89);
+		expect(step2.bin).toBe('10001001');
+		expect(step2.bits).toEqual([true, false, false, false, true, false, false, true]);
+		expect(step2.diffBitMask).toBe(0x0d);
+		expect(step2.fields).toMatchObject([
 			{
 				field: { name: 'LOCK' },
 				value: 1,
 				hexValue: '1',
 				enumName: null,
 				displayValue: '1',
-				previousValue: 1,
-				previousHexValue: '1',
-				previousEnumName: null,
-				previousDisplayValue: '1',
+				baselineValue: 1,
+				baselineHexValue: '1',
+				baselineEnumName: null,
+				baselineDisplayValue: '1',
 				changed: false
 			},
 			{
@@ -199,10 +400,10 @@ describe('decodeRegister', () => {
 				hexValue: '0x2',
 				enumName: 'BYPASS',
 				displayValue: 'BYPASS',
-				previousValue: 1,
-				previousHexValue: '0x1',
-				previousEnumName: 'ACTIVE',
-				previousDisplayValue: 'ACTIVE',
+				baselineValue: 1,
+				baselineHexValue: '0x1',
+				baselineEnumName: 'ACTIVE',
+				baselineDisplayValue: 'ACTIVE',
 				changed: true
 			},
 			{
@@ -211,10 +412,10 @@ describe('decodeRegister', () => {
 				hexValue: '1',
 				enumName: null,
 				displayValue: '1',
-				previousValue: 0,
-				previousHexValue: '0',
-				previousEnumName: null,
-				previousDisplayValue: '0',
+				baselineValue: 0,
+				baselineHexValue: '0',
+				baselineEnumName: null,
+				baselineDisplayValue: '0',
 				changed: true
 			}
 		]);
@@ -224,10 +425,10 @@ describe('decodeRegister', () => {
 			value: 1,
 			enumName: 'ACTIVE',
 			displayValue: 'ACTIVE',
-			previousValue: 3,
-			previousHexValue: '0x3',
-			previousEnumName: null,
-			previousDisplayValue: '0x3',
+			baselineValue: 3,
+			baselineHexValue: '0x3',
+			baselineEnumName: null,
+			baselineDisplayValue: '0x3',
 			changed: true
 		});
 
@@ -237,34 +438,77 @@ describe('decodeRegister', () => {
 			value: 0x1a,
 			hexValue: '0x1A',
 			displayValue: '0x1A',
-			previousValue: 0x05,
-			previousHexValue: '0x05',
-			previousDisplayValue: '0x05',
+			baselineValue: 0x05,
+			baselineHexValue: '0x05',
+			baselineDisplayValue: '0x05',
 			changed: true
 		});
 
-		const firstSnapshot = decodeRegister(catalog, 0x2a, 0b1000_0100, null);
-		expect(firstSnapshot.fields[1]).toMatchObject({
+		const noBaseline = decodeRegister(catalog, 0x2a, 0b1000_0100, null);
+		expect(noBaseline.fields[1]).toMatchObject({
 			value: 1,
 			displayValue: 'ACTIVE',
-			previousValue: null,
-			previousHexValue: null,
-			previousEnumName: null,
-			previousDisplayValue: null,
+			baselineValue: null,
+			baselineHexValue: null,
+			baselineEnumName: null,
+			baselineDisplayValue: null,
 			changed: false
 		});
 
 		const noCurrentByte = decodeRegister(catalog, 0x2a, null, 0b1000_0100);
 		expect(noCurrentByte.fields.every((field) => field.displayValue === null)).toBe(true);
-		expect(noCurrentByte.fields.every((field) => field.previousDisplayValue === null)).toBe(true);
+		expect(noCurrentByte.fields.every((field) => field.baselineDisplayValue === null)).toBe(true);
 		expect(noCurrentByte.fields.every((field) => !field.changed)).toBe(true);
 
 		const unmapped = decodeRegister(catalog, 0x01, 0x05, null);
 		expect(unmapped.register).toBeNull();
 		expect(unmapped.fields).toEqual([]);
 		expect(unmapped.hex).toBe('0x05');
-		expect(unmapped.changedBits).toBe(0);
+		expect(unmapped.diffBitMask).toBe(0);
+		expect(unmapped.readOnly).toBe(false);
 		expect(unmapped.bitOwners.every((owner) => owner.fieldIndex === -1)).toBe(true);
+	});
+
+	it('computes readOnly, readOnlyBitMask, writeOnlyBitMask, maxEnumLabel, and write edit masks', () => {
+		const catalog = buildFixtureCatalog(RECALL_RDL);
+
+		const sysStatus = decodeRegister(catalog, 0x20, 0x05, 0x05);
+		expect(sysStatus.readOnly).toBe(true);
+		expect(sysStatus.readOnlyBitMask).toBe(0xff);
+		expect(sysStatus.writeOnlyBitMask).toBe(0x00);
+		expect(sysStatus.fields.every((field) => field.readOnly && !field.writeOnly)).toBe(true);
+
+		const mixed = decodeRegister(catalog, 0x30, 0x21, 0x21);
+		expect(mixed.readOnly).toBe(false);
+		expect(mixed.readOnlyBitMask).toBe(0b0110_0000);
+		expect(mixed.writeOnlyBitMask).toBe(0b1000_0000);
+		expect(mixed.fields.map((f) => [f.field.name, f.readOnly, f.writeOnly])).toEqual([
+			['STROBE', false, true],
+			['BUSY', true, false],
+			['LEVEL', false, false]
+		]);
+
+		// Register sw=r with a rw field override on bit 0: bits 7:1 remain RO, register is writable
+		const roOverride = decodeRegister(catalog, 0x31, 0x00, 0x00);
+		expect(roOverride.readOnly).toBe(false);
+		expect(roOverride.readOnlyBitMask).toBe(0xfe);
+		expect(roOverride.fields.map((f) => [f.field.name, f.readOnly])).toEqual([
+			['LATCHED', true],
+			['CLEAR_ERR', false]
+		]);
+
+		const longEnum = decodeRegister(catalog, 0x11, 0x31, 0x31);
+		expect(longEnum.fields.find((f) => f.field.name === 'DIAG_MODE')?.maxEnumLabel).toBe(
+			'EXTENDED_DIAGNOSTIC_LOOPBACK_CALIBRATION_MODE'
+		);
+		expect(longEnum.fields.find((f) => f.field.name === 'AUX_DIV')?.maxEnumLabel).toBeNull();
+
+		// Write edit mask excludes write-only strobe bits and unedited bits
+		expect(computeWriteEditMask(0x83, 0x01, mixed.writeOnlyBitMask)).toBe(0x02);
+		// Writing only a write-only bit yields editMask 0 (never falsely mismatches on readback 0)
+		expect(computeWriteEditMask(0x80, 0x00, mixed.writeOnlyBitMask)).toBe(0x00);
+		// Writing before first snapshot checks all non-write-only bits
+		expect(computeWriteEditMask(0x85, null, mixed.writeOnlyBitMask)).toBe(0x7f);
 	});
 });
 

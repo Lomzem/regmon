@@ -2,16 +2,25 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+	HEADER_CLIENT_ID,
 	HEADER_SNAPSHOT_CAPTURED_AT,
 	HEADER_SNAPSHOT_SEQ,
 	encodeSnapshotBase64,
 	encodeSseEvent,
 	type StreamEvent
 } from '$lib/contracts/device-api';
+import { EVENT_MAX_GLOBAL, EVENT_MAX_PER_ADDRESS, EventStore } from './events.svelte';
 import { FrameStore } from './frame.svelte';
 import { LOG_MAX_LINES, LogStore } from './log.svelte';
-import { ServerClientError, fetchDeviceSnapshot, openDeviceStream } from './server-client';
+import {
+	ServerClientError,
+	fetchDeviceSnapshot,
+	fetchServerHealth,
+	openDeviceStream,
+	writeNetworkRegister
+} from './server-client';
 import { createDeviceSession, formatTargetSearch, type DeviceSession } from './session.svelte';
+import { formatTimestampMs } from './time';
 
 interface StreamConnection {
 	readonly url: URL;
@@ -20,27 +29,73 @@ interface StreamConnection {
 	close(): void;
 }
 
+interface RecordedWriteRequest {
+	readonly body: string;
+	readonly clientId: string | null;
+	readonly contentType: string | null;
+}
+
 interface MockApiServer {
 	readonly baseUrl: string;
 	readonly snapshotRequests: Array<{ readonly url: URL; readonly ifNoneMatch: string | null }>;
 	readonly streamRequests: URL[];
+	readonly writeRequests: RecordedWriteRequest[];
 	readonly streams: StreamConnection[];
 	close(): Promise<void>;
 }
 
 interface MockApiHandlers {
+	onHealth?: (req: IncomingMessage, res: ServerResponse) => void;
 	onSnapshot?: (req: IncomingMessage, url: URL, res: ServerResponse) => void;
 	onStream?: (conn: StreamConnection, res: ServerResponse) => void;
+	onWrite?: (request: RecordedWriteRequest, res: ServerResponse) => void;
+}
+
+function readRequestBody(req: IncomingMessage): Promise<string> {
+	return new Promise((resolve) => {
+		const chunks: Buffer[] = [];
+		req.on('data', (chunk: Buffer) => chunks.push(chunk));
+		req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+	});
 }
 
 async function startMockApiServer(handlers: MockApiHandlers = {}): Promise<MockApiServer> {
 	const snapshotRequests: Array<{ readonly url: URL; readonly ifNoneMatch: string | null }> = [];
 	const streamRequests: URL[] = [];
+	const writeRequests: RecordedWriteRequest[] = [];
 	const streams: StreamConnection[] = [];
 	const openResponses = new Set<ServerResponse>();
 
 	const server: Server = createServer((req, res) => {
 		const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+		if (url.pathname === '/api/health') {
+			if (handlers.onHealth) {
+				handlers.onHealth(req, res);
+				return;
+			}
+			res.writeHead(200, { 'Content-Type': 'application/json' });
+			res.end(JSON.stringify({ ok: true, writable: true }));
+			return;
+		}
+		if (url.pathname === '/api/write') {
+			void readRequestBody(req).then((body) => {
+				const clientHeader = req.headers[HEADER_CLIENT_ID];
+				const contentTypeHeader = req.headers['content-type'];
+				const recorded: RecordedWriteRequest = {
+					body,
+					clientId: typeof clientHeader === 'string' ? clientHeader : null,
+					contentType: typeof contentTypeHeader === 'string' ? contentTypeHeader : null
+				};
+				writeRequests.push(recorded);
+				if (handlers.onWrite) {
+					handlers.onWrite(recorded, res);
+					return;
+				}
+				res.writeHead(404);
+				res.end();
+			});
+			return;
+		}
 		if (url.pathname === '/api/snapshot') {
 			const header = req.headers['if-none-match'];
 			snapshotRequests.push({
@@ -95,6 +150,7 @@ async function startMockApiServer(handlers: MockApiHandlers = {}): Promise<MockA
 		baseUrl: `http://127.0.0.1:${address.port}`,
 		snapshotRequests,
 		streamRequests,
+		writeRequests,
 		streams,
 		close: async () => {
 			for (const res of openResponses) {
@@ -147,63 +203,166 @@ afterEach(async () => {
 	vi.unstubAllGlobals();
 });
 
-describe('FrameStore sparse updates', () => {
-	it('tracks initial commit, sparse diffs across commits, and reset', () => {
+describe('FrameStore unified baseline model', () => {
+	it('auto-captures baseline on first commit, tracks persistent diffs, touched state, single-byte patches, and resetBaseline', () => {
 		const frame = new FrameStore();
 		expect(frame.hasData).toBe(false);
 		expect(frame.read(0)).toBeNull();
-		expect(frame.isChanged(0)).toBe(false);
+		expect(frame.readBaseline(0)).toBeNull();
+		expect(frame.hasDiff(0)).toBe(false);
+		expect(frame.isTouched(0)).toBe(false);
+		expect(frame.commitSingleByte(0, 0xaa, 50)).toBeNull();
 
 		const first = makeSnapshot(0);
-		frame.commit(first, 100);
+		expect(frame.commit(first, 100)).toEqual([]);
 		expect(frame.hasData).toBe(true);
 		expect(frame.revision).toBe(1);
 		expect(frame.capturedAt).toBe(100);
-		expect(frame.changedCount).toBe(0);
+		expect(frame.baselineAt).toBe(100);
+		expect(frame.diffCount).toBe(0);
 		expect(frame.read(4)).toBe(4);
-		expect(frame.readPrevious(4)).toBeNull();
-		expect(frame.isChanged(4)).toBe(false);
+		expect(frame.readBaseline(4)).toBe(4);
+		expect(frame.hasDiff(4)).toBe(false);
+		expect(frame.isTouched(4)).toBe(false);
 
 		const second = first.slice();
 		second[4] = 0xab;
-		frame.commit(second, 200);
+		expect(frame.commit(second, 200)).toEqual([{ address: 4, from: 4, to: 0xab }]);
 		expect(frame.revision).toBe(2);
-		expect(frame.changedCount).toBe(1);
+		expect(frame.diffCount).toBe(1);
 		expect(frame.read(4)).toBe(0xab);
-		expect(frame.readPrevious(4)).toBe(4);
-		expect(frame.isChanged(4)).toBe(true);
-		expect(frame.readPrevious(0)).toBeNull();
-		expect(frame.isChanged(0)).toBe(false);
+		expect(frame.readBaseline(4)).toBe(4);
+		expect(frame.readChangedAt(4)).toBe(200);
+		expect(frame.readChanges(4)).toBe(1);
+		expect(frame.readFlashRev(4)).toBe(1);
+		expect(frame.hasDiff(4)).toBe(true);
+		expect(frame.isTouched(4)).toBe(false);
 
+		// Identical snapshot returns no transitions and preserves baseline, diffCount, and changedAt
+		expect(frame.commit(second.slice(), 250)).toEqual([]);
+		expect(frame.diffCount).toBe(1);
+		expect(frame.hasDiff(4)).toBe(true);
+		expect(frame.readChangedAt(4)).toBe(200);
+		expect(frame.readChanges(4)).toBe(1);
+
+		// Second register changes; register 4 stays diffing against baseline
 		const third = second.slice();
 		third[9] = 0xcd;
-		frame.commit(third, 300);
-		expect(frame.changedCount).toBe(1);
-		expect(frame.isChanged(4)).toBe(false);
-		expect(frame.readPrevious(4)).toBe(4);
-		expect(frame.isChanged(9)).toBe(true);
-		expect(frame.readPrevious(9)).toBe(9);
-		expect(frame.readPrevious(0)).toBeNull();
+		expect(frame.commit(third, 300)).toEqual([{ address: 9, from: 9, to: 0xcd }]);
+		expect(frame.diffCount).toBe(2);
+		expect(frame.hasDiff(4)).toBe(true);
+		expect(frame.hasDiff(9)).toBe(true);
 
-		frame.commit(third.slice(), 400);
-		expect(frame.changedCount).toBe(0);
-		expect(frame.isChanged(9)).toBe(false);
+		// Register 4 reverts back to baseline: no longer diffing, now marked touched!
+		expect(frame.commitSingleByte(4, 4, 350)).toEqual({ address: 4, from: 0xab, to: 4 });
+		expect(frame.diffCount).toBe(1);
+		expect(frame.hasDiff(4)).toBe(false);
+		expect(frame.isTouched(4)).toBe(true);
+		expect(frame.readChanges(4)).toBe(2);
+		expect(frame.readFlashRev(4)).toBe(2);
+		expect(frame.readChangedAt(4)).toBe(350);
+
+		// Reset baseline snapshots current values into baseline and clears diffs/changes/flashRev
+		frame.resetBaseline();
+		expect(frame.diffCount).toBe(0);
+		expect(frame.baselineAt).toBe(350);
+		expect(frame.readBaseline(9)).toBe(0xcd);
+		expect(frame.hasDiff(9)).toBe(false);
+		expect(frame.isTouched(4)).toBe(false);
+		expect(frame.readChanges(4)).toBe(0);
+		expect(frame.readChangedAt(4)).toBe(0);
+		expect(frame.readFlashRev(4)).toBe(0);
+		expect(frame.readFlashRev(9)).toBe(0);
+
+		// Bulk commit (> 64 registers) tracks diffs and transitions without firing 256 flash animations
+		const bulk = makeSnapshot(0x70);
+		const bulkTransitions = frame.commit(bulk, 400);
+		expect(bulkTransitions.length).toBeGreaterThan(200);
+		expect(frame.diffCount).toBe(bulkTransitions.length);
+		expect(frame.readFlashRev(0)).toBe(0);
+		expect(frame.readFlashRev(255)).toBe(0);
 
 		frame.reset();
 		expect(frame.hasData).toBe(false);
 		expect(frame.revision).toBe(0);
+		expect(frame.baselineAt).toBe(0);
 		expect(frame.capturedAt).toBeNull();
-		expect(frame.read(4)).toBeNull();
-		expect(frame.readPrevious(4)).toBeNull();
-		expect(frame.isChanged(4)).toBe(false);
+		expect(frame.read(9)).toBeNull();
+		expect(frame.readBaseline(9)).toBeNull();
+		expect(frame.hasDiff(9)).toBe(false);
 	});
 });
 
-describe('LogStore ring buffer and lazy visibility', () => {
-	it('suppresses reactive updates while hidden, syncs on visible, and bounds line count', async () => {
+describe('EventStore dual-index consistency', () => {
+	it('maintains global and per-address rings across eviction, formats text, and clears both atomically', () => {
+		const events = new EventStore();
+		const t0 = 1_700_000_000_000;
+
+		// Record one quiet event on address 0x05
+		events.record({ at: t0, address: 0x05, from: 0x01, to: 0x02, cause: 'poll' });
+
+		// Flood global ring past EVENT_MAX_GLOBAL on address 0x10
+		for (let index = 0; index < EVENT_MAX_GLOBAL + 20; index += 1) {
+			events.record({
+				at: t0 + index + 1,
+				address: 0x10,
+				from: index & 0xff,
+				to: (index + 1) & 0xff,
+				cause: 'poll'
+			});
+		}
+
+		expect(events.globalCount).toBe(EVENT_MAX_GLOBAL);
+		// Global ring evicted the early 0x05 entry
+		expect(events.readGlobal(0)?.address).toBe(0x10);
+		expect(events.readGlobal(0)?.seq).toBe(22);
+
+		// Per-address ring for 0x05 still retains its entry!
+		expect(events.readHistory(0x05)).toHaveLength(1);
+		expect(events.readHistory(0x05)[0]).toMatchObject({ address: 0x05, from: 0x01, to: 0x02 });
+
+		// Per-address ring for 0x10 retains the newest 16 entries in newest-first order
+		const history10 = events.readHistory(0x10);
+		expect(history10).toHaveLength(EVENT_MAX_PER_ADDRESS);
+		expect(history10[0]?.seq).toBe(EVENT_MAX_GLOBAL + 21);
+		expect(history10[EVENT_MAX_PER_ADDRESS - 1]?.seq).toBe(
+			EVENT_MAX_GLOBAL + 21 - (EVENT_MAX_PER_ADDRESS - 1)
+		);
+
+		const formatted = events.formatAllText((addr) => (addr === 0x10 ? 'CTRL' : null));
+		const lines = formatted.split('\n');
+		expect(lines).toHaveLength(EVENT_MAX_GLOBAL);
+		expect(lines[0]).toContain(`${formatTimestampMs(t0 + 21)}  0x10 CTRL  `);
+
+		const revBeforeClear = events.addressRev[0x05];
+		events.clear();
+		expect(events.globalCount).toBe(0);
+		expect(events.readGlobal(0)).toBeUndefined();
+		expect(events.readHistory(0x05)).toEqual([]);
+		expect(events.readHistory(0x10)).toEqual([]);
+		expect(events.addressRev[0x05]).toBeGreaterThan(revBeforeClear);
+		expect(events.formatAllText()).toBe('');
+
+		// recordBatch increments revision once for an entire frame transition batch
+		const revBeforeBatch = events.revision;
+		const batchEntries = events.recordBatch([
+			{ at: t0 + 1, address: 0x01, from: 0x00, to: 0x11, cause: 'poll' },
+			{ at: t0 + 1, address: 0x02, from: 0x00, to: 0x22, cause: 'poll' },
+			{ at: t0 + 1, address: 0x03, from: 0x00, to: 0x33, cause: 'poll' }
+		]);
+		expect(batchEntries).toHaveLength(3);
+		expect(events.revision).toBe(revBeforeBatch + 1);
+		expect(events.globalCount).toBe(3);
+		expect(events.readHistory(0x02)[0]).toMatchObject({ address: 0x02, to: 0x22 });
+	});
+});
+
+describe('LogStore timestamped ring buffer and lazy visibility', () => {
+	it('suppresses reactive updates while hidden, captures partial-chunk timestamp on first byte, and formats timestamped text', async () => {
 		const log = new LogStore();
+		const baseAt = 1_700_000_000_000;
 		for (let index = 0; index < LOG_MAX_LINES + 25; index += 1) {
-			log.append(`line-${index}\n`);
+			log.append(`line-${index}\n`, baseAt + index, 'rx');
 		}
 
 		expect(log.version).toBe(0);
@@ -212,26 +371,34 @@ describe('LogStore ring buffer and lazy visibility', () => {
 		log.setVisible(true);
 		expect(log.version).toBe(1);
 		expect(log.lineCount).toBe(LOG_MAX_LINES);
-		expect(log.sliceLines(0, 2)).toEqual(['line-25', 'line-26']);
-		expect(log.sliceLines(LOG_MAX_LINES - 1, 1)).toEqual([`line-${LOG_MAX_LINES + 24}`]);
+		expect(log.lineAt(0)).toEqual({ at: baseAt + 25, kind: 'rx', text: 'line-25' });
+		expect(log.sliceLines(0, 2).map((entry) => entry.text)).toEqual(['line-25', 'line-26']);
+		expect(log.lineAt(LOG_MAX_LINES - 1)?.text).toBe(`line-${LOG_MAX_LINES + 24}`);
 
-		log.append('burst-1\n');
-		log.append('burst-2\n');
-		log.append('burst-3\n');
+		// Partial chunk captures timestamp of first byte
+		log.append('part-1', baseAt + 5000, 'rx');
+		log.append('-part-2\n', baseAt + 9999, 'rx');
+		log.appendLine('fpgarw 0x10 0x01 -> 0x01', baseAt + 10_000, 'tx');
 		await Promise.resolve();
 
 		expect(log.version).toBe(2);
-		expect(log.sliceLines(LOG_MAX_LINES - 3, 3)).toEqual(['burst-1', 'burst-2', 'burst-3']);
-		expect(log.text()).toContain('burst-3');
+		const tail = log.sliceLines(LOG_MAX_LINES - 2, 2);
+		expect(tail).toEqual([
+			{ at: baseAt + 5000, kind: 'rx', text: 'part-1-part-2' },
+			{ at: baseAt + 10_000, kind: 'tx', text: 'fpgarw 0x10 0x01 -> 0x01' }
+		]);
+		expect(log.text()).toContain(`${formatTimestampMs(baseAt + 5000)}  part-1-part-2`);
+		expect(log.text()).toContain(`${formatTimestampMs(baseAt + 10_000)}  fpgarw 0x10 0x01 -> 0x01`);
 
 		log.clear();
 		expect(log.lineCount).toBe(0);
+		expect(log.lineAt(0)).toBeUndefined();
 		expect(log.text()).toBe('');
 		log.dispose();
 	});
 });
 
-describe('server-client HTTP and SSE transport', () => {
+describe('server-client HTTP, health, write, and SSE transport', () => {
 	it('fetches binary snapshots, handles 304 Not Modified, and decodes JSON errors', async () => {
 		const sample = makeSnapshot(7);
 		let mode: 'ok' | 'not-modified' | 'error' = 'ok';
@@ -293,6 +460,67 @@ describe('server-client HTTP and SSE transport', () => {
 		expect(err).toMatchObject({ code: 'incomplete', detail: '5/16', raw: '00: 01\n' });
 	});
 
+	it('fetches server health and sends POST /api/write with x-regmon-client header', async () => {
+		let writeMode: 'ok' | 'readonly' = 'ok';
+		const server = await startMockApiServer({
+			onHealth: (_req, res) => {
+				res.writeHead(200, { 'Content-Type': 'application/json' });
+				res.end(JSON.stringify({ ok: true, writable: false }));
+			},
+			onWrite: (request, res) => {
+				if (writeMode === 'readonly') {
+					res.writeHead(403, { 'Content-Type': 'application/json' });
+					res.end(JSON.stringify({ code: 'read-only' }));
+					return;
+				}
+				const payload = JSON.parse(request.body) as { address: number; value: number };
+				res.writeHead(200, { 'Content-Type': 'application/json' });
+				res.end(
+					JSON.stringify({
+						address: payload.address,
+						requested: payload.value,
+						reported: payload.value,
+						seq: 7,
+						at: 5000,
+						raw: 'Register 0x10 = 0xAB\n'
+					})
+				);
+			}
+		});
+		activeServers.push(server);
+		installRelativeApiFetch(server.baseUrl);
+
+		expect(await fetchServerHealth()).toEqual({ ok: true, writable: false });
+
+		const target = { host: '10.0.0.5', port: 5253, slot: 2 };
+		const written = await writeNetworkRegister(target, 0x10, 0xab, 'client-abc');
+		expect(written).toEqual({
+			address: 0x10,
+			requested: 0xab,
+			reported: 0xab,
+			seq: 7,
+			at: 5000,
+			raw: 'Register 0x10 = 0xAB\n'
+		});
+		expect(server.writeRequests[0]?.clientId).toBe('client-abc');
+		expect(server.writeRequests[0]?.contentType).toBe('application/json');
+		expect(JSON.parse(server.writeRequests[0]?.body ?? '{}')).toEqual({
+			host: '10.0.0.5',
+			port: 5253,
+			slot: 2,
+			address: 0x10,
+			value: 0xab
+		});
+
+		writeMode = 'readonly';
+		const writeErr = await writeNetworkRegister(target, 0x10, 0xab, 'client-abc').then(
+			() => null,
+			(cause: unknown) => cause
+		);
+		expect(writeErr).toBeInstanceOf(ServerClientError);
+		expect(writeErr).toMatchObject({ code: 'read-only' });
+	});
+
 	it('parses chunked SSE streams with comments and CRLF, resolves on abort, and rejects on EOF', async () => {
 		const sample = makeSnapshot(9);
 		const data = encodeSnapshotBase64(sample);
@@ -347,9 +575,12 @@ describe('server-client HTTP and SSE transport', () => {
 	});
 });
 
-describe('DeviceSession network HTTP/SSE lifecycle', () => {
-	it('streams snapshots, handles ticks without redundant commits, and appends raw logs on error', async () => {
-		const snap = makeSnapshot(4);
+describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and register writes', () => {
+	it('streams snapshots, handles ticks without redundant commits, records poll transitions, and appends raw logs on error', async () => {
+		const snap1 = makeSnapshot(4);
+		const snap2 = snap1.slice();
+		snap2[0x10] = 0xfe;
+
 		const server = await startMockApiServer({
 			onStream: (_conn, res) => {
 				res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
@@ -380,16 +611,38 @@ describe('DeviceSession network HTTP/SSE lifecycle', () => {
 			type: 'snapshot',
 			seq: 1,
 			capturedAt: 1000,
-			data: encodeSnapshotBase64(snap)
+			data: encodeSnapshotBase64(snap1)
 		});
 		await waitFor(() => session.status.kind === 'connected');
 		expect(session.frame.read(0)).toBe(4);
 		expect(session.frame.revision).toBe(1);
+		expect(session.events.globalCount).toBe(0);
 
 		server.streams[0]?.sendEvent({ type: 'tick', seq: 2, capturedAt: 1250 });
 		await waitFor(() => session.frame.capturedAt === 1250);
 		expect(session.frame.revision).toBe(1);
 		expect(session.status).toEqual({ kind: 'connected' });
+
+		server.streams[0]?.sendEvent({
+			type: 'snapshot',
+			seq: 3,
+			capturedAt: 1500,
+			data: encodeSnapshotBase64(snap2)
+		});
+		await waitFor(() => session.frame.read(0x10) === 0xfe);
+		expect(session.events.globalCount).toBe(1);
+		expect(session.events.readHistory(0x10)[0]).toMatchObject({
+			at: 1500,
+			address: 0x10,
+			from: snap1[0x10],
+			to: 0xfe,
+			cause: 'poll'
+		});
+
+		// resetBaseline clears frame diffs while keeping event history
+		session.resetBaseline();
+		expect(session.frame.diffCount).toBe(0);
+		expect(session.events.globalCount).toBe(1);
 
 		server.streams[0]?.sendEvent({
 			type: 'error',
@@ -402,30 +655,35 @@ describe('DeviceSession network HTTP/SSE lifecycle', () => {
 			kind: 'error',
 			error: { code: 'incomplete', detail: '5/16' }
 		});
-		expect(session.log.text()).toBe('00: 04 05');
+		expect(session.log.lineAt(0)).toMatchObject({ kind: 'err', text: '00: 04 05' });
 	});
 
-	it('pauses by aborting SSE, refreshes via fresh HTTP snapshot while paused, and resumes cleanly', async () => {
-		const firstSnap = makeSnapshot(1);
-		const freshSnap = makeSnapshot(0x40);
+	it('executes one-shot network refresh while idle or error without opening SSE and resets on target change', async () => {
+		const snapA1 = makeSnapshot(0x10);
+		const snapA2 = snapA1.slice();
+		snapA2[0x02] = 0x99;
+		const snapB = makeSnapshot(0x50);
+		let failNext = false;
+		let callCount = 0;
+
 		const server = await startMockApiServer({
-			onStream: (conn, res) => {
-				res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
-				conn.sendEvent({
-					type: 'snapshot',
-					seq: 1,
-					capturedAt: 1000,
-					data: encodeSnapshotBase64(firstSnap)
-				});
-			},
-			onSnapshot: (_req, _url, res) => {
+			onSnapshot: (_req, url, res) => {
+				callCount += 1;
+				if (failNext) {
+					failNext = false;
+					res.writeHead(502, { 'Content-Type': 'application/json' });
+					res.end(JSON.stringify({ code: 'unreachable' }));
+					return;
+				}
+				const slot = url.searchParams.get('slot');
+				const bytes = slot === '5' ? snapB : callCount === 1 ? snapA1 : snapA2;
 				res.writeHead(200, {
 					'Content-Type': 'application/octet-stream',
-					ETag: '"r2"',
-					[HEADER_SNAPSHOT_SEQ]: '2',
-					[HEADER_SNAPSHOT_CAPTURED_AT]: '2000'
+					ETag: `"e-${callCount}"`,
+					[HEADER_SNAPSHOT_SEQ]: String(callCount),
+					[HEADER_SNAPSHOT_CAPTURED_AT]: String(1000 * callCount)
 				});
-				res.end(Buffer.from(freshSnap));
+				res.end(Buffer.from(bytes));
 			}
 		});
 		activeServers.push(server);
@@ -438,25 +696,351 @@ describe('DeviceSession network HTTP/SSE lifecycle', () => {
 		});
 		session.initBrowser();
 		activeSessions.push(session);
+		expect(session.status).toEqual({ kind: 'idle' });
+
+		// First one-shot refresh while idle
+		session.refresh();
+		await waitFor(() => session.frame.read(0) === 0x10 && !session.refreshing);
+		expect(server.streamRequests).toHaveLength(0);
+		expect(session.connected).toBe(false);
+		expect(session.status).toEqual({ kind: 'idle' });
+		expect(server.snapshotRequests[0]?.url.searchParams.get('fresh')).toBe('1');
+
+		// Error on one-shot refresh puts session in error, then next one-shot refresh recovers back to idle
+		failNext = true;
+		session.refresh();
+		await waitFor(() => session.status.kind === 'error' && !session.refreshing);
+		expect(session.status).toEqual({ kind: 'error', error: { code: 'unreachable' } });
+
+		session.refresh();
+		await waitFor(() => session.frame.read(0x02) === 0x99 && !session.refreshing);
+		expect(session.status).toEqual({ kind: 'idle' });
+		expect(session.connected).toBe(false);
+		expect(session.events.readHistory(0x02)[0]).toMatchObject({
+			address: 0x02,
+			from: snapA1[0x02],
+			to: 0x99,
+			cause: 'poll'
+		});
+
+		// Switching slot resets frame & events on next disconnected refresh
+		session.setSlot('5');
+		session.refresh();
+		await waitFor(() => session.frame.read(0) === 0x50 && !session.refreshing);
+		expect(session.events.globalCount).toBe(0);
+		expect(session.frame.diffCount).toBe(0);
+		expect(server.streamRequests).toHaveLength(0);
+	});
+
+	it('handles optimistic pending writes, ok/mismatch verdicts with editMask, error rollback, and SSE deduplication', async () => {
+		const initial = makeSnapshot(0x10);
+		let releaseWrite!: () => void;
+		let writeBehavior: 'ok' | 'volatile-ok' | 'mismatch' | 'error' | 'sse-first' = 'ok';
+
+		const server = await startMockApiServer({
+			onStream: (conn, res) => {
+				res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+				conn.sendEvent({
+					type: 'snapshot',
+					seq: 1,
+					capturedAt: 1000,
+					data: encodeSnapshotBase64(initial)
+				});
+			},
+			onWrite: (request, res) => {
+				const body = JSON.parse(request.body) as { address: number; value: number };
+				if (writeBehavior === 'ok') {
+					releaseWrite = () => {
+						res.writeHead(200, { 'Content-Type': 'application/json' });
+						res.end(
+							JSON.stringify({
+								address: body.address,
+								requested: body.value,
+								reported: body.value,
+								seq: 2,
+								at: 2000,
+								raw: `Register 0x${body.address.toString(16)} = 0x${body.value.toString(16)}\n`
+							})
+						);
+					};
+					return;
+				}
+				if (writeBehavior === 'volatile-ok') {
+					// Bit 0 (edited) matches requested; bit 7 (volatile, outside editMask) flipped by hardware
+					const reported = body.value ^ 0x80;
+					res.writeHead(200, { 'Content-Type': 'application/json' });
+					res.end(
+						JSON.stringify({
+							address: body.address,
+							requested: body.value,
+							reported,
+							seq: 3,
+							at: 3000,
+							raw: 'ok\n'
+						})
+					);
+					return;
+				}
+				if (writeBehavior === 'mismatch') {
+					// Edited bit 0 failed to stick (hardware reports 0 instead of 1)
+					const reported = body.value ^ 0x01;
+					res.writeHead(200, { 'Content-Type': 'application/json' });
+					res.end(
+						JSON.stringify({
+							address: body.address,
+							requested: body.value,
+							reported,
+							seq: 4,
+							at: 4000,
+							raw: 'mismatch\n'
+						})
+					);
+					return;
+				}
+				if (writeBehavior === 'sse-first') {
+					releaseWrite = () => {
+						res.writeHead(200, { 'Content-Type': 'application/json' });
+						res.end(
+							JSON.stringify({
+								address: body.address,
+								requested: body.value,
+								reported: body.value,
+								seq: 5,
+								at: 5000,
+								raw: 'ok\n'
+							})
+						);
+					};
+					return;
+				}
+				res.writeHead(504, { 'Content-Type': 'application/json' });
+				res.end(JSON.stringify({ code: 'timeout' }));
+			}
+		});
+		activeServers.push(server);
+		installRelativeApiFetch(server.baseUrl);
+
+		const session = createDeviceSession({
+			initialHost: '10.0.0.20',
+			initialSlot: '1',
+			serial: null
+		});
+		session.initBrowser();
+		activeSessions.push(session);
 
 		session.connect();
 		await waitFor(() => session.status.kind === 'connected');
-		expect(session.frame.read(0)).toBe(1);
+		const origByte = session.frame.read(0x04)!;
 
-		session.setPaused(true);
-		expect(session.paused).toBe(true);
-		expect(session.status).toEqual({ kind: 'paused' });
-		expect(session.frame.read(0)).toBe(1);
+		// 1. Optimistic pending write + HTTP-first then accompanying SSE deduplication
+		const writePromise = session.writeRegister(0x04, 0xaa, 0xff);
+		expect(session.hasPendingWrite(0x04)).toBe(true);
+		expect(session.getPendingWrite(0x04)).toMatchObject({ value: 0xaa, editMask: 0xff });
 
-		session.refreshNow();
-		await waitFor(() => session.frame.read(0) === 0x40);
-		expect(server.snapshotRequests).toHaveLength(1);
-		expect(server.snapshotRequests[0]?.url.searchParams.get('fresh')).toBe('1');
-		expect(session.status).toEqual({ kind: 'paused' });
+		// Duplicate concurrent write to same address is rejected cleanly
+		const dupOutcome = await session.writeRegister(0x04, 0xbb, 0xff);
+		expect(dupOutcome).toMatchObject({ status: 'error', error: { code: 'busy' } });
 
-		session.setPaused(false);
-		await waitFor(() => server.streams.length === 2 && session.status.kind === 'connected');
-		expect(session.paused).toBe(false);
+		await waitFor(() => server.writeRequests.length === 1);
+		releaseWrite();
+		const outcome1 = await writePromise;
+		expect(outcome1).toEqual({
+			status: 'ok',
+			address: 0x04,
+			requested: 0xaa,
+			reported: 0xaa,
+			at: 2000
+		});
+		expect(session.hasPendingWrite(0x04)).toBe(false);
+		expect(session.frame.read(0x04)).toBe(0xaa);
+		expect(session.frame.readChanges(0x04)).toBe(1);
+		expect(session.events.readHistory(0x04)).toHaveLength(1);
+		expect(session.events.readHistory(0x04)[0]).toMatchObject({
+			address: 0x04,
+			from: origByte,
+			to: 0xaa,
+			requested: 0xaa,
+			cause: 'write',
+			at: 2000
+		});
+
+		// Accompanying forced SSE broadcast with our own clientId must NOT duplicate event or change count
+		const afterWrite1 = initial.slice();
+		afterWrite1[0x04] = 0xaa;
+		server.streams[0]?.sendEvent({
+			type: 'snapshot',
+			seq: 2,
+			capturedAt: 2000,
+			data: encodeSnapshotBase64(afterWrite1),
+			writes: [
+				{
+					address: 0x04,
+					requested: 0xaa,
+					reported: 0xaa,
+					at: 2000,
+					client: session.clientId
+				}
+			]
+		});
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		expect(session.events.readHistory(0x04)).toHaveLength(1);
+		expect(session.frame.readChanges(0x04)).toBe(1);
+
+		// 2. editMask ignores volatile bit 7 while validating edited bit 0 -> OK!
+		writeBehavior = 'volatile-ok';
+		const outcome2 = await session.writeRegister(0x05, 0x15, 0x01);
+		expect(outcome2).toEqual({
+			status: 'ok',
+			address: 0x05,
+			requested: 0x15,
+			reported: 0x95,
+			at: 3000
+		});
+		expect(session.frame.read(0x05)).toBe(0x95);
+		expect(session.events.readHistory(0x05)[0]).toMatchObject({
+			cause: 'write',
+			requested: 0x15,
+			to: 0x95
+		});
+
+		// 3. Edited bit fails to stick -> write-mismatch!
+		writeBehavior = 'mismatch';
+		const outcome3 = await session.writeRegister(0x06, 0x11, 0x01);
+		expect(outcome3).toEqual({
+			status: 'mismatch',
+			address: 0x06,
+			requested: 0x11,
+			reported: 0x10,
+			at: 4000
+		});
+		expect(session.getWriteOutcome(0x06)?.status).toBe('mismatch');
+		expect(session.events.readHistory(0x06)[0]).toMatchObject({
+			cause: 'write-mismatch',
+			requested: 0x11,
+			to: 0x10
+		});
+
+		// 4. SSE-before-HTTP race: SSE arrives first with our clientId, HTTP settles second -> still 1 write event with true `from`
+		writeBehavior = 'sse-first';
+		const prev07 = session.frame.read(0x07)!;
+		const sseFirstPromise = session.writeRegister(0x07, 0x77, 0xff);
+		await waitFor(() => server.writeRequests.length === 4);
+
+		const afterSseFirst = afterWrite1.slice();
+		afterSseFirst[0x05] = 0x95;
+		afterSseFirst[0x06] = 0x10;
+		afterSseFirst[0x07] = 0x77;
+		server.streams[0]?.sendEvent({
+			type: 'snapshot',
+			seq: 5,
+			capturedAt: 5000,
+			data: encodeSnapshotBase64(afterSseFirst),
+			writes: [
+				{
+					address: 0x07,
+					requested: 0x77,
+					reported: 0x77,
+					at: 5000,
+					client: session.clientId
+				}
+			]
+		});
+		await waitFor(() => session.frame.read(0x07) === 0x77);
+		expect(session.events.readHistory(0x07)).toHaveLength(0);
+
+		releaseWrite();
+		const outcome4 = await sseFirstPromise;
+		expect(outcome4.status).toBe('ok');
+		expect(session.events.readHistory(0x07)).toHaveLength(1);
+		expect(session.events.readHistory(0x07)[0]).toMatchObject({
+			cause: 'write',
+			from: prev07,
+			to: 0x77
+		});
+		expect(session.frame.readChanges(0x07)).toBe(1);
+
+		// 5. Coworker remote-write in SSE + unrelated hardware side effect in same snapshot
+		const afterCoworker = afterSseFirst.slice();
+		const prev08 = afterCoworker[0x08];
+		const prev09 = afterCoworker[0x09];
+		afterCoworker[0x08] = 0xc3;
+		afterCoworker[0x09] = 0xd4;
+		server.streams[0]?.sendEvent({
+			type: 'snapshot',
+			seq: 6,
+			capturedAt: 6000,
+			data: encodeSnapshotBase64(afterCoworker),
+			writes: [
+				{
+					address: 0x08,
+					requested: 0xc3,
+					reported: 0xc3,
+					at: 6000,
+					client: 'coworker-tab'
+				}
+			]
+		});
+		await waitFor(() => session.frame.read(0x08) === 0xc3);
+		expect(session.events.readHistory(0x08)).toHaveLength(1);
+		expect(session.events.readHistory(0x08)[0]).toMatchObject({
+			cause: 'remote-write',
+			from: prev08,
+			to: 0xc3,
+			requested: 0xc3,
+			at: 6000
+		});
+		expect(session.events.readHistory(0x09)[0]).toMatchObject({
+			cause: 'poll',
+			from: prev09,
+			to: 0xd4,
+			at: 6000
+		});
+		expect(session.log.text()).toContain('› fpgarw 0x08 0xC3 -> 0xC3');
+
+		// 6. Write error rolls back pending state, preserves byte, logs error & event
+		writeBehavior = 'error';
+		const beforeErr = session.frame.read(0x0a)!;
+		const errOutcome = await session.writeRegister(0x0a, 0xee, 0xff);
+		expect(errOutcome).toMatchObject({
+			status: 'error',
+			address: 0x0a,
+			requested: 0xee,
+			error: { code: 'timeout' }
+		});
+		expect(session.hasPendingWrite(0x0a)).toBe(false);
+		expect(session.frame.read(0x0a)).toBe(beforeErr);
+		expect(session.events.readHistory(0x0a)[0]).toMatchObject({
+			cause: 'write-error',
+			from: beforeErr,
+			to: -1,
+			requested: 0xee,
+			detail: 'Timeout'
+		});
+		expect(session.log.text()).toContain('! fpgarw 0x0A 0xEE: Timeout');
+	});
+
+	it('probes /api/health on initBrowser and blocks writes when server reports read-only', async () => {
+		const server = await startMockApiServer({
+			onHealth: (_req, res) => {
+				res.writeHead(200, { 'Content-Type': 'application/json' });
+				res.end(JSON.stringify({ ok: true, writable: false }));
+			}
+		});
+		activeServers.push(server);
+		installRelativeApiFetch(server.baseUrl);
+
+		const session = createDeviceSession({
+			initialHost: '10.0.0.21',
+			initialSlot: '1',
+			serial: null
+		});
+		session.initBrowser();
+		activeSessions.push(session);
+
+		await waitFor(() => session.serverWritable === false);
+		const outcome = await session.writeRegister(0x10, 0x01, 0xff);
+		expect(outcome).toMatchObject({ status: 'error', error: { code: 'read-only' } });
+		expect(server.writeRequests).toHaveLength(0);
 	});
 
 	it('restarts SSE on interval and rawLogEnabled changes without clearing frame or flickering idle', async () => {
@@ -499,7 +1083,8 @@ describe('DeviceSession network HTTP/SSE lifecycle', () => {
 		expect(session.frame.read(0)).toBe(0x12);
 		await waitFor(() => server.streamRequests.length === 3);
 		expect(server.streamRequests[2]?.searchParams.get('raw')).toBe('1');
-		await waitFor(() => session.log.text() === '00: 12 13');
+		await waitFor(() => session.log.lineAt(0)?.text === '00: 12 13');
+		expect(session.log.lineAt(0)).toEqual({ at: 1000, kind: 'rx', text: '00: 12 13' });
 	});
 
 	it('auto-connects from URL search params and formats shareable target search strings', async () => {
@@ -614,20 +1199,18 @@ describe('DeviceSession network HTTP/SSE lifecycle', () => {
 		await waitFor(() => session.frame.read(0) === 0x20);
 
 		releaseRefresh();
-		await new Promise((r) => setTimeout(r, 40));
+		await waitFor(() => !session.refreshing);
 		expect(session.frame.read(0)).toBe(0x20);
 
-		// While paused, older seq is ignored while newer seq is applied
-		session.setPaused(true);
+		// Older seq is ignored while newer seq is applied
 		snapshotMode = 'older-seq';
 		session.refreshNow();
-		await waitFor(() => server.snapshotRequests.length === 2);
-		await new Promise((r) => setTimeout(r, 40));
+		await waitFor(() => server.snapshotRequests.length === 2 && !session.refreshing);
 		expect(session.frame.read(0)).toBe(0x20);
 
 		snapshotMode = 'newer-seq';
 		session.refreshNow();
-		await waitFor(() => session.frame.read(0) === 0x30);
+		await waitFor(() => session.frame.read(0) === 0x30 && !session.refreshing);
 		expect(session.frame.read(0)).toBe(0x30);
 	});
 
@@ -715,7 +1298,7 @@ describe('DeviceSession network HTTP/SSE lifecycle', () => {
 
 		// Manual refresh stores ETag for A
 		session.refreshNow();
-		await waitFor(() => session.frame.capturedAt === 2000);
+		await waitFor(() => session.frame.capturedAt === 2000 && !session.refreshing);
 
 		// SSE updates frame to B
 		server.streams[0]?.sendEvent({
@@ -728,7 +1311,7 @@ describe('DeviceSession network HTTP/SSE lifecycle', () => {
 
 		// Hardware returns to A; manual refresh must not stay stuck on B via stale 304
 		session.refreshNow();
-		await waitFor(() => session.frame.capturedAt === 4000);
+		await waitFor(() => session.frame.capturedAt === 4000 && !session.refreshing);
 		expect(server.snapshotRequests[1]?.ifNoneMatch).toBeNull();
 		expect(session.frame.read(0)).toBe(0x11);
 	});
@@ -781,7 +1364,7 @@ describe('DeviceSession network HTTP/SSE lifecycle', () => {
 		await waitFor(() => session.status.kind === 'error');
 
 		pendingReleases.shift()?.();
-		await new Promise((r) => setTimeout(r, 40));
+		await waitFor(() => !session.refreshing);
 		expect(session.status).toEqual({ kind: 'error', error: { code: 'unreachable' } });
 		expect(session.frame.read(0)).toBe(0x10);
 
@@ -794,7 +1377,7 @@ describe('DeviceSession network HTTP/SSE lifecycle', () => {
 		await waitFor(() => session.status.kind === 'error' && !session.connected);
 
 		pendingReleases.shift()?.();
-		await new Promise((r) => setTimeout(r, 40));
+		await waitFor(() => !session.refreshing);
 		expect(session.status).toEqual({ kind: 'error', error: { code: 'disconnected' } });
 		expect(session.connected).toBe(false);
 		expect(session.frame.read(0)).toBe(0x10);

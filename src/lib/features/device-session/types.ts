@@ -25,8 +25,64 @@ export type SessionStatus =
 	| { readonly kind: 'idle' }
 	| { readonly kind: 'connecting' }
 	| { readonly kind: 'connected' }
-	| { readonly kind: 'paused' }
 	| { readonly kind: 'error'; readonly error: SessionError };
+
+export type LogEntryKind = 'rx' | 'tx' | 'err';
+
+export interface LogEntry {
+	readonly at: number;
+	readonly kind: LogEntryKind;
+	readonly text: string;
+}
+
+export type RegisterEventCause =
+	| 'poll'
+	| 'write'
+	| 'remote-write'
+	| 'write-mismatch'
+	| 'write-error';
+
+export interface RegisterEventEntry {
+	readonly seq: number;
+	readonly at: number;
+	readonly address: number;
+	readonly from: number;
+	readonly to: number;
+	readonly requested?: number;
+	readonly cause: RegisterEventCause;
+	readonly detail?: string;
+}
+
+export type RegisterEventInput = Omit<RegisterEventEntry, 'seq'>;
+
+export interface PendingWrite {
+	readonly value: number;
+	readonly editMask: number;
+	readonly requestedAt: number;
+}
+
+export type WriteOutcome =
+	| {
+			readonly status: 'ok';
+			readonly address: number;
+			readonly requested: number;
+			readonly reported: number;
+			readonly at: number;
+	  }
+	| {
+			readonly status: 'mismatch';
+			readonly address: number;
+			readonly requested: number;
+			readonly reported: number;
+			readonly at: number;
+	  }
+	| {
+			readonly status: 'error';
+			readonly address: number;
+			readonly requested: number;
+			readonly error: SessionError;
+			readonly at: number;
+	  };
 
 export interface SerialPortOption {
 	readonly port: SerialPort;

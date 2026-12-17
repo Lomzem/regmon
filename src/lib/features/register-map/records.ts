@@ -44,7 +44,10 @@ export type SearchHit = {
 	readonly address: number;
 	readonly name: string | null;
 	readonly matchedField: string | null;
+	readonly matchedEnum: string | null;
 };
+
+export type RegisterSearchHit = SearchHit;
 
 export type DecodedField = {
 	readonly field: FieldDefinition;
@@ -52,11 +55,14 @@ export type DecodedField = {
 	readonly hexValue: string | null;
 	readonly enumName: string | null;
 	readonly displayValue: string | null;
-	readonly previousValue: number | null;
-	readonly previousHexValue: string | null;
-	readonly previousEnumName: string | null;
-	readonly previousDisplayValue: string | null;
+	readonly baselineValue: number | null;
+	readonly baselineHexValue: string | null;
+	readonly baselineEnumName: string | null;
+	readonly baselineDisplayValue: string | null;
 	readonly changed: boolean;
+	readonly readOnly: boolean;
+	readonly writeOnly: boolean;
+	readonly maxEnumLabel: string | null;
 };
 
 export type DecodedRegister = {
@@ -64,12 +70,15 @@ export type DecodedRegister = {
 	readonly hexAddress: string;
 	readonly register: RegisterDefinition | null;
 	readonly byte: number | null;
-	readonly previousByte: number | null;
+	readonly baselineByte: number | null;
 	readonly hex: string | null;
 	readonly dec: number | null;
 	readonly bin: string | null;
 	readonly bits: readonly boolean[] | null;
-	readonly changedBits: number;
+	readonly diffBitMask: number;
+	readonly readOnly: boolean;
+	readonly readOnlyBitMask: number;
+	readonly writeOnlyBitMask: number;
 	readonly bitOwners: readonly BitOwner[];
 	readonly fields: readonly DecodedField[];
 };

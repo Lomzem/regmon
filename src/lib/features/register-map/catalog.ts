@@ -13,6 +13,12 @@ import type {
 	SearchHit
 } from './records';
 
+type EnumIndexEntry = {
+	readonly fieldName: string;
+	readonly enumName: string;
+	readonly displayName: string;
+};
+
 type SearchDocument = {
 	readonly address: number;
 	readonly hexAddress: string;
@@ -21,7 +27,16 @@ type SearchDocument = {
 	readonly displayName: string;
 	readonly description: string;
 	readonly fieldNames: readonly string[];
+	readonly fieldDisplayNames: readonly string[];
 	readonly fieldDescriptions: readonly string[];
+	readonly enumNames: readonly string[];
+	readonly enumDisplayNames: readonly string[];
+	readonly enumMeta: readonly EnumIndexEntry[];
+};
+
+type ResolvedMatch = {
+	readonly matchedField: string | null;
+	readonly matchedEnum: string | null;
 };
 
 const DEFAULT_SEARCH_LIMIT = 20;
@@ -78,10 +93,27 @@ function indexRegisterEnums(
 	}
 }
 
+function collectEnumEntries(register: RegisterDefinition | null): readonly EnumIndexEntry[] {
+	if (!register) return [];
+	const items: EnumIndexEntry[] = [];
+	for (const field of register.fields) {
+		if (!field.encode) continue;
+		for (const entry of field.encode.entries) {
+			items.push({
+				fieldName: field.name,
+				enumName: entry.name,
+				displayName: entry.displayName ?? ''
+			});
+		}
+	}
+	return items;
+}
+
 function createSearchDocument(
 	address: number,
 	register: RegisterDefinition | null
 ): SearchDocument {
+	const enumMeta = collectEnumEntries(register);
 	return {
 		address,
 		hexAddress: formatHexAddress(address),
@@ -90,22 +122,88 @@ function createSearchDocument(
 		displayName: register?.displayName ?? '',
 		description: register?.description ?? '',
 		fieldNames: register ? register.fields.map((field) => field.name) : [],
-		fieldDescriptions: register ? register.fields.map((field) => field.description ?? '') : []
+		fieldDisplayNames: register ? register.fields.map((field) => field.displayName ?? '') : [],
+		fieldDescriptions: register ? register.fields.map((field) => field.description ?? '') : [],
+		enumNames: enumMeta.map((entry) => entry.enumName),
+		enumDisplayNames: enumMeta.map((entry) => entry.displayName),
+		enumMeta
 	};
 }
 
-function resolveMatchedField(
-	register: RegisterDefinition | null,
-	matches: readonly FuseResultMatch[] | undefined
-): string | null {
-	if (!register || !matches) return null;
+function matchedSpanLength(indices: FuseResultMatch['indices']): number {
+	let total = 0;
+	for (const [start, end] of indices) {
+		total += end - start + 1;
+	}
+	return total;
+}
+
+function matchRank(match: FuseResultMatch, lowerQuery: string): number {
+	const value = (match.value ?? '').toLowerCase();
+	if (value === lowerQuery) return 300_000;
+	if (value.includes(lowerQuery)) return 200_000 - (value.length - lowerQuery.length);
+	return matchedSpanLength(match.indices);
+}
+
+function findBestMatchByKeys(
+	matches: readonly FuseResultMatch[],
+	keys: ReadonlySet<string>,
+	lowerQuery: string
+): { readonly refIndex: number; readonly rank: number } | null {
+	let bestRefIndex = -1;
+	let bestRank = -1;
 	for (const match of matches) {
-		const isFieldMatch = match.key === 'fieldNames' || match.key === 'fieldDescriptions';
-		if (isFieldMatch && match.refIndex !== undefined) {
-			return register.fields[match.refIndex]?.name ?? null;
+		if (match.key === undefined || match.refIndex === undefined || !keys.has(match.key)) {
+			continue;
+		}
+		const rank = matchRank(match, lowerQuery);
+		if (rank > bestRank) {
+			bestRefIndex = match.refIndex;
+			bestRank = rank;
 		}
 	}
-	return null;
+	return bestRefIndex >= 0 ? { refIndex: bestRefIndex, rank: bestRank } : null;
+}
+
+const FIELD_IDENTITY_KEYS = new Set(['fieldNames', 'fieldDisplayNames']);
+const ENUM_MATCH_KEYS = new Set(['enumNames', 'enumDisplayNames']);
+const FIELD_DESC_KEYS = new Set(['fieldDescriptions']);
+
+function resolveMatchInfo(
+	register: RegisterDefinition | null,
+	doc: SearchDocument,
+	matches: readonly FuseResultMatch[] | undefined,
+	lowerQuery: string
+): ResolvedMatch {
+	if (!register || !matches) return { matchedField: null, matchedEnum: null };
+
+	const fieldIdentity = findBestMatchByKeys(matches, FIELD_IDENTITY_KEYS, lowerQuery);
+	const enumMatch = findBestMatchByKeys(matches, ENUM_MATCH_KEYS, lowerQuery);
+
+	if (enumMatch && (!fieldIdentity || enumMatch.rank > fieldIdentity.rank)) {
+		const meta = doc.enumMeta[enumMatch.refIndex];
+		return {
+			matchedField: meta?.fieldName ?? null,
+			matchedEnum: meta?.enumName ?? null
+		};
+	}
+
+	if (fieldIdentity) {
+		return {
+			matchedField: register.fields[fieldIdentity.refIndex]?.name ?? null,
+			matchedEnum: null
+		};
+	}
+
+	const fieldDesc = findBestMatchByKeys(matches, FIELD_DESC_KEYS, lowerQuery);
+	if (fieldDesc) {
+		return {
+			matchedField: register.fields[fieldDesc.refIndex]?.name ?? null,
+			matchedEnum: null
+		};
+	}
+
+	return { matchedField: null, matchedEnum: null };
 }
 
 function defaultSearchHits(
@@ -117,14 +215,19 @@ function defaultSearchHits(
 		const hits: SearchHit[] = [];
 		for (let index = 0; index < count; index += 1) {
 			const register = registers[index];
-			hits.push({ address: register.address, name: register.name, matchedField: null });
+			hits.push({
+				address: register.address,
+				name: register.name,
+				matchedField: null,
+				matchedEnum: null
+			});
 		}
 		return hits;
 	}
 	const count = Math.min(limit, REGISTER_COUNT);
 	const hits: SearchHit[] = [];
 	for (let address = 0; address < count; address += 1) {
-		hits.push({ address, name: null, matchedField: null });
+		hits.push({ address, name: null, matchedField: null, matchedEnum: null });
 	}
 	return hits;
 }
@@ -162,6 +265,9 @@ export function buildRegisterCatalog(
 			{ name: 'name', weight: 4 },
 			{ name: 'displayName', weight: 3 },
 			{ name: 'fieldNames', weight: 3 },
+			{ name: 'fieldDisplayNames', weight: 2.5 },
+			{ name: 'enumNames', weight: 2.5 },
+			{ name: 'enumDisplayNames', weight: 2 },
 			{ name: 'hexAddress', weight: 2 },
 			{ name: 'hexByte', weight: 1.5 },
 			{ name: 'description', weight: 1 },
@@ -186,22 +292,26 @@ export function buildRegisterCatalog(
 			hits.push({
 				address: exactAddress,
 				name: byAddress[exactAddress]?.name ?? null,
-				matchedField: null
+				matchedField: null,
+				matchedEnum: null
 			});
 		}
 
 		if (hits.length >= limit) return hits;
 
+		const lowerQuery = trimmed.toLowerCase();
 		const results = fuse.search(trimmed, { limit: limit + 1 });
 		for (const result of results) {
 			const address = result.item.address;
 			if (seen.has(address)) continue;
 			seen.add(address);
 			const matchedRegister = byAddress[address];
+			const matchInfo = resolveMatchInfo(matchedRegister, result.item, result.matches, lowerQuery);
 			hits.push({
 				address,
 				name: matchedRegister?.name ?? null,
-				matchedField: resolveMatchedField(matchedRegister, result.matches)
+				matchedField: matchInfo.matchedField,
+				matchedEnum: matchInfo.matchedEnum
 			});
 			if (hits.length >= limit) break;
 		}

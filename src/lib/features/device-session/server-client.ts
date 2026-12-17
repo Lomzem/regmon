@@ -1,11 +1,16 @@
 import { Data, Effect, Either } from 'effect';
 import {
+	HEADER_CLIENT_ID,
 	HEADER_SNAPSHOT_CAPTURED_AT,
 	HEADER_SNAPSHOT_SEQ,
 	decodeDeviceErrorPayload,
+	decodeDeviceHealth,
+	decodeDeviceWriteResult,
 	decodeSseEvent,
 	type DeviceErrorCode,
+	type DeviceHealth,
 	type DeviceTarget,
+	type DeviceWriteResult,
 	type StreamEvent
 } from '$lib/contracts/device-api';
 import { REGISTER_COUNT } from '$lib/contracts/register-values';
@@ -281,4 +286,77 @@ export async function openDeviceStream(
 		options.signal.removeEventListener('abort', cancelOnAbort);
 		Effect.runSync(Effect.ignore(Effect.try(() => reader.releaseLock())));
 	});
+}
+
+export async function fetchServerHealth(signal?: AbortSignal): Promise<DeviceHealth> {
+	const response = await fetch('/api/health', { signal }).then(
+		(res) => res,
+		(cause: unknown) => {
+			throw toNetworkError(cause);
+		}
+	);
+	if (!response.ok) {
+		throw await decodeHttpError(response);
+	}
+	const body = await response.text().then(
+		(text) => text,
+		(cause: unknown) => {
+			throw toNetworkError(cause);
+		}
+	);
+	const decoded = Effect.runSync(Effect.either(decodeDeviceHealth(body)));
+	if (Either.isLeft(decoded)) {
+		throw new ServerClientError({
+			code: 'protocol',
+			message: decoded.left.message
+		});
+	}
+	return decoded.right;
+}
+
+export async function writeNetworkRegister(
+	target: DeviceTarget,
+	address: number,
+	value: number,
+	clientId: string,
+	signal?: AbortSignal
+): Promise<DeviceWriteResult> {
+	const response = await fetch('/api/write', {
+		method: 'POST',
+		headers: {
+			'Content-Type': 'application/json',
+			[HEADER_CLIENT_ID]: clientId
+		},
+		body: JSON.stringify({
+			host: target.host,
+			port: target.port,
+			slot: target.slot,
+			address: address & 0xff,
+			value: value & 0xff
+		}),
+		signal
+	}).then(
+		(res) => res,
+		(cause: unknown) => {
+			throw toNetworkError(cause);
+		}
+	);
+
+	if (!response.ok) {
+		throw await decodeHttpError(response);
+	}
+	const body = await response.text().then(
+		(text) => text,
+		(cause: unknown) => {
+			throw toNetworkError(cause);
+		}
+	);
+	const decoded = Effect.runSync(Effect.either(decodeDeviceWriteResult(body)));
+	if (Either.isLeft(decoded)) {
+		throw new ServerClientError({
+			code: 'protocol',
+			message: decoded.left.message
+		});
+	}
+	return decoded.right;
 }

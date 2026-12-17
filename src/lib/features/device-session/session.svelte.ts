@@ -5,11 +5,26 @@ import {
 	decodeSnapshotBase64,
 	validateDeviceTarget,
 	type DeviceTarget,
-	type StreamEvent
+	type DeviceWriteNotification,
+	type DeviceWriteResult,
+	type StreamEvent,
+	type StreamSnapshotEvent
 } from '$lib/contracts/device-api';
-import { FrameStore } from './frame.svelte';
+import {
+	formatHexAddress,
+	formatHexByte,
+	isValidRegisterAddress
+} from '$lib/contracts/register-values';
+import { EventStore } from './events.svelte';
+import { FrameStore, type FrameTransition } from './frame.svelte';
 import { LogStore } from './log.svelte';
-import { ServerClientError, fetchDeviceSnapshot, openDeviceStream } from './server-client';
+import {
+	ServerClientError,
+	fetchDeviceSnapshot,
+	fetchServerHealth,
+	openDeviceStream,
+	writeNetworkRegister
+} from './server-client';
 import {
 	choosePort,
 	classifySerialError,
@@ -22,17 +37,48 @@ import {
 	type SerialFailure
 } from './serial';
 import { DEFAULT_SERIAL_TIMEOUT_MS, requestSerialSnapshot } from './serial-request';
+import { formatSessionErrorLabel } from './status-labels';
 import {
 	DEFAULT_POLL_INTERVAL_MS,
 	type DeviceSessionConfig,
 	type DeviceSessionOptions,
+	type PendingWrite,
 	type PollIntervalMs,
+	type RegisterEventInput,
 	type SerialPortOption,
 	type SessionError,
 	type SessionStatus,
 	type SnapshotPayload,
-	type TransportMode
+	type TransportMode,
+	type WriteOutcome
 } from './types';
+
+const MAX_SEEN_WRITE_KEYS = 64;
+
+function createClientId(): string {
+	if (typeof globalThis.crypto?.randomUUID === 'function') {
+		return globalThis.crypto.randomUUID();
+	}
+	return `regmon-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function makeWriteKey(seq: number, address: number, at: number): string {
+	return `${seq}:${address}:${at}`;
+}
+
+function formatWriteLogLine(
+	address: number,
+	requested: number,
+	reported: number,
+	remote: boolean
+): string {
+	const prefix = remote ? '› ' : '';
+	return `${prefix}fpgarw ${formatHexAddress(address)} 0x${formatHexByte(requested)} -> 0x${formatHexByte(reported)}`;
+}
+
+function formatWriteErrorLogLine(address: number, requested: number, error: SessionError): string {
+	return `! fpgarw ${formatHexAddress(address)} 0x${formatHexByte(requested)}: ${formatSessionErrorLabel(error)}`;
+}
 
 function resolveSerialApi(explicitSerial?: Serial | null): Serial | null {
 	if (explicitSerial !== undefined) return explicitSerial;
@@ -73,7 +119,12 @@ function syncBrowserTargetUrl(target: DeviceTarget): void {
 	if (typeof window === 'undefined' || typeof window.history?.replaceState !== 'function') {
 		return;
 	}
-	const nextSearch = formatTargetSearch(target);
+	const nextParams = new URLSearchParams(formatTargetSearch(target));
+	const existingAddr = new URLSearchParams(window.location.search).get('addr');
+	if (existingAddr !== null && existingAddr.length > 0) {
+		nextParams.set('addr', existingAddr);
+	}
+	const nextSearch = `?${nextParams.toString()}`;
 	if (window.location.search === nextSearch) return;
 	const nextUrl = `${window.location.pathname}${nextSearch}${window.location.hash}`;
 	Effect.runSync(
@@ -125,21 +176,34 @@ function classifySerialPollCause(cause: Cause.Cause<SerialFailure>): {
 	};
 }
 
+function deleteRecordKey<T>(record: Readonly<Record<number, T>>, key: number): Record<number, T> {
+	const next: Record<number, T> = { ...record };
+	delete next[key];
+	return next;
+}
+
 export class DeviceSession {
 	readonly frame = new FrameStore();
+	readonly events = new EventStore();
 	readonly log = new LogStore();
+	readonly clientId = createClientId();
 	private _autoConnect = false;
 
 	get autoConnect(): boolean {
 		return this._autoConnect;
 	}
 
+	get networkTargetValid(): boolean {
+		return this.validateCurrentTarget() !== null;
+	}
+
 	mode = $state<TransportMode>('network');
 	status = $state<SessionStatus>({ kind: 'idle' });
-	paused = $state(false);
 	rawLogEnabled = $state(false);
 	intervalMs = $state<PollIntervalMs>(DEFAULT_POLL_INTERVAL_MS);
 	serialSupported = $state(false);
+	serverWritable = $state(true);
+	refreshing = $state(false);
 	ports = $state<SerialPortOption[]>([]);
 	selectedPortIndex = $state(-1);
 	host = $state('');
@@ -147,6 +211,8 @@ export class DeviceSession {
 	slot = $state('1');
 	connectedTarget = $state<DeviceTarget | null>(null);
 	connected = $state(false);
+	pendingWrites = $state<Record<number, PendingWrite>>({});
+	writeOutcomes = $state<Record<number, WriteOutcome>>({});
 
 	private serial: Serial | null = null;
 	private readonly explicitSerial: Serial | null | undefined;
@@ -154,8 +220,12 @@ export class DeviceSession {
 	private browserInitialized = false;
 	private readonly requestTimeoutMs: number;
 	private readonly onConfigCommit?: (config: DeviceSessionConfig) => void;
+	private healthAbort: AbortController | null = null;
 	private networkAbort: AbortController | null = null;
 	private refreshAbort: AbortController | null = null;
+	private readonly writeAborts = new Map<number, AbortController>();
+	private readonly ownWriteSeen = new Set<string>();
+	private readonly ownWriteFromByKey = new Map<string, number>();
 	private activeSerial: SerialConnection | null = null;
 	private activeSerialPort: SerialPort | null = null;
 	private suppressAutoPortSelect = false;
@@ -221,6 +291,8 @@ export class DeviceSession {
 			this.mode = this.initialMode === 'serial' && this.serialSupported ? 'serial' : 'network';
 		}
 
+		this.probeServerHealth();
+
 		if (this.serial) {
 			this.serial.addEventListener('connect', this.handleSerialChange);
 			this.serial.addEventListener('disconnect', this.handleSerialChange);
@@ -270,7 +342,7 @@ export class DeviceSession {
 			this.restartNetworkStreamIfActive();
 			return;
 		}
-		if (this.connected && !this.paused && !this.pollFiber) {
+		if (this.connected && !this.pollFiber) {
 			this.scheduleSerialPoll(this.generation, next);
 		}
 	}
@@ -283,21 +355,26 @@ export class DeviceSession {
 		}
 	}
 
-	setPaused(next: boolean): void {
-		if (this.disposed || this.paused === next) return;
-		if (!this.connected) {
-			this.paused = false;
-			return;
-		}
-		if (this.mode === 'network') {
-			this.setNetworkPaused(next);
-			return;
-		}
-		this.setSerialPaused(next);
+	resetBaseline(): void {
+		if (this.disposed) return;
+		this.frame.resetBaseline();
 	}
 
-	togglePaused(): void {
-		this.setPaused(!this.paused);
+	hasPendingWrite(address: number): boolean {
+		return Object.prototype.hasOwnProperty.call(this.pendingWrites, address);
+	}
+
+	getPendingWrite(address: number): PendingWrite | null {
+		return this.pendingWrites[address] ?? null;
+	}
+
+	getWriteOutcome(address: number): WriteOutcome | null {
+		return this.writeOutcomes[address] ?? null;
+	}
+
+	clearWriteOutcome(address: number): void {
+		if (!Object.prototype.hasOwnProperty.call(this.writeOutcomes, address)) return;
+		this.writeOutcomes = deleteRecordKey(this.writeOutcomes, address);
 	}
 
 	selectPort(index: number): void {
@@ -362,18 +439,89 @@ export class DeviceSession {
 	}
 
 	refresh(): void {
-		if (this.disposed) return;
+		if (this.disposed || this.refreshing) return;
 		if (this.mode === 'network') {
 			this.refreshNetwork();
 			return;
 		}
 		if (!this.connected) return;
+		this.refreshing = true;
 		if (this.pollFiber) {
 			this.refreshQueued = true;
 			return;
 		}
 		this.clearPollTimer();
 		this.triggerSerialPoll(this.generation);
+	}
+
+	async writeRegister(address: number, value: number, editMask: number): Promise<WriteOutcome> {
+		const requested = value & 0xff;
+		const guardError = this.checkWriteGuard(address);
+		if (guardError !== null) {
+			return { status: 'error', address, requested, error: guardError, at: Date.now() };
+		}
+
+		const target = this.resolveNetworkTarget();
+		if (target === null) {
+			return {
+				status: 'error',
+				address,
+				requested,
+				error: { code: 'invalid-target' },
+				at: Date.now()
+			};
+		}
+
+		if (!this.connected) {
+			this.resetIfTargetChanged(target);
+		}
+
+		const mask = editMask & 0xff;
+		const requestedAt = Date.now();
+		const startGeneration = this.generation;
+		const targetKey = canonicalTargetKey(target);
+		const controller = new AbortController();
+		this.writeAborts.set(address, controller);
+		this.pendingWrites = {
+			...this.pendingWrites,
+			[address]: { value: requested, editMask: mask, requestedAt }
+		};
+
+		const settled = await writeNetworkRegister(
+			target,
+			address,
+			requested,
+			this.clientId,
+			controller.signal
+		).then(
+			(result) => ({ ok: true as const, result }),
+			(cause: unknown) => ({ ok: false as const, cause })
+		);
+
+		if (this.writeAborts.get(address) === controller) {
+			this.writeAborts.delete(address);
+		}
+		this.clearPendingWrite(address);
+
+		if (
+			this.disposed ||
+			startGeneration !== this.generation ||
+			controller.signal.aborted ||
+			(this.lastTargetKey !== null && this.lastTargetKey !== targetKey)
+		) {
+			return {
+				status: 'error',
+				address,
+				requested,
+				error: { code: 'disconnected' },
+				at: Date.now()
+			};
+		}
+
+		if (!settled.ok) {
+			return this.handleWriteFailure(address, requested, settled.cause);
+		}
+		return this.handleWriteSuccess(address, requested, mask, settled.result);
 	}
 
 	cancel(): Promise<void> {
@@ -386,14 +534,16 @@ export class DeviceSession {
 		this.lastAppliedSeq = 0;
 		this.sseEventCount = 0;
 		this.abortNetworkHandles();
+		this.abortWriteHandles();
 		this.clearPollTimer();
 		this.refreshQueued = false;
+		this.refreshing = false;
 		this.activeSerial = null;
 		this.activeSerialPort = null;
 		this.connected = false;
-		this.paused = false;
 		this.connectedTarget = null;
 		this.lastEtag = null;
+		this.pendingWrites = {};
 		this.status = { kind: 'idle' };
 
 		const activePoll = this.pollFiber;
@@ -406,10 +556,156 @@ export class DeviceSession {
 	dispose(): void {
 		if (this.disposed) return;
 		this.disposed = true;
+		this.healthAbort?.abort();
+		this.healthAbort = null;
 		this.serial?.removeEventListener('connect', this.handleSerialChange);
 		this.serial?.removeEventListener('disconnect', this.handleSerialChange);
 		this.log.dispose();
 		void this.disconnect();
+	}
+
+	private validateCurrentTarget(): DeviceTarget | null {
+		return validateDeviceTarget({
+			host: this.host,
+			port: this.port,
+			slot: this.slot
+		});
+	}
+
+	private resolveNetworkTarget(): DeviceTarget | null {
+		if (this.connected && this.connectedTarget) return this.connectedTarget;
+		return this.validateCurrentTarget();
+	}
+
+	private checkWriteGuard(address: number): SessionError | null {
+		if (this.disposed || this.mode !== 'network') return { code: 'unsupported' };
+		if (!this.serverWritable) return { code: 'read-only' };
+		if (!isValidRegisterAddress(address)) return { code: 'invalid-target' };
+		if (this.hasPendingWrite(address)) return { code: 'busy' };
+		return null;
+	}
+
+	private clearPendingWrite(address: number): void {
+		if (!this.hasPendingWrite(address)) return;
+		this.pendingWrites = deleteRecordKey(this.pendingWrites, address);
+	}
+
+	private clearWriteState(): void {
+		this.abortWriteHandles();
+		this.pendingWrites = {};
+		this.writeOutcomes = {};
+		this.ownWriteSeen.clear();
+		this.ownWriteFromByKey.clear();
+	}
+
+	private resetIfTargetChanged(target: DeviceTarget): void {
+		const nextKey = canonicalTargetKey(target);
+		if (this.lastTargetKey === nextKey) return;
+		this.frame.reset();
+		this.events.clear();
+		this.log.clear();
+		this.clearWriteState();
+		this.lastEtag = null;
+		this.lastAppliedSeq = 0;
+		this.sseEventCount = 0;
+		this.lastTargetKey = nextKey;
+	}
+
+	private recordOwnWriteKey(key: string): void {
+		if (this.ownWriteSeen.size >= MAX_SEEN_WRITE_KEYS) {
+			const oldest = this.ownWriteSeen.values().next().value;
+			if (oldest !== undefined) this.ownWriteSeen.delete(oldest);
+		}
+		this.ownWriteSeen.add(key);
+	}
+
+	private saveSseOwnWriteFrom(key: string, from: number): void {
+		if (this.ownWriteFromByKey.size >= MAX_SEEN_WRITE_KEYS) {
+			const oldest = this.ownWriteFromByKey.keys().next().value;
+			if (oldest !== undefined) this.ownWriteFromByKey.delete(oldest);
+		}
+		this.ownWriteFromByKey.set(key, from);
+	}
+
+	private handleWriteSuccess(
+		address: number,
+		requested: number,
+		editMask: number,
+		result: DeviceWriteResult
+	): WriteOutcome {
+		const key = makeWriteKey(result.seq, address, result.at);
+		this.recordOwnWriteKey(key);
+		const sseFrom = this.ownWriteFromByKey.get(key);
+		this.ownWriteFromByKey.delete(key);
+
+		const from = sseFrom ?? this.frame.read(address) ?? -1;
+		this.frame.commitSingleByte(address, result.reported, result.at);
+		if (result.seq > 0) this.lastAppliedSeq = Math.max(this.lastAppliedSeq, result.seq);
+		this.lastEtag = null;
+
+		const ok = ((result.reported ^ requested) & editMask) === 0;
+		this.events.record({
+			at: result.at,
+			address,
+			from,
+			to: result.reported,
+			requested,
+			cause: ok ? 'write' : 'write-mismatch'
+		});
+		this.log.appendLine(
+			formatWriteLogLine(address, requested, result.reported, false),
+			result.at,
+			'tx'
+		);
+
+		const outcome: WriteOutcome = {
+			status: ok ? 'ok' : 'mismatch',
+			address,
+			requested,
+			reported: result.reported,
+			at: result.at
+		};
+		this.writeOutcomes = { ...this.writeOutcomes, [address]: outcome };
+		return outcome;
+	}
+
+	private handleWriteFailure(address: number, requested: number, cause: unknown): WriteOutcome {
+		const now = Date.now();
+		const { error, raw } = errorFromServerFailure(cause);
+		const detail = formatSessionErrorLabel(error);
+		const from = this.frame.read(address) ?? -1;
+
+		this.events.record({
+			at: now,
+			address,
+			from,
+			to: -1,
+			requested,
+			cause: 'write-error',
+			detail
+		});
+		this.log.appendLine(formatWriteErrorLogLine(address, requested, error), now, 'err');
+		if (raw && raw.length > 0) {
+			this.log.append(raw, now, 'err');
+		}
+
+		const outcome: WriteOutcome = { status: 'error', address, requested, error, at: now };
+		this.writeOutcomes = { ...this.writeOutcomes, [address]: outcome };
+		return outcome;
+	}
+
+	private probeServerHealth(): void {
+		const controller = new AbortController();
+		this.healthAbort = controller;
+		void fetchServerHealth(controller.signal).then(
+			(health) => {
+				if (this.healthAbort === controller) this.healthAbort = null;
+				if (!this.disposed) this.serverWritable = health.writable;
+			},
+			() => {
+				if (this.healthAbort === controller) this.healthAbort = null;
+			}
+		);
 	}
 
 	private emitConfigCommit(): void {
@@ -432,12 +728,37 @@ export class DeviceSession {
 		refreshAbort?.abort();
 	}
 
+	private abortWriteHandles(): void {
+		for (const controller of this.writeAborts.values()) {
+			controller.abort();
+		}
+		this.writeAborts.clear();
+	}
+
+	private recordPollTransitions(
+		transitions: readonly FrameTransition[],
+		at: number,
+		skipAddresses?: ReadonlySet<number>
+	): void {
+		if (transitions.length === 0) return;
+		const batch: RegisterEventInput[] = [];
+		for (const transition of transitions) {
+			if (skipAddresses?.has(transition.address)) continue;
+			batch.push({
+				at,
+				address: transition.address,
+				from: transition.from,
+				to: transition.to,
+				cause: 'poll'
+			});
+		}
+		if (batch.length > 0) {
+			this.events.recordBatch(batch);
+		}
+	}
+
 	private connectNetwork(): void {
-		const target = validateDeviceTarget({
-			host: this.host,
-			port: this.port,
-			slot: this.slot
-		});
+		const target = this.validateCurrentTarget();
 		if (target === null) {
 			this.status = { kind: 'error', error: { code: 'invalid-target' } };
 			return;
@@ -448,19 +769,9 @@ export class DeviceSession {
 		this.slot = String(target.slot);
 		syncBrowserTargetUrl(target);
 		this.emitConfigCommit();
-
-		const nextKey = canonicalTargetKey(target);
-		if (this.lastTargetKey !== nextKey) {
-			this.frame.reset();
-			this.log.clear();
-			this.lastEtag = null;
-			this.lastAppliedSeq = 0;
-			this.sseEventCount = 0;
-			this.lastTargetKey = nextKey;
-		}
+		this.resetIfTargetChanged(target);
 
 		const generation = ++this.generation;
-		this.paused = false;
 		this.connected = false;
 		this.connectedTarget = target;
 		this.status = { kind: 'connecting' };
@@ -468,9 +779,7 @@ export class DeviceSession {
 	}
 
 	private retryNetwork(): void {
-		const target =
-			this.connectedTarget ??
-			validateDeviceTarget({ host: this.host, port: this.port, slot: this.slot });
+		const target = this.connectedTarget ?? this.validateCurrentTarget();
 		if (target === null) {
 			this.status = { kind: 'error', error: { code: 'invalid-target' } };
 			return;
@@ -479,30 +788,26 @@ export class DeviceSession {
 			this.connectNetwork();
 			return;
 		}
-		this.paused = false;
 		this.status = { kind: 'connecting' };
 		this.startNetworkStream(this.generation, target);
 	}
 
 	private refreshNetwork(): void {
-		const target = this.connectedTarget;
-		if (!target) {
-			if (this.status.kind === 'error') this.retryNetwork();
-			return;
+		if (this.status.kind === 'connecting') return;
+		const target = this.resolveNetworkTarget();
+		if (target === null) return;
+
+		const wasConnected = this.connected;
+		if (!wasConnected) {
+			this.resetIfTargetChanged(target);
 		}
-		if (this.status.kind === 'error') {
-			this.retryNetwork();
-			return;
-		}
-		if (!this.connected) return;
 
 		const startGeneration = this.generation;
 		const startStreamGeneration = this.streamGeneration;
 		const startSseCount = this.sseEventCount;
-		const previousRefresh = this.refreshAbort;
-		previousRefresh?.abort();
 		const controller = new AbortController();
 		this.refreshAbort = controller;
+		this.refreshing = true;
 
 		void fetchDeviceSnapshot(target, {
 			fresh: true,
@@ -510,7 +815,10 @@ export class DeviceSession {
 			signal: controller.signal
 		}).then(
 			(result) => {
-				if (this.refreshAbort === controller) this.refreshAbort = null;
+				if (this.refreshAbort === controller) {
+					this.refreshAbort = null;
+					this.refreshing = false;
+				}
 				if (
 					this.disposed ||
 					startGeneration !== this.generation ||
@@ -524,16 +832,22 @@ export class DeviceSession {
 				if (result.seq > 0) this.lastAppliedSeq = Math.max(this.lastAppliedSeq, result.seq);
 				this.lastEtag = result.etag;
 				if (!result.unchanged) {
-					this.frame.commit(result.values, result.capturedAt);
+					const transitions = this.frame.commit(result.values, result.capturedAt);
+					this.recordPollTransitions(transitions, result.capturedAt);
 				} else {
 					this.frame.capturedAt = result.capturedAt;
 				}
-				if (!this.paused) {
+				if (wasConnected) {
 					this.status = { kind: 'connected' };
+				} else if (this.status.kind === 'error') {
+					this.status = { kind: 'idle' };
 				}
 			},
 			(cause: unknown) => {
-				if (this.refreshAbort === controller) this.refreshAbort = null;
+				if (this.refreshAbort === controller) {
+					this.refreshAbort = null;
+					this.refreshing = false;
+				}
 				if (
 					this.disposed ||
 					startGeneration !== this.generation ||
@@ -544,30 +858,14 @@ export class DeviceSession {
 					return;
 				}
 				const { error, raw } = errorFromServerFailure(cause);
-				if (raw && raw.length > 0) this.log.append(raw);
+				if (raw && raw.length > 0) this.log.append(raw, Date.now(), 'err');
 				this.status = { kind: 'error', error };
 			}
 		);
 	}
 
-	private setNetworkPaused(next: boolean): void {
-		const target = this.connectedTarget;
-		if (!target) return;
-		this.paused = next;
-		if (next) {
-			this.streamGeneration += 1;
-			const currentAbort = this.networkAbort;
-			this.networkAbort = null;
-			currentAbort?.abort();
-			this.status = { kind: 'paused' };
-			return;
-		}
-		this.status = { kind: 'connecting' };
-		this.startNetworkStream(this.generation, target);
-	}
-
 	private restartNetworkStreamIfActive(): void {
-		if (this.paused || this.networkAbort === null || !this.connectedTarget) {
+		if (this.networkAbort === null || !this.connectedTarget) {
 			return;
 		}
 		this.startNetworkStream(this.generation, this.connectedTarget);
@@ -612,32 +910,79 @@ export class DeviceSession {
 				this.streamGeneration += 1;
 				this.sseEventCount += 1;
 				const { error, raw } = errorFromServerFailure(cause);
-				if (raw && raw.length > 0) this.log.append(raw);
+				if (raw && raw.length > 0) this.log.append(raw, Date.now(), 'err');
 				this.connected = false;
-				this.paused = false;
 				this.status = { kind: 'error', error };
 			}
 		);
 	}
 
+	private saveSseOwnWriteIfUnseen(seq: number, write: DeviceWriteNotification, from: number): void {
+		const key = makeWriteKey(seq, write.address, write.at);
+		if (!this.ownWriteSeen.has(key)) this.saveSseOwnWriteFrom(key, from);
+	}
+
+	private applyStreamWrites(
+		seq: number,
+		writes: readonly DeviceWriteNotification[] | undefined
+	): ReadonlySet<number> | undefined {
+		if (!writes || writes.length === 0) return undefined;
+		const handled = new Set<number>();
+		const prevByAddr = new Map<number, number>();
+
+		for (const write of writes) {
+			handled.add(write.address);
+			const from = prevByAddr.get(write.address) ?? this.frame.read(write.address) ?? -1;
+			prevByAddr.set(write.address, write.reported);
+
+			if (write.client === this.clientId) {
+				this.saveSseOwnWriteIfUnseen(seq, write, from);
+				continue;
+			}
+
+			this.events.record({
+				at: write.at,
+				address: write.address,
+				from,
+				to: write.reported,
+				requested: write.requested,
+				cause: 'remote-write'
+			});
+			this.log.appendLine(
+				formatWriteLogLine(write.address, write.requested, write.reported, true),
+				write.at,
+				'tx'
+			);
+		}
+		return handled;
+	}
+
+	private handleSnapshotEvent(event: StreamSnapshotEvent): void {
+		if (event.seq > 0 && event.seq < this.lastAppliedSeq) return;
+		const values = decodeSnapshotBase64(event.data);
+		if (values === null) {
+			this.sseEventCount += 1;
+			this.status = { kind: 'error', error: { code: 'protocol' } };
+			return;
+		}
+		this.sseEventCount += 1;
+		if (event.seq > 0) this.lastAppliedSeq = Math.max(this.lastAppliedSeq, event.seq);
+		this.lastEtag = null;
+
+		const writeHandled = this.applyStreamWrites(event.seq, event.writes);
+		const transitions = this.frame.commit(values, event.capturedAt);
+		this.recordPollTransitions(transitions, event.capturedAt, writeHandled);
+
+		if (event.raw && event.raw.length > 0) {
+			this.log.append(event.raw, event.capturedAt, 'rx');
+		}
+		this.connected = true;
+		this.status = { kind: 'connected' };
+	}
+
 	private handleStreamEvent(event: StreamEvent): void {
 		if (event.type === 'snapshot') {
-			if (event.seq > 0 && event.seq < this.lastAppliedSeq) return;
-			const values = decodeSnapshotBase64(event.data);
-			if (values === null) {
-				this.sseEventCount += 1;
-				this.status = { kind: 'error', error: { code: 'protocol' } };
-				return;
-			}
-			this.sseEventCount += 1;
-			if (event.seq > 0) this.lastAppliedSeq = Math.max(this.lastAppliedSeq, event.seq);
-			this.lastEtag = null;
-			this.frame.commit(values, event.capturedAt);
-			if (event.raw && event.raw.length > 0) {
-				this.log.append(event.raw);
-			}
-			this.connected = true;
-			if (!this.paused) this.status = { kind: 'connected' };
+			this.handleSnapshotEvent(event);
 			return;
 		}
 
@@ -647,32 +992,19 @@ export class DeviceSession {
 			if (event.seq > 0) this.lastAppliedSeq = Math.max(this.lastAppliedSeq, event.seq);
 			this.frame.capturedAt = event.capturedAt;
 			this.connected = true;
-			if (!this.paused) this.status = { kind: 'connected' };
+			this.status = { kind: 'connected' };
 			return;
 		}
 
 		this.sseEventCount += 1;
 		if (event.raw && event.raw.length > 0) {
-			this.log.append(event.raw);
+			this.log.append(event.raw, Date.now(), 'err');
 		}
 		this.connected = true;
 		this.status = {
 			kind: 'error',
 			error: { code: event.code, ...(event.detail ? { detail: event.detail } : {}) }
 		};
-	}
-
-	private setSerialPaused(next: boolean): void {
-		this.paused = next;
-		if (next) {
-			this.clearPollTimer();
-			this.status = { kind: 'paused' };
-			return;
-		}
-		this.status = { kind: 'connected' };
-		if (!this.pollFiber) {
-			this.triggerSerialPoll(this.generation);
-		}
 	}
 
 	private applyPortList(found: readonly SerialPort[]): void {
@@ -710,10 +1042,12 @@ export class DeviceSession {
 		const generation = ++this.generation;
 		this.clearPollTimer();
 		this.refreshQueued = false;
+		this.refreshing = false;
 		this.connectedTarget = null;
-		this.paused = false;
 		this.frame.reset();
+		this.events.clear();
 		this.log.clear();
+		this.clearWriteState();
 		this.status = { kind: 'connecting' };
 
 		const acquirePort: Effect.Effect<SerialConnection, SerialFailure, Scope.Scope> = Effect.gen(
@@ -769,12 +1103,12 @@ export class DeviceSession {
 		if (generation !== this.generation) return;
 		this.clearPollTimer();
 		this.refreshQueued = false;
+		this.refreshing = false;
 		const activePoll = this.pollFiber;
 		this.pollFiber = undefined;
 		if (activePoll) Effect.runFork(Fiber.interrupt(activePoll));
 		this.activeSerial = null;
 		this.connected = false;
-		this.paused = false;
 		this.connectionFiber = undefined;
 		if (this.status.kind !== 'error' && this.status.kind !== 'idle') {
 			this.status = { kind: 'idle' };
@@ -785,9 +1119,9 @@ export class DeviceSession {
 		this.generation += 1;
 		this.clearPollTimer();
 		this.refreshQueued = false;
+		this.refreshing = false;
 		this.activeSerial = null;
 		this.connected = false;
-		this.paused = false;
 		this.status = { kind: 'error', error };
 
 		const activePoll = this.pollFiber;
@@ -814,7 +1148,7 @@ export class DeviceSession {
 
 	private scheduleSerialPoll(generation: number, delayMs: number): void {
 		this.clearPollTimer();
-		if (this.disposed || generation !== this.generation || !this.connected || this.paused) return;
+		if (this.disposed || generation !== this.generation || !this.connected) return;
 		this.pollTimer = setTimeout(() => {
 			this.pollTimer = undefined;
 			this.triggerSerialPoll(generation);
@@ -830,7 +1164,7 @@ export class DeviceSession {
 			timeoutMs: Math.min(this.requestTimeoutMs, DEFAULT_SERIAL_TIMEOUT_MS),
 			onRawText: (chunk) => {
 				if (!this.disposed && generation === this.generation) {
-					this.log.append(chunk);
+					this.log.append(chunk, Date.now(), 'rx');
 				}
 			}
 		});
@@ -853,14 +1187,19 @@ export class DeviceSession {
 		this.pollFiber = undefined;
 
 		if (Exit.isSuccess(exit)) {
-			this.frame.commit(exit.value.bytes);
-			if (!this.paused) this.status = { kind: 'connected' };
+			const capturedAt = Date.now();
+			const transitions = this.frame.commit(exit.value.bytes, capturedAt);
+			this.recordPollTransitions(transitions, capturedAt);
+			this.status = { kind: 'connected' };
 			this.scheduleAfterSerialPoll(generation, startedAt, false);
 			return;
 		}
 
 		const { error, recoverable } = classifySerialPollCause(exit.cause);
-		if (!error) return;
+		if (!error) {
+			this.refreshing = false;
+			return;
+		}
 		if (error.code === 'port-lost') {
 			this.dropSerialWithError(error);
 			return;
@@ -870,13 +1209,16 @@ export class DeviceSession {
 	}
 
 	private scheduleAfterSerialPoll(generation: number, startedAt: number, retryNow: boolean): void {
-		if (!this.connected) return;
+		if (!this.connected) {
+			this.refreshing = false;
+			return;
+		}
 		if (this.refreshQueued) {
 			this.refreshQueued = false;
 			this.triggerSerialPoll(generation);
 			return;
 		}
-		if (this.paused) return;
+		this.refreshing = false;
 		const delay = retryNow ? 0 : Math.max(0, this.intervalMs - (Date.now() - startedAt));
 		this.scheduleSerialPoll(generation, delay);
 	}

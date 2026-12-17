@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { copyToClipboard, formatCopyLabel } from './clipboard';
-import { createMonitorModel } from './model.svelte';
+import { createMonitorModel, parseAddressQueryParam } from './model.svelte';
 import { RDL_STORAGE_KEY, SETTINGS_STORAGE_KEY } from './preferences';
 
 class MemoryStorage implements Storage {
@@ -73,16 +73,22 @@ describe('createMonitorModel', () => {
 		expect(storage.writes).not.toContain(RDL_STORAGE_KEY);
 	});
 
-	it('controls LogStore visibility and rawLogEnabled from activeTab', () => {
+	it('controls LogStore visibility and rawLogEnabled from activeTab and logMode', () => {
 		const storage = new MemoryStorage();
 		const model = createMonitorModel({ storage, serial: null });
 
 		model.session.log.append('00: 01 02\n');
+		expect(model.logMode).toBe('events');
 		expect(model.session.log.lineCount).toBe(0);
 		expect(model.session.rawLogEnabled).toBe(false);
 
 		model.setActiveTab('log');
 		expect(model.activeTab).toBe('log');
+		expect(model.session.log.lineCount).toBe(0);
+		expect(model.session.rawLogEnabled).toBe(false);
+
+		model.setLogMode('raw');
+		expect(model.logMode).toBe('raw');
 		expect(model.session.log.lineCount).toBe(1);
 		expect(model.session.rawLogEnabled).toBe(true);
 
@@ -94,6 +100,71 @@ describe('createMonitorModel', () => {
 
 		model.session.log.append('10: 03 04\n');
 		expect(model.session.log.lineCount).toBe(1);
+
+		model.dispose();
+	});
+
+	it('parses ?addr= on initBrowser and syncs ?addr= via history.replaceState preserving query params', () => {
+		const replaceCalls: string[] = [];
+		const mockLocation = {
+			pathname: '/',
+			search: '?host=10.0.0.1&slot=1&addr=0x2A',
+			hash: ''
+		};
+		vi.stubGlobal('window', {
+			location: mockLocation,
+			history: {
+				state: null,
+				replaceState: (_state: unknown, _unused: string, url: string) => {
+					replaceCalls.push(url);
+					const qIndex = url.indexOf('?');
+					mockLocation.search = qIndex >= 0 ? url.slice(qIndex) : '';
+				}
+			}
+		});
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(() => new Promise(() => undefined))
+		);
+
+		expect(parseAddressQueryParam('0x2A')).toBe(0x2a);
+		expect(parseAddressQueryParam('42')).toBe(42);
+		expect(parseAddressQueryParam('0x100')).toBeNull();
+		expect(parseAddressQueryParam('bad')).toBeNull();
+
+		const model = createMonitorModel({ storage: new MemoryStorage(), serial: null });
+		model.initBrowser();
+		expect(model.selectedAddress).toBe(0x2a);
+
+		model.selectAddress(0x14);
+		expect(replaceCalls.at(-1)).toBe('/?host=10.0.0.1&slot=1&addr=0x14');
+		model.dispose();
+	});
+
+	it('stages, auto-clears, toggles bits, and discards drafts cleanly', () => {
+		const model = createMonitorModel({ storage: new MemoryStorage(), serial: null });
+		const bytes = new Uint8Array(256);
+		bytes[0x05] = 0x10;
+		model.session.frame.commit(bytes, 1_000);
+		model.selectAddress(0x05);
+
+		model.setDraft(0x11);
+		expect(model.draft).toBe(0x11);
+
+		model.setDraft(0x10);
+		expect(model.draft).toBeNull();
+
+		model.toggleDraftBit(0);
+		expect(model.draft).toBe(0x11);
+
+		model.toggleDraftBit(0);
+		expect(model.draft).toBeNull();
+
+		model.stageHistoryValue(0x22);
+		expect(model.draft).toBe(0x22);
+
+		model.selectAddress(0x06);
+		expect(model.draft).toBeNull();
 
 		model.dispose();
 	});
