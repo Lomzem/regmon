@@ -156,7 +156,7 @@ function createDeferredFile(name: string): {
 }
 
 describe('EMPTY_CATALOG and buildRegisterCatalog', () => {
-	it('provides an empty 256-slot catalog whose default search returns 0x00..0x13', () => {
+	it('provides an empty 256-slot catalog whose default search returns all 256 addresses and honors explicit limits', () => {
 		expect(EMPTY_CATALOG.revision).toBe(0);
 		expect(EMPTY_CATALOG.mappedCount).toBe(0);
 		expect(EMPTY_CATALOG.byAddress).toHaveLength(256);
@@ -164,25 +164,41 @@ describe('EMPTY_CATALOG and buildRegisterCatalog', () => {
 		expect(EMPTY_CATALOG.register(0x2a)).toBeNull();
 
 		const initial = EMPTY_CATALOG.search('');
-		expect(initial).toHaveLength(20);
+		expect(initial).toHaveLength(256);
 		expect(initial[0]).toEqual({
 			address: 0x00,
 			name: null,
 			matchedField: null,
 			matchedEnum: null
 		});
-		expect(initial[19]).toEqual({
-			address: 0x13,
+		expect(initial[255]).toEqual({
+			address: 0xff,
 			name: null,
 			matchedField: null,
 			matchedEnum: null
 		});
+		expect(EMPTY_CATALOG.search('', 12)).toHaveLength(12);
 		expect(EMPTY_CATALOG.search('0x2a')[0]).toEqual({
 			address: 0x2a,
 			name: null,
 			matchedField: null,
 			matchedEnum: null
 		});
+	});
+
+	it('returns all 225+ mapped registers on empty search by default', () => {
+		const regs = Array.from({ length: 230 }, (_, index) => ({
+			address: index,
+			name: `REG_${index.toString(16).toUpperCase().padStart(2, '0')}`,
+			width: 8 as const,
+			fields: []
+		}));
+		const catalog = buildRegisterCatalog(regs, 1);
+		const hits = catalog.search('');
+		expect(hits).toHaveLength(230);
+		expect(hits[0]?.address).toBe(0);
+		expect(hits[229]?.address).toBe(229);
+		expect(catalog.search('', 20)).toHaveLength(20);
 	});
 
 	it('builds O(1) address lookup, bit owners, and enum lookup maps once per RDL', () => {

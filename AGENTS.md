@@ -5,6 +5,7 @@
 | Non-Bun tooling, lockfiles, or legacy dirs            | `tools/check-repo.ts`, `lefthook.yml`                                                                                                 |
 | `try/catch`, `any`/unsafe types, nesting > 2          | `.oxlintrc.json` (`regmon/no-try`, `typescript/no-explicit-any`, `eslint/max-depth`)                                                  |
 | Arbitrary Tailwind values or raw hex colors           | `.oxlintrc.json` (`@shadcn/lint`), `tools/check-repo.ts`                                                                              |
+| Orphan foreground tokens or low-contrast theme pairs  | `tools/ui-contrast.ts`, `tools/ui-contrast.spec.ts`, `tools/check-repo.ts`                                                            |
 | UI prose, subtitles, or RDL warning displays          | `tools/ui-prose.ts`, `tools/ui-prose.spec.ts`, `tools/check-repo.ts`                                                                  |
 | Long-name truncation or unreadable field/enum labels  | `tools/ui-truncation.ts`, `tools/ui-truncation.spec.ts`, `src/routes/legibility.svelte.spec.ts`, `tools/check-repo.ts`                |
 | Layout shifts, layout keyframes, ticking badges       | `tools/layout-stability.ts`, `tools/layout-stability.spec.ts`, `src/routes/layout-stability.svelte.spec.ts`                           |

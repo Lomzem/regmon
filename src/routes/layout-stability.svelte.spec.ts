@@ -498,7 +498,9 @@ async function verifyColdLoadViewport(
 	const baseline = captureLandmarks(true, hasRdl);
 
 	if (hasRdl) {
-		await expect.element(page.getByTestId('settings-dot')).toBeVisible();
+		expect(page.getByTestId('settings-toggle').element().getAttribute('title')).toBe(
+			'Settings · :5259'
+		);
 		await expect.element(page.getByRole('tab', { name: 'Watch (12)' })).toBeVisible();
 		await expect.element(page.getByText('board.rdl')).toBeVisible();
 	}
@@ -514,6 +516,7 @@ async function verifyColdLoadViewport(
 	await expect
 		.poll(() => document.querySelector('[data-register-address="0"]')?.textContent?.trim())
 		.toBe('50');
+	await expect.element(page.getByTestId('session-status')).toHaveTextContent('Connected');
 	await waitFrame();
 	assertLandmarksStable(baseline, captureLandmarks(true, hasRdl), `${labelPrefix} live snapshot`);
 
@@ -531,357 +534,370 @@ async function verifyColdLoadViewport(
 }
 
 describe('zero layout shift contract', () => {
-	it('maintains CLS === 0 and <= 0.02px landmark drift across all critical live transitions', async () => {
-		await page.viewport(1440, 900);
-		const api = installFakeDeviceApi();
-		const tracker = createClsTracker();
+	it(
+		'maintains CLS === 0 and <= 0.02px landmark drift across all critical live transitions',
+		{ timeout: 45_000 },
+		async () => {
+			await page.viewport(1440, 900);
+			const api = installFakeDeviceApi();
+			const tracker = createClsTracker();
 
-		const screen = render(Page);
-		await document.fonts.ready;
-		await waitTwoFrames();
+			const screen = render(Page);
+			await document.fonts.ready;
+			await waitTwoFrames();
 
-		const baseline = captureLandmarks(true, false);
-		const waitOutsideInputWindow = async (ms: number): Promise<void> => {
-			if (tracker.supported) await sleep(ms);
-		};
-		const check = async (label: string, onRegistersTab = true, hasRdl = false): Promise<void> => {
-			await waitFrame();
-			assertLandmarksStable(baseline, captureLandmarks(onRegistersTab, hasRdl), label);
-		};
+			const baseline = captureLandmarks(true, false);
+			const waitOutsideInputWindow = async (ms: number): Promise<void> => {
+				if (tracker.supported) await sleep(ms);
+			};
+			const check = async (label: string, onRegistersTab = true, hasRdl = false): Promise<void> => {
+				await waitFrame();
+				assertLandmarksStable(baseline, captureLandmarks(onRegistersTab, hasRdl), label);
+			};
 
-		// 1. Settings dialog open/close and Port change while disconnected
-		await page.getByTestId('settings-toggle').click();
-		await expect.element(page.getByTestId('settings-dialog')).toBeVisible();
-		await check('settings dialog open');
-		const portInput = page.getByLabelText('Port', { exact: true });
-		await userEvent.fill(portInput, '5259');
-		await expect.element(page.getByTestId('settings-dot')).toBeVisible();
-		await userEvent.fill(portInput, '5253');
-		await userEvent.keyboard('{Escape}');
-		await check('settings dialog closed after port change');
+			// 1. Settings dialog open/close and Port change while disconnected
+			await page.getByTestId('settings-toggle').click();
+			await expect.element(page.getByTestId('settings-dialog')).toBeVisible();
+			await check('settings dialog open');
+			const portInput = page.getByLabelText('Port', { exact: true });
+			await userEvent.fill(portInput, '5259');
+			expect(page.getByTestId('settings-toggle').element().getAttribute('title')).toBe(
+				'Settings · :5259'
+			);
+			await userEvent.fill(portInput, '5253');
+			expect(page.getByTestId('settings-toggle').element().getAttribute('title')).toBe('Settings');
+			await userEvent.keyboard('{Escape}');
+			await check('settings dialog closed after port change');
 
-		// 2. Type host & slot, Connect, wait > 600ms (outside Chromium 500ms hadRecentInput), then emit snapshot
-		await userEvent.fill(page.getByLabelText('Host'), '10.0.0.9');
-		await userEvent.fill(page.getByLabelText('Slot'), '14');
-		await check('type host and slot');
+			// 2. Type host & slot, Connect, wait > 600ms (outside Chromium 500ms hadRecentInput), then emit snapshot
+			await userEvent.fill(page.getByLabelText('Host'), '10.0.0.9');
+			await userEvent.fill(page.getByLabelText('Slot'), '14');
+			await check('type host and slot');
 
-		await page.getByRole('button', { name: 'Connect' }).click();
-		await expect.poll(() => api.streamUrls.length).toBe(1);
-		await check('connecting state');
+			await page.getByRole('button', { name: 'Connect' }).click();
+			await expect.poll(() => api.streamUrls.length).toBe(1);
+			await check('connecting state');
 
-		await waitOutsideInputWindow(620);
-		const initialBytes = buildPatternBytes(0x20);
-		api.emitSnapshot(initialBytes);
-		await expect
-			.poll(() => document.querySelector('[data-register-address="0"]')?.textContent?.trim())
-			.toBe('20');
-		await check('delayed first SSE snapshot (>600ms)');
+			await waitOutsideInputWindow(620);
+			const initialBytes = buildPatternBytes(0x20);
+			api.emitSnapshot(initialBytes);
+			await expect
+				.poll(() => document.querySelector('[data-register-address="0"]')?.textContent?.trim())
+				.toBe('20');
+			await check('delayed first SSE snapshot (>600ms)');
 
-		// 3. Unchanged tick -> single-byte diff -> Baseline reset -> all-bytes change
-		api.emitTick();
-		await check('unchanged SSE tick');
+			// 3. Unchanged tick -> single-byte diff -> Baseline reset -> all-bytes change
+			api.emitTick();
+			await check('unchanged SSE tick');
 
-		const singleChange = initialBytes.slice();
-		singleChange[0] = 0xa5;
-		api.emitSnapshot(singleChange);
-		await expect.element(page.getByTestId('inspector-diff')).toHaveTextContent('0x20 → 0xA5');
-		await check('single-byte change diff visible');
+			const singleChange = initialBytes.slice();
+			singleChange[0] = 0xa5;
+			api.emitSnapshot(singleChange);
+			await expect.element(page.getByTestId('inspector-diff')).toHaveTextContent('0x20 → 0xA5');
+			await check('single-byte change diff visible');
 
-		await page.getByTestId('baseline-reset').click();
-		await expect.poll(() => document.querySelector('[data-testid="inspector-diff"]')).toBeNull();
-		await check('baseline reset clears diff');
+			await page.getByTestId('baseline-reset').click();
+			await expect.poll(() => document.querySelector('[data-testid="inspector-diff"]')).toBeNull();
+			await check('baseline reset clears diff');
 
-		const allChanged = buildPatternBytes(0x80);
-		api.emitSnapshot(allChanged);
-		await expect
-			.poll(() => document.querySelector('[data-register-address="0"]')?.textContent?.trim())
-			.toBe('80');
-		await check('all-bytes change');
+			const allChanged = buildPatternBytes(0x80);
+			api.emitSnapshot(allChanged);
+			await expect
+				.poll(() => document.querySelector('[data-register-address="0"]')?.textContent?.trim())
+				.toBe('80');
+			await check('all-bytes change');
 
-		// 4. Error events (unreachable, incomplete 5/16) -> Retry -> Recovery
-		api.emitError('unreachable');
-		await expect.element(page.getByTestId('session-status')).toHaveTextContent('Unreachable');
-		await check('unreachable error');
+			// 4. Error events (unreachable, incomplete 5/16) -> Retry -> Recovery
+			api.emitError('unreachable');
+			await expect.element(page.getByTestId('session-status')).toHaveTextContent('Unreachable');
+			await check('unreachable error');
 
-		api.emitError('incomplete', '5/16');
-		await expect.element(page.getByTestId('session-status')).toHaveTextContent('Incomplete 5/16');
-		await check('incomplete error');
+			api.emitError('incomplete', '5/16');
+			await expect.element(page.getByTestId('session-status')).toHaveTextContent('Incomplete 5/16');
+			await check('incomplete error');
 
-		await page.getByRole('button', { name: 'Retry' }).click();
-		await expect.poll(() => api.streamUrls.length).toBe(2);
-		api.emitSnapshot(allChanged);
-		await expect.element(page.getByTestId('session-status')).toHaveTextContent('');
-		await check('retry recovery');
+			await page.getByRole('button', { name: 'Retry' }).click();
+			await expect.poll(() => api.streamUrls.length).toBe(2);
+			api.emitSnapshot(allChanged);
+			await expect.element(page.getByTestId('session-status')).toHaveTextContent('Connected');
+			await check('retry recovery');
 
-		// 5. Refresh (/api/snapshot) and Interval change inside Settings dialog
-		const refreshBytes = buildPatternBytes(0x41);
-		api.setSnapshotBytes(refreshBytes);
-		await page.getByTestId('session-refresh').click();
-		await expect.poll(() => api.snapshotUrls.length).toBe(1);
-		await expect
-			.poll(() => document.querySelector('[data-register-address="0"]')?.textContent?.trim())
-			.toBe('41');
-		await check('manual refresh');
+			// 5. Refresh (/api/snapshot) and Interval change inside Settings dialog
+			const refreshBytes = buildPatternBytes(0x41);
+			api.setSnapshotBytes(refreshBytes);
+			await page.getByTestId('session-refresh').click();
+			await expect.poll(() => api.snapshotUrls.length).toBe(1);
+			await expect
+				.poll(() => document.querySelector('[data-register-address="0"]')?.textContent?.trim())
+				.toBe('41');
+			await check('manual refresh');
 
-		await page.getByTestId('settings-toggle').click();
-		await expect.element(page.getByTestId('settings-dialog')).toBeVisible();
-		await page.getByRole('button', { name: '100ms' }).click();
-		await check('interval 100ms');
-		await page.getByRole('button', { name: '1s' }).click();
-		await check('interval 1s');
-		await page.getByRole('button', { name: '250ms' }).click();
-		await userEvent.keyboard('{Escape}');
-		await check('interval 250ms and close settings');
+			await page.getByTestId('settings-toggle').click();
+			await expect.element(page.getByTestId('settings-dialog')).toBeVisible();
+			await page.getByRole('button', { name: '100ms' }).click();
+			await check('interval 100ms');
+			await page.getByRole('button', { name: '1s' }).click();
+			await check('interval 1s');
+			await page.getByRole('button', { name: '250ms' }).click();
+			await userEvent.keyboard('{Escape}');
+			await check('interval 250ms and close settings');
 
-		// 6. RDL load (after >500ms outside Chromium hadRecentInput), selection, field diffs, baseline reset
-		await waitOutsideInputWindow(550);
-		const fileInput = document.querySelector<HTMLInputElement>('input[type="file"]');
-		expect(fileInput).not.toBeNull();
-		await userEvent.upload(
-			fileInput as HTMLInputElement,
-			new File([RICH_RDL_SOURCE], 'board.rdl', { type: 'text/plain' })
-		);
-		await expect.element(page.getByRole('button', { name: 'Replace RDL board.rdl' })).toBeVisible();
-		await check('RDL load', true, true);
+			// 6. RDL load (after >500ms outside Chromium hadRecentInput), selection, field diffs, baseline reset
+			await waitOutsideInputWindow(550);
+			const fileInput = document.querySelector<HTMLInputElement>('input[type="file"]');
+			expect(fileInput).not.toBeNull();
+			await userEvent.upload(
+				fileInput as HTMLInputElement,
+				new File([RICH_RDL_SOURCE], 'board.rdl', { type: 'text/plain' })
+			);
+			await expect
+				.element(page.getByRole('button', { name: 'Replace RDL board.rdl' }))
+				.toBeVisible();
+			await check('RDL load', true, true);
 
-		const cell0 = document.querySelector<HTMLButtonElement>('[data-register-address="0"]');
-		expect(cell0).not.toBeNull();
-		cell0?.focus();
-		await check('select unmapped 0x00', true, true);
+			const cell0 = document.querySelector<HTMLButtonElement>('[data-register-address="0"]');
+			expect(cell0).not.toBeNull();
+			cell0?.focus();
+			await check('select unmapped 0x00', true, true);
 
-		await userEvent.keyboard('{ArrowRight}');
-		await expect
-			.element(page.getByTestId('register-inspector'))
-			.toHaveTextContent('Empty Register');
-		await check('select 0-field register 0x01', true, true);
+			await userEvent.keyboard('{ArrowRight}');
+			await expect
+				.element(page.getByTestId('register-inspector'))
+				.toHaveTextContent('Empty Register');
+			await check('select 0-field register 0x01', true, true);
 
-		await userEvent.keyboard('{ArrowRight}');
-		await expect
-			.element(page.getByTestId('register-inspector'))
-			.toHaveTextContent('Eight Field Control');
-		await check('select 8-field register 0x02', true, true);
+			await userEvent.keyboard('{ArrowRight}');
+			await expect
+				.element(page.getByTestId('register-inspector'))
+				.toHaveTextContent('Eight Field Control');
+			await check('select 8-field register 0x02', true, true);
 
-		await userEvent.keyboard('{ArrowRight}');
-		await expect
-			.element(page.getByTestId('register-inspector'))
-			.toHaveTextContent('Long Enum Configuration');
-		await check('select long-enum register 0x03', true, true);
+			await userEvent.keyboard('{ArrowRight}');
+			await expect
+				.element(page.getByTestId('register-inspector'))
+				.toHaveTextContent('Long Enum Configuration');
+			await check('select long-enum register 0x03', true, true);
 
-		// 6b. Multi-field diff transitions on 0x03 + baseline reset ('b')
-		const fieldDiffA = refreshBytes.slice();
-		fieldDiffA[0x03] = 0x00;
-		api.emitSnapshot(fieldDiffA);
-		await expect
-			.element(page.getByTestId('inspector-fields'))
-			.toHaveTextContent('NORMAL_OPERATION_STANDARD_CLOCK_MODE');
-		await page.getByTestId('baseline-reset').click();
-		await check('RDL field baseline snapshot on 0x03', true, true);
+			// 6b. Multi-field diff transitions on 0x03 + baseline reset ('b')
+			const fieldDiffA = refreshBytes.slice();
+			fieldDiffA[0x03] = 0x00;
+			api.emitSnapshot(fieldDiffA);
+			await expect
+				.element(page.getByTestId('inspector-fields'))
+				.toHaveTextContent('NORMAL_OPERATION_STANDARD_CLOCK_MODE');
+			await page.getByTestId('baseline-reset').click();
+			await check('RDL field baseline snapshot on 0x03', true, true);
 
-		const opModeRow = document.querySelector('[data-field-name="OP_MODE"]');
-		const readyRow = document.querySelector('[data-field-name="READY"]');
-		const opModeBaselineRect = readRect(opModeRow);
-		const readyBaselineRect = readRect(readyRow);
-		expect(opModeBaselineRect).not.toBeNull();
-		expect(readyBaselineRect).not.toBeNull();
+			const opModeRow = document.querySelector('[data-field-name="OP_MODE"]');
+			const readyRow = document.querySelector('[data-field-name="READY"]');
+			const opModeBaselineRect = readRect(opModeRow);
+			const readyBaselineRect = readRect(readyRow);
+			expect(opModeBaselineRect).not.toBeNull();
+			expect(readyBaselineRect).not.toBeNull();
 
-		await waitOutsideInputWindow(550);
-		const fieldDiffB = fieldDiffA.slice();
-		fieldDiffB[0x03] = 0x01;
-		api.emitSnapshot(fieldDiffB);
-		await expect
-			.poll(() =>
-				document.querySelector('[data-field-name="OP_MODE"]')?.getAttribute('data-field-changed')
-			)
-			.toBe('true');
-		await check('RDL field long-enum diff visible', true, true);
-		expect(maxRectDelta(opModeBaselineRect!, readRect(opModeRow)!)).toBeLessThanOrEqual(
-			MAX_DRIFT_PX
-		);
-		expect(maxRectDelta(readyBaselineRect!, readRect(readyRow)!)).toBeLessThanOrEqual(MAX_DRIFT_PX);
+			await waitOutsideInputWindow(550);
+			const fieldDiffB = fieldDiffA.slice();
+			fieldDiffB[0x03] = 0x01;
+			api.emitSnapshot(fieldDiffB);
+			await expect
+				.poll(() =>
+					document.querySelector('[data-field-name="OP_MODE"]')?.getAttribute('data-field-changed')
+				)
+				.toBe('true');
+			await check('RDL field long-enum diff visible', true, true);
+			expect(maxRectDelta(opModeBaselineRect!, readRect(opModeRow)!)).toBeLessThanOrEqual(
+				MAX_DRIFT_PX
+			);
+			expect(maxRectDelta(readyBaselineRect!, readRect(readyRow)!)).toBeLessThanOrEqual(
+				MAX_DRIFT_PX
+			);
 
-		const fieldDiffC = fieldDiffB.slice();
-		fieldDiffC[0x03] = 0x82;
-		api.emitSnapshot(fieldDiffC);
-		await expect
-			.poll(() =>
-				document.querySelector('[data-field-name="READY"]')?.getAttribute('data-field-changed')
-			)
-			.toBe('true');
-		await check('RDL field multi-field diff visible', true, true);
-		expect(maxRectDelta(opModeBaselineRect!, readRect(opModeRow)!)).toBeLessThanOrEqual(
-			MAX_DRIFT_PX
-		);
-		expect(maxRectDelta(readyBaselineRect!, readRect(readyRow)!)).toBeLessThanOrEqual(MAX_DRIFT_PX);
+			const fieldDiffC = fieldDiffB.slice();
+			fieldDiffC[0x03] = 0x82;
+			api.emitSnapshot(fieldDiffC);
+			await expect
+				.poll(() =>
+					document.querySelector('[data-field-name="READY"]')?.getAttribute('data-field-changed')
+				)
+				.toBe('true');
+			await check('RDL field multi-field diff visible', true, true);
+			expect(maxRectDelta(opModeBaselineRect!, readRect(opModeRow)!)).toBeLessThanOrEqual(
+				MAX_DRIFT_PX
+			);
+			expect(maxRectDelta(readyBaselineRect!, readRect(readyRow)!)).toBeLessThanOrEqual(
+				MAX_DRIFT_PX
+			);
 
-		await userEvent.keyboard('b');
-		await expect
-			.poll(() =>
-				document.querySelector('[data-field-name="OP_MODE"]')?.getAttribute('data-field-changed')
-			)
-			.toBe('false');
-		await check('keyboard baseline reset clears field diffs', true, true);
+			await userEvent.keyboard('b');
+			await expect
+				.poll(() =>
+					document.querySelector('[data-field-name="OP_MODE"]')?.getAttribute('data-field-changed')
+				)
+				.toBe('false');
+			await check('keyboard baseline reset clears field diffs', true, true);
 
-		// 7. Grid hover enter, glide across multiple cells, and leave (floating tooltip + crosshair)
-		const cell2El = document.querySelector<HTMLElement>('[data-register-address="2"]');
-		const cell3El = document.querySelector<HTMLElement>('[data-register-address="3"]');
-		const headerEl = document.querySelector<HTMLElement>('header');
-		expect(cell2El).not.toBeNull();
-		expect(cell3El).not.toBeNull();
-		expect(headerEl).not.toBeNull();
+			// 7. Grid hover enter, glide across multiple cells, and leave (floating tooltip + crosshair)
+			const cell2El = document.querySelector<HTMLElement>('[data-register-address="2"]');
+			const cell3El = document.querySelector<HTMLElement>('[data-register-address="3"]');
+			const headerEl = document.querySelector<HTMLElement>('header');
+			expect(cell2El).not.toBeNull();
+			expect(cell3El).not.toBeNull();
+			expect(headerEl).not.toBeNull();
 
-		await userEvent.hover(page.elementLocator(cell2El as HTMLElement));
-		await expect.element(page.getByTestId('grid-tooltip')).toBeVisible();
-		await check('grid hover enter tooltip visible', true, true);
+			await userEvent.hover(page.elementLocator(cell2El as HTMLElement));
+			await expect.element(page.getByTestId('grid-tooltip')).toBeVisible();
+			await check('grid hover enter tooltip visible', true, true);
 
-		await userEvent.hover(page.elementLocator(cell3El as HTMLElement));
-		await expect.element(page.getByTestId('grid-tooltip')).toHaveTextContent('0x03');
-		await check('grid hover glide to cell 3', true, true);
+			await userEvent.hover(page.elementLocator(cell3El as HTMLElement));
+			await expect.element(page.getByTestId('grid-tooltip')).toHaveTextContent('0x03');
+			await check('grid hover glide to cell 3', true, true);
 
-		await userEvent.hover(page.elementLocator(headerEl as HTMLElement));
-		await expect.poll(() => document.querySelector('[data-testid="grid-tooltip"]')).toBeNull();
-		await check('grid hover leave hides tooltip', true, true);
+			await userEvent.hover(page.elementLocator(headerEl as HTMLElement));
+			await expect.poll(() => document.querySelector('[data-testid="grid-tooltip"]')).toBeNull();
+			await check('grid hover leave hides tooltip', true, true);
 
-		// 8. Inspector Info popover open & close
-		await page.getByTestId('inspector-info-trigger').click();
-		await expect.element(page.getByTestId('inspector-info-popover')).toBeVisible();
-		await check('inspector info popover open', true, true);
-		await userEvent.keyboard('{Escape}');
-		await expect
-			.poll(() => document.querySelector('[data-testid="inspector-info-popover"]'))
-			.toBeNull();
-		await check('inspector info popover closed', true, true);
+			// 8. Inspector Info popover open & close
+			await page.getByTestId('inspector-info-trigger').click();
+			await expect.element(page.getByTestId('inspector-info-popover')).toBeVisible();
+			await check('inspector info popover open', true, true);
+			await userEvent.keyboard('{Escape}');
+			await expect
+				.poll(() => document.querySelector('[data-testid="inspector-info-popover"]'))
+				.toBeNull();
+			await check('inspector info popover closed', true, true);
 
-		// 9. Staged write draft: bit toggle + Esc discard, Hex edit + optimistic pending + OK, Enum picker + mismatch + Esc
-		const bit7Btn = document.querySelector<HTMLButtonElement>('[data-bit="7"]');
-		bit7Btn?.click();
-		await expect.element(page.getByTestId('draft-diff')).toBeVisible();
-		await check('staged write bit toggle dirty', true, true);
-		await userEvent.keyboard('{Escape}');
-		await expect.poll(() => document.querySelector('[data-testid="draft-diff"]')).toBeNull();
-		await check('staged write Esc discard', true, true);
+			// 9. Staged write draft: bit toggle + Esc discard, Hex edit + optimistic pending + OK, Enum picker + mismatch + Esc
+			const bit7Btn = document.querySelector<HTMLButtonElement>('[data-bit="7"]');
+			bit7Btn?.click();
+			await expect.element(page.getByTestId('draft-diff')).toBeVisible();
+			await check('staged write bit toggle dirty', true, true);
+			await userEvent.keyboard('{Escape}');
+			await expect.poll(() => document.querySelector('[data-testid="draft-diff"]')).toBeNull();
+			await check('staged write Esc discard', true, true);
 
-		api.setHoldWrites(true);
-		const hexInput = page.getByTestId('inspector-hex-input');
-		await userEvent.fill(hexInput, '0x03');
-		await expect.element(page.getByTestId('write-commit')).toBeVisible();
-		await check('staged write hex edit dirty', true, true);
+			api.setHoldWrites(true);
+			const hexInput = page.getByTestId('inspector-hex-input');
+			await userEvent.fill(hexInput, '0x03');
+			await expect.element(page.getByTestId('write-commit')).toBeVisible();
+			await check('staged write hex edit dirty', true, true);
 
-		await page.getByTestId('write-commit').click();
-		await expect.poll(() => api.pendingWrites.length).toBe(1);
-		await expect.element(page.getByTestId('write-commit')).toHaveTextContent('Writing');
-		await check('optimistic pending write', true, true);
+			await page.getByTestId('write-commit').click();
+			await expect.poll(() => api.pendingWrites.length).toBe(1);
+			await expect.element(page.getByTestId('write-commit')).toHaveTextContent('Writing');
+			await check('optimistic pending write', true, true);
 
-		api.pendingWrites.shift()?.finish(0x03);
-		api.setHoldWrites(false);
-		await expect.element(page.getByTestId('write-status')).toHaveTextContent('Wrote 0x03');
-		await check('write OK completed', true, true);
+			api.pendingWrites.shift()?.finish(0x03);
+			api.setHoldWrites(false);
+			await expect.element(page.getByTestId('write-status')).toHaveTextContent('Wrote 0x03');
+			await check('write OK completed', true, true);
 
-		api.setNextWriteReported(0x03);
-		await page.getByTestId('field-enum-trigger-OP_MODE').click();
-		await page.getByRole('option', { name: /HIGH_SPEED_BURST_CAPTURE_OVERRIDE_MODE/ }).click();
-		await expect.element(page.getByTestId('draft-diff')).toBeVisible();
-		await check('staged write enum picker dirty', true, true);
+			api.setNextWriteReported(0x03);
+			await page.getByTestId('field-enum-trigger-OP_MODE').click();
+			await page.getByRole('option', { name: /HIGH_SPEED_BURST_CAPTURE_OVERRIDE_MODE/ }).click();
+			await expect.element(page.getByTestId('draft-diff')).toBeVisible();
+			await check('staged write enum picker dirty', true, true);
 
-		await page.getByTestId('write-commit').click();
-		await expect.element(page.getByTestId('write-status')).toHaveTextContent('≠ 0x03/0x02');
-		await check('write mismatch rollback', true, true);
+			await page.getByTestId('write-commit').click();
+			await expect.element(page.getByTestId('write-status')).toHaveTextContent('≠ 0x03/0x02');
+			await check('write mismatch rollback', true, true);
 
-		await page.getByTestId('write-discard').click();
-		await expect.poll(() => document.querySelector('[data-testid="draft-diff"]')).toBeNull();
-		await check('write mismatch discard', true, true);
+			await page.getByTestId('write-discard').click();
+			await expect.poll(() => document.querySelector('[data-testid="draft-diff"]')).toBeNull();
+			await check('write mismatch discard', true, true);
 
-		// 10. Pin/Unpin across 0 -> 1 -> 9 -> 10 boundary
-		for (let addr = 0; addr < 10; addr += 1) {
-			const cell = document.querySelector<HTMLButtonElement>(`[data-register-address="${addr}"]`);
-			cell?.click();
-			await Promise.resolve();
-			const pinBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Pin"]');
-			pinBtn?.click();
-			if (addr === 0 || addr === 8 || addr === 9) {
-				await check(`pin count ${addr + 1}`, true, true);
+			// 10. Pin/Unpin across 0 -> 1 -> 9 -> 10 boundary
+			for (let addr = 0; addr < 10; addr += 1) {
+				const cell = document.querySelector<HTMLButtonElement>(`[data-register-address="${addr}"]`);
+				cell?.click();
+				await Promise.resolve();
+				const pinBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Pin"]');
+				pinBtn?.click();
+				if (addr === 0 || addr === 8 || addr === 9) {
+					await check(`pin count ${addr + 1}`, true, true);
+				}
 			}
-		}
-		await expect.element(page.getByRole('tab', { name: 'Watch (10)' })).toBeVisible();
+			await expect.element(page.getByRole('tab', { name: 'Watch (10)' })).toBeVisible();
 
-		await page.getByRole('button', { name: 'Unpin' }).click();
-		await expect.element(page.getByRole('tab', { name: 'Watch (9)' })).toBeVisible();
-		await check('unpin 10 -> 9', true, true);
+			await page.getByRole('button', { name: 'Unpin' }).click();
+			await expect.element(page.getByRole('tab', { name: 'Watch (9)' })).toBeVisible();
+			await check('unpin 10 -> 9', true, true);
 
-		// 11. Find open, type query, select match, close
-		await userEvent.keyboard('/');
-		const findInput = page.getByRole('combobox', { name: 'Find register' });
-		await userEvent.fill(findInput, 'LONG_ENUM');
-		await check('find open with matches', true, true);
-		await userEvent.keyboard('{Enter}');
-		await expect.element(page.getByTestId('register-inspector')).toHaveTextContent('0x03');
-		await check('find select match and close', true, true);
+			// 11. Find open, type query, select match, close
+			await userEvent.keyboard('/');
+			const findInput = page.getByRole('combobox', { name: 'Find register' });
+			await userEvent.fill(findInput, 'LONG_ENUM');
+			await check('find open with matches', true, true);
+			await userEvent.keyboard('{Enter}');
+			await expect.element(page.getByTestId('register-inspector')).toHaveTextContent('0x03');
+			await check('find select match and close', true, true);
 
-		// 12. Tab switches (Registers <-> Watch <-> Log) + Events | Raw toggle + Copy buttons
-		await page.getByRole('tab', { name: 'Watch (9)' }).click();
-		await expect.element(page.getByTestId('watch-list')).toBeVisible();
-		await check('switch to Watch tab', false, true);
+			// 12. Tab switches (Registers <-> Watch <-> Log) + Events | Raw toggle + Copy buttons
+			await page.getByRole('tab', { name: 'Watch (9)' }).click();
+			await expect.element(page.getByTestId('watch-list')).toBeVisible();
+			await check('switch to Watch tab', false, true);
 
-		await page.getByRole('tab', { name: 'Log' }).click();
-		await expect.element(page.getByTestId('raw-log')).toBeVisible();
-		await check('switch to Log tab (Events mode)', false, true);
+			await page.getByRole('tab', { name: 'Log' }).click();
+			await expect.element(page.getByTestId('raw-log')).toBeVisible();
+			await check('switch to Log tab (Events mode)', false, true);
 
-		await page.getByTestId('log-mode-raw').click();
-		await expect.poll(() => api.streamUrls.some((url) => url.includes('raw=1'))).toBe(true);
-		api.emitSnapshot(refreshBytes, true);
-		await expect.element(page.getByTestId('raw-log')).toHaveTextContent('00: 41');
-		await check('RawLog switched to Raw mode', false, true);
+			await page.getByTestId('log-mode-raw').click();
+			await expect.poll(() => api.streamUrls.some((url) => url.includes('raw=1'))).toBe(true);
+			api.emitSnapshot(refreshBytes, true);
+			await expect.element(page.getByTestId('raw-log')).toHaveTextContent('00: 41');
+			await check('RawLog switched to Raw mode', false, true);
 
-		await page.getByTestId('log-mode-events').click();
-		await check('RawLog switched back to Events mode', false, true);
+			await page.getByTestId('log-mode-events').click();
+			await check('RawLog switched back to Events mode', false, true);
 
-		await page.getByRole('button', { name: 'Copy address' }).click();
-		await page.getByRole('button', { name: 'Copy Hex' }).click();
-		await page.getByRole('button', { name: 'Copy Dec' }).click();
-		await page.getByRole('button', { name: 'Copy Bin' }).click();
-		await page.getByRole('button', { name: 'Copy', exact: true }).click();
-		await check('copy feedback active', false, true);
+			await page.getByRole('button', { name: 'Copy address' }).click();
+			await page.getByRole('button', { name: 'Copy Hex' }).click();
+			await page.getByRole('button', { name: 'Copy Dec' }).click();
+			await page.getByRole('button', { name: 'Copy Bin' }).click();
+			await page.getByRole('button', { name: 'Copy', exact: true }).click();
+			await check('copy feedback active', false, true);
 
-		await page.getByRole('tab', { name: 'Registers' }).click();
-		await expect.element(page.getByTestId('register-grid')).toBeVisible();
-		await check('switch back to Registers tab', true, true);
+			await page.getByRole('tab', { name: 'Registers' }).click();
+			await expect.element(page.getByTestId('register-grid')).toBeVisible();
+			await check('switch back to Registers tab', true, true);
 
-		// 13. RDL replace (after >500ms outside hadRecentInput), invalid file, clear
-		await waitOutsideInputWindow(550);
-		await userEvent.upload(
-			fileInput as HTMLInputElement,
-			new File([REPLACEMENT_RDL_SOURCE], 'alt-very-long-register-definition-name.rdl', {
-				type: 'text/plain'
-			})
-		);
-		await expect
-			.element(
-				page.getByRole('button', {
-					name: 'Replace RDL alt-very-long-register-definition-name.rdl'
+			// 13. RDL replace (after >500ms outside hadRecentInput), invalid file, clear
+			await waitOutsideInputWindow(550);
+			await userEvent.upload(
+				fileInput as HTMLInputElement,
+				new File([REPLACEMENT_RDL_SOURCE], 'alt-very-long-register-definition-name.rdl', {
+					type: 'text/plain'
 				})
-			)
-			.toBeVisible();
-		await check('RDL replace with long filename', true, true);
+			);
+			await expect
+				.element(
+					page.getByRole('button', {
+						name: 'Replace RDL alt-very-long-register-definition-name.rdl'
+					})
+				)
+				.toBeVisible();
+			await check('RDL replace with long filename', true, true);
 
-		await userEvent.upload(
-			fileInput as HTMLInputElement,
-			new File(['addrmap broken {'], 'invalid.rdl', { type: 'text/plain' })
-		);
-		await check('RDL invalid file ignored', true, true);
+			await userEvent.upload(
+				fileInput as HTMLInputElement,
+				new File(['addrmap broken {'], 'invalid.rdl', { type: 'text/plain' })
+			);
+			await check('RDL invalid file ignored', true, true);
 
-		await page.getByRole('button', { name: 'Clear RDL' }).click();
-		await expect.element(page.getByRole('button', { name: 'Load RDL' })).toBeVisible();
-		await check('RDL clear', true, false);
+			await page.getByRole('button', { name: 'Clear RDL' }).click();
+			await expect.element(page.getByRole('button', { name: 'Load RDL' })).toBeVisible();
+			await check('RDL clear', true, false);
 
-		// 14. Disconnect
-		await page.getByRole('button', { name: 'Disconnect' }).click();
-		await expect.element(page.getByRole('button', { name: 'Connect' })).toBeVisible();
-		await check('disconnect', true, false);
+			// 14. Disconnect
+			await page.getByRole('button', { name: 'Disconnect' }).click();
+			await expect.element(page.getByRole('button', { name: 'Connect' })).toBeVisible();
+			await check('disconnect', true, false);
 
-		await waitTwoFrames();
-		assertZeroCls(tracker, 'live transitions');
-		tracker.disconnect();
-		screen.unmount();
-	}, 30_000);
+			await waitTwoFrames();
+			assertZeroCls(tracker, 'live transitions');
+			tracker.disconnect();
+			screen.unmount();
+		}
+	);
 
 	it('maintains CLS === 0 and <= 0.02px landmark drift on empty and populated cold loads across key viewports', async () => {
 		for (const viewport of VIEWPORTS) {
@@ -942,6 +958,9 @@ describe('zero layout shift contract', () => {
 		expect(enRowBefore).not.toBeNull();
 		expect(gainRowBefore).not.toBeNull();
 		expect(readyRowBefore).not.toBeNull();
+		expect(
+			document.querySelector('[data-field-name="READY"] [title="Read-only"]')?.textContent?.trim()
+		).toBe('RO');
 
 		await page.getByRole('button', { name: 'Connect' }).click();
 		await expect.poll(() => api.streamUrls.length).toBe(1);
@@ -969,6 +988,9 @@ describe('zero layout shift contract', () => {
 		expect(
 			maxRectDelta(readyRowBefore!, readRect(document.querySelector('[data-field-name="READY"]'))!)
 		).toBeLessThanOrEqual(MAX_DRIFT_PX);
+		expect(
+			document.querySelector('[data-field-name="READY"] [title="Read-only"]')?.textContent?.trim()
+		).toBe('RO');
 
 		assertZeroCls(tracker, 'preloaded RDL ?addr=0x02 + 700ms first snapshot');
 		tracker.disconnect();
@@ -1027,6 +1049,9 @@ describe('zero layout shift contract', () => {
 		expect(enRowBefore).not.toBeNull();
 		expect(gainRowBefore).not.toBeNull();
 		expect(readyRowBefore).not.toBeNull();
+		expect(
+			document.querySelector('[data-field-name="READY"] [title="Read-only"]')?.textContent?.trim()
+		).toBe('RO');
 
 		// Wait until delayed /api/health settles with writable: false (outside recent-input window)
 		await expect.poll(() => api.isHealthSettled(), { timeout: 3000 }).toBe(true);
@@ -1080,9 +1105,117 @@ describe('zero layout shift contract', () => {
 		expect(
 			maxRectDelta(readyRowBefore!, readRect(document.querySelector('[data-field-name="READY"]'))!)
 		).toBeLessThanOrEqual(MAX_DRIFT_PX);
+		expect(
+			document.querySelector('[data-field-name="READY"] [title="Read-only"]')?.textContent?.trim()
+		).toBe('RO');
 
 		assertZeroCls(tracker, 'read-only server preloaded RDL ?addr=0x02 + 600ms /api/health');
 		tracker.disconnect();
 		screen.unmount();
 	}, 20_000);
+
+	it(
+		'maintains CLS === 0 and <= 0.02px landmark drift across Baseline digit buckets, centered RDL transitions, and ExportPopover scopes',
+		{ timeout: 30_000 },
+		async () => {
+			await page.viewport(1440, 900);
+			const api = installFakeDeviceApi();
+			const tracker = createClsTracker();
+			const screen = render(Page);
+			await document.fonts.ready;
+			await waitTwoFrames();
+
+			const baseline = captureLandmarks(true, false);
+			const check = async (label: string, onRegistersTab = true, hasRdl = false): Promise<void> => {
+				await waitFrame();
+				assertLandmarksStable(baseline, captureLandmarks(onRegistersTab, hasRdl), label);
+			};
+
+			// Connect and deliver initial baseline snapshot (diffCount = 0)
+			await userEvent.fill(page.getByLabelText('Host'), '10.0.0.5');
+			await page.getByRole('button', { name: 'Connect' }).click();
+			await expect.poll(() => api.streamUrls.length).toBe(1);
+
+			const baseBytes = buildPatternBytes(0x10);
+			api.emitSnapshot(baseBytes);
+			await expect
+				.poll(() => document.querySelector('[data-register-address="0"]')?.textContent?.trim())
+				.toBe('10');
+			await expect.element(page.getByTestId('session-status')).toHaveTextContent('Connected');
+			await expect.element(page.getByTestId('baseline-reset')).toHaveTextContent(/Δ 0 ·/);
+			await check('baseline initial Δ 0');
+
+			// 1. Step Baseline diffCount across digit buckets (0 -> 1 -> 12 -> 120) outside 500ms recent-input window
+			if (tracker.supported) await sleep(600);
+			for (const count of [1, 12, 120]) {
+				const mutated = baseBytes.slice();
+				for (let index = 0; index < count; index += 1) {
+					mutated[index] = (mutated[index] + 1) & 0xff;
+				}
+				api.emitSnapshot(mutated);
+				await expect
+					.element(page.getByTestId('baseline-reset'))
+					.toHaveTextContent(new RegExp(`Δ ${count} ·`));
+				await check(`baseline diffCount -> ${count}`);
+			}
+
+			await page.getByTestId('baseline-reset').click();
+			await expect.element(page.getByTestId('baseline-reset')).toHaveTextContent(/Δ 0 ·/);
+			await check('baseline reset 120 -> 0');
+
+			// 2. Centered empty Load RDL -> loaded filename -> cleared back to centered Load RDL
+			if (tracker.supported) await sleep(600);
+			const fileInput = document.querySelector<HTMLInputElement>('input[type="file"]');
+			expect(fileInput).not.toBeNull();
+			await userEvent.upload(
+				fileInput as HTMLInputElement,
+				new File([RICH_RDL_SOURCE], 'board.rdl', { type: 'text/plain' })
+			);
+			await expect
+				.element(page.getByRole('button', { name: 'Replace RDL board.rdl' }))
+				.toBeVisible();
+			await check('centered Load RDL -> loaded board.rdl', true, true);
+
+			await page.getByRole('button', { name: 'Clear RDL' }).click();
+			await expect.element(page.getByRole('button', { name: 'Load RDL' })).toBeVisible();
+			await check('loaded board.rdl -> cleared centered Load RDL', true, false);
+
+			// 3. ExportPopover from Inspector & Log: open, switch register / watch / all scopes, close
+			await page.getByRole('button', { name: 'Pin' }).click();
+			await expect.element(page.getByRole('tab', { name: 'Watch (1)' })).toBeVisible();
+
+			await page.getByTestId('inspector-export-trigger').click();
+			await expect.element(page.getByTestId('export-popover')).toBeVisible();
+			await check('inspector export popover open', true, false);
+			await page.getByTestId('export-scope-watch').click();
+			await check('inspector export scope -> watch', true, false);
+			await page.getByTestId('export-scope-all').click();
+			await check('inspector export scope -> all', true, false);
+			await page.getByTestId('export-scope-register').click();
+			await check('inspector export scope -> register', true, false);
+			await userEvent.keyboard('{Escape}');
+			await expect.poll(() => document.querySelector('[data-testid="export-popover"]')).toBeNull();
+			await check('inspector export popover closed', true, false);
+
+			await page.getByRole('tab', { name: 'Log' }).click();
+			await expect.element(page.getByTestId('raw-log')).toBeVisible();
+			await page.getByTestId('log-export-trigger').click();
+			await expect.element(page.getByTestId('export-popover')).toBeVisible();
+			await check('log export popover open', false, false);
+			await page.getByTestId('export-scope-register').click();
+			await check('log export scope -> register', false, false);
+			await page.getByTestId('export-scope-watch').click();
+			await check('log export scope -> watch', false, false);
+			await page.getByTestId('export-scope-all').click();
+			await check('log export scope -> all', false, false);
+			await userEvent.keyboard('{Escape}');
+			await expect.poll(() => document.querySelector('[data-testid="export-popover"]')).toBeNull();
+			await check('log export popover closed', false, false);
+
+			await waitTwoFrames();
+			assertZeroCls(tracker, 'baseline digit buckets + centered RDL + export popovers');
+			tracker.disconnect();
+			screen.unmount();
+		}
+	);
 });

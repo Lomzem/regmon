@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { checkFeatureBoundaries } from './feature-boundaries';
 import { checkLayoutStability } from './layout-stability';
+import { checkUiContrast } from './ui-contrast';
 import { checkUiProse } from './ui-prose';
 import { checkUiTruncation } from './ui-truncation';
 
@@ -289,6 +290,7 @@ function main(): void {
 		...checkRequiredFiles(rootDir, REQUIRED_FIXTURES, 'fixture'),
 		...checkRequiredFiles(rootDir, REQUIRED_STRUCTURAL_FILES, 'structural file'),
 		...checkSvelteMarkup(rootDir),
+		...checkUiContrast(rootDir),
 		...checkUiProse(rootDir),
 		...checkUiTruncation(rootDir),
 		...checkLayoutStability(rootDir),

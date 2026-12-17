@@ -20,6 +20,7 @@ import {
 	writeNetworkRegister
 } from './server-client';
 import { createDeviceSession, formatTargetSearch, type DeviceSession } from './session.svelte';
+import { formatSessionStatusLabel } from './status-labels';
 import { formatTimestampMs } from './time';
 
 interface StreamConnection {
@@ -320,6 +321,26 @@ describe('EventStore dual-index consistency', () => {
 		// Per-address ring for 0x05 still retains its entry!
 		expect(events.readHistory(0x05)).toHaveLength(1);
 		expect(events.readHistory(0x05)[0]).toMatchObject({ address: 0x05, from: 0x01, to: 0x02 });
+
+		// collectEvents merges globalRing + per-address rings, deduplicates by seq, and sorts ascending
+		const allCollected = events.collectEvents();
+		expect(allCollected).toHaveLength(EVENT_MAX_GLOBAL + 1);
+		expect(allCollected[0]).toMatchObject({ seq: 1, address: 0x05, from: 0x01, to: 0x02 });
+		expect(allCollected[1]?.seq).toBe(22);
+		expect(allCollected[allCollected.length - 1]?.seq).toBe(EVENT_MAX_GLOBAL + 21);
+		for (let i = 1; i < allCollected.length; i += 1) {
+			expect(allCollected[i].seq).toBeGreaterThan(allCollected[i - 1].seq);
+		}
+
+		const quietOnly = events.collectEvents(new Set([0x05]));
+		expect(quietOnly).toHaveLength(1);
+		expect(quietOnly[0]).toMatchObject({ seq: 1, address: 0x05 });
+
+		const noisyOnly = events.collectEvents(new Set([0x10]));
+		expect(noisyOnly).toHaveLength(EVENT_MAX_GLOBAL);
+		expect(noisyOnly[0]?.seq).toBe(22);
+
+		expect(formatSessionStatusLabel({ kind: 'connected' })).toBe('Connected');
 
 		// Per-address ring for 0x10 retains the newest 16 entries in newest-first order
 		const history10 = events.readHistory(0x10);

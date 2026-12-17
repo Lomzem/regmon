@@ -231,7 +231,9 @@ describe('Regmon page', () => {
 
 		await userEvent.fill(page.getByLabelText('Port', { exact: true }), '5259');
 		await page.getByRole('button', { name: '100ms' }).click();
-		await expect.element(page.getByTestId('settings-dot')).toBeVisible();
+		expect(page.getByTestId('settings-toggle').element().getAttribute('title')).toBe(
+			'Settings · :5259 · 100ms'
+		);
 		await userEvent.keyboard('{Escape}');
 
 		// Disconnected single-shot Refresh triggers /api/snapshot?fresh=1
@@ -262,7 +264,7 @@ describe('Regmon page', () => {
 		await expect.element(page.getByTestId('inspector-hex-input')).toHaveValue('0x2E');
 		await expect.element(page.getByTestId('inspector-dec-input')).toHaveValue('46');
 		await expect.element(page.getByTestId('inspector-bin-input')).toHaveValue('0010 1110');
-		await expect.element(page.getByTestId('session-status')).toHaveTextContent('');
+		await expect.element(page.getByTestId('session-status')).toHaveTextContent('Connected');
 
 		fakeApi.emitError('incomplete', '10/16');
 		await expect.element(page.getByTestId('session-status')).toHaveTextContent('Incomplete 10/16');
@@ -280,6 +282,12 @@ describe('Regmon page', () => {
 
 		const inspector = page.getByTestId('register-inspector');
 		await expect.element(inspector).toHaveTextContent('0x2A');
+		expect(page.getByTestId('baseline-reset').element().getAttribute('aria-keyshortcuts')).toBe(
+			'b'
+		);
+		expect(page.getByTestId('baseline-reset').element().getAttribute('title')).toContain(
+			'Reset baseline (B)'
+		);
 		expect(document.querySelector('[data-testid="inspector-fields"]')).toBeNull();
 		expect(document.querySelector('[data-testid="inspector-info-trigger"]')).toBeNull();
 		expect(
@@ -340,6 +348,9 @@ describe('Regmon page', () => {
 		await expect.poll(() => document.querySelector('[data-testid="grid-tooltip"]')).toBeNull();
 
 		// Reset baseline clears diff badge
+		expect(page.getByTestId('baseline-reset').element().getAttribute('title')).toContain(
+			'Reset baseline (B)'
+		);
 		await page.getByTestId('baseline-reset').click();
 		await expect.poll(() => document.querySelector('[data-testid="inspector-diff"]')).toBeNull();
 		await expect.element(page.getByTestId('baseline-reset')).toHaveTextContent(/Δ 0 ·/);
@@ -524,7 +535,10 @@ describe('Regmon page', () => {
 		fakeApi.emitSnapshotBytes(snap);
 		await expect.element(page.getByTestId('inspector-hex-input')).toHaveValue('0x10');
 
-		// Read-only bit 7 cannot be toggled
+		// Read-only bit 7 cannot be toggled, renders RO text badge (no lock SVG inside inspector-fields)
+		const roBadge = document.querySelector('[data-field-name="RO_BIT"] [title="Read-only"]');
+		expect(roBadge?.textContent?.trim()).toBe('RO');
+		expect(document.querySelector('[data-testid="inspector-fields"] svg')).toBeNull();
 		const bit7 = document.querySelector<HTMLButtonElement>('[data-bit="7"]');
 		expect(bit7?.getAttribute('aria-disabled')).toBe('true');
 		bit7?.click();
@@ -562,10 +576,14 @@ describe('Regmon page', () => {
 		await page.getByTestId('inspector-hex-input').click();
 		await expect.element(page.getByTestId('inspector-hex-input')).toHaveValue('0x10');
 
-		// Fully sw=r register (0x01) hides inline inputs
+		// Fully sw=r register (0x01) hides inline inputs and shows RO badge with no SVG icon
 		document.querySelector<HTMLButtonElement>('[data-register-address="1"]')?.click();
 		await expect.element(page.getByTestId('register-inspector')).toHaveTextContent('Hardware ID');
 		expect(document.querySelector('[data-testid="inspector-hex-input"]')).toBeNull();
+		expect(
+			document.querySelector('[data-field-name="REV"] [title="Read-only"]')?.textContent?.trim()
+		).toBe('RO');
+		expect(document.querySelector('[data-testid="inspector-fields"] svg')).toBeNull();
 		screen.unmount();
 
 		// Read-only server mode (/api/health writable: false) hides write editors & shows Read-only in Settings
@@ -689,5 +707,135 @@ describe('Regmon page', () => {
 
 			screen.unmount();
 		})().finally(restoreSerial);
+	});
+
+	it('lists all 40 mapped registers in Find with ArrowDown navigation and exports CSV/JSON history from Inspector and Log', async () => {
+		const fakeApi = installFakeDeviceApi();
+		const capturedBlobs: Blob[] = [];
+		const capturedDownloads: string[] = [];
+
+		vi.spyOn(URL, 'createObjectURL').mockImplementation((obj: Blob | MediaSource) => {
+			if (obj instanceof Blob) capturedBlobs.push(obj);
+			return `blob:mock-export-${capturedBlobs.length}`;
+		});
+		vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+		vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (
+			this: HTMLAnchorElement
+		) {
+			capturedDownloads.push(this.download);
+		});
+
+		const screen = render(Page);
+
+		const regDefs = Array.from({ length: 40 }, (_, addr) => {
+			const hex = addr.toString(16).toUpperCase().padStart(2, '0');
+			return `reg { name = "Register ${hex}"; field { name = "Val"; } VAL[7:0]; } REG_${hex} @ 0x${hex};`;
+		}).join('\n');
+		const fortyRegRdl = `addrmap big_board {\n${regDefs}\n};`;
+
+		const fileInput = document.querySelector<HTMLInputElement>('input[type="file"]');
+		expect(fileInput).not.toBeNull();
+		await userEvent.upload(
+			fileInput as HTMLInputElement,
+			new File([fortyRegRdl], 'forty.rdl', { type: 'text/plain' })
+		);
+		await expect.element(page.getByRole('button', { name: 'Replace RDL forty.rdl' })).toBeVisible();
+
+		// 1. Find lists all 40 mapped registers (beyond 0x0B), navigates via ArrowDown, and selects 0x25
+		await userEvent.keyboard('/');
+		await expect
+			.poll(() => document.querySelectorAll('#find-results [role="option"]').length)
+			.toBe(40);
+		expect(document.querySelector('#find-results')?.textContent).toContain('0x25');
+
+		for (let step = 0; step < 0x25; step += 1) {
+			await userEvent.keyboard('{ArrowDown}');
+		}
+		await expect
+			.poll(() =>
+				document.querySelector('#find-results [data-hit-index="37"]')?.getAttribute('aria-selected')
+			)
+			.toBe('true');
+		await userEvent.keyboard('{Enter}');
+		await expect.element(page.getByTestId('register-inspector')).toHaveTextContent('0x25');
+		await expect.element(page.getByTestId('register-inspector')).toHaveTextContent('Register 25');
+
+		// 2. Connect and emit baseline + changed snapshots (mutating 0x25 and 0x05)
+		await userEvent.fill(page.getByLabelText('Host'), '10.0.0.9');
+		await userEvent.fill(page.getByLabelText('Slot'), '6');
+		await page.getByRole('button', { name: 'Connect' }).click();
+		await expect.poll(() => fakeApi.streamUrls.length).toBe(1);
+
+		const snap1 = buildSnapshotBytes(0x10);
+		fakeApi.emitSnapshotBytes(snap1);
+		await expect
+			.poll(() => document.querySelector('[data-register-address="37"]')?.textContent?.trim())
+			.toBe('35');
+
+		const snap2 = snap1.slice();
+		snap2[0x25] = 0x7a;
+		snap2[0x05] = 0x99;
+		fakeApi.emitSnapshotBytes(snap2);
+		await expect.element(page.getByTestId('inspector-diff')).toHaveTextContent('0x35 → 0x7A');
+
+		// 3. Export CSV from Inspector trigger (defaults to current register 0x25)
+		await page.getByTestId('inspector-export-trigger').click();
+		await expect.element(page.getByTestId('export-popover')).toBeVisible();
+		expect(page.getByTestId('export-scope-register').element().getAttribute('aria-pressed')).toBe(
+			'true'
+		);
+		await page.getByTestId('export-csv').click();
+
+		await expect.poll(() => capturedDownloads.length).toBe(1);
+		expect(capturedDownloads[0]).toMatch(/^regmon_.*_0x[0-9A-F]{2}_.*\.csv$/);
+		expect(capturedDownloads[0]).toContain('_0x25_');
+		expect(capturedBlobs).toHaveLength(1);
+		const csvText = (await capturedBlobs[0].text()).replace(/^\uFEFF/, '');
+		const csvLines = csvText.trim().split(/\r?\n/);
+		expect(csvLines[0]).toBe(
+			'seq,time,address,register,watched,cause,from,to,requested,changed_bits,fields,detail'
+		);
+		expect(csvLines.length).toBeGreaterThanOrEqual(2);
+		expect(csvLines.slice(1).some((line) => line.includes(',0x25,REG_25,'))).toBe(true);
+		expect(csvLines.slice(1).some((line) => line.includes(',0x35,0x7A,'))).toBe(true);
+		expect(csvLines.slice(1).every((line) => !line.includes(',0x05,'))).toBe(true);
+
+		// 4. Export JSON from Log trigger (defaults to 'all' scope)
+		await page.getByRole('tab', { name: 'Log' }).click();
+		await expect.element(page.getByTestId('raw-log')).toBeVisible();
+		await page.getByTestId('log-export-trigger').click();
+		await expect.element(page.getByTestId('export-popover')).toBeVisible();
+		expect(page.getByTestId('export-scope-all').element().getAttribute('aria-pressed')).toBe(
+			'true'
+		);
+		await page.getByTestId('export-json').click();
+
+		await expect.poll(() => capturedDownloads.length).toBe(2);
+		expect(capturedDownloads[1]).toMatch(/^regmon_.*_all_.*\.json$/);
+		expect(capturedBlobs).toHaveLength(2);
+		const exportedJson = JSON.parse(await capturedBlobs[1].text()) as {
+			readonly version: number;
+			readonly format: string;
+			readonly scope: string;
+			readonly events: ReadonlyArray<{ readonly address: string; readonly to: string | null }>;
+			readonly snapshot: {
+				readonly capturedAt: string | null;
+				readonly registers: ReadonlyArray<{
+					readonly address: string;
+					readonly value: string | null;
+				}>;
+			};
+		};
+		expect(exportedJson.version).toBe(1);
+		expect(exportedJson.format).toBe('regmon-history');
+		expect(exportedJson.scope).toBe('all');
+		expect(exportedJson.events.some((ev) => ev.address === '0x25' && ev.to === '0x7A')).toBe(true);
+		expect(exportedJson.events.some((ev) => ev.address === '0x05' && ev.to === '0x99')).toBe(true);
+		expect(exportedJson.snapshot.capturedAt).not.toBeNull();
+		expect(exportedJson.snapshot.registers).toHaveLength(256);
+		expect(exportedJson.snapshot.registers[0x25]?.value).toBe('0x7A');
+		expect(exportedJson.snapshot.registers[0x05]?.value).toBe('0x99');
+
+		screen.unmount();
 	});
 });
