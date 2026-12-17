@@ -23,7 +23,7 @@ export default defineConfig({
 		}
 	},
 	optimizeDeps: {
-		exclude: ['@lucide/svelte']
+		exclude: ['@lucide/svelte', '@ui-sdk/svelte']
 	},
 	test: {
 		expect: { requireAssertions: true },

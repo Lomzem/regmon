@@ -16,15 +16,22 @@ Or run with Docker Compose (recommended on Windows Docker Desktop):
 docker compose up -d
 ```
 
-Open `http://localhost:3000` on the host machine, or share a live target URL with coworkers on the LAN:
+Open `http://localhost:3000` on the host machine, or share a live target URL (with optional `?addr=0xNN` register deep link) with coworkers on the LAN:
 
 ```text
-http://<windows-ip>:3000/?host=10.3.45.67&slot=14
+http://<windows-ip>:3000/?host=10.3.45.67&slot=14&addr=0x2A
 ```
 
 Multiple coworkers viewing the same `(host, port, slot)` share a single persistent OGP TCP connection and coalesced hardware reads. Cards without `fpgara` automatically fall back to `fpgarr` register sweeps and cache the strategy per session.
 
-> **Trusted LAN Deployment**: Regmon exposes an unauthenticated `/api` proxy for lab LANs and sends OGP admission `force=1` by default so it can recover stale frame connections. Keep it on a trusted private network (never expose directly to the public internet), and set `REGMON_NO_FORCE=1` (or `--no-force`) if another controller must not be evicted when a frame's connection slots are full.
+### Controls & Writes
+
+- **Settings (`⚙`)**: configure Transport (`Network | Serial` when Web Serial is available), OGP Port (`5253`), and Poll Interval (`100ms | 250ms | 1s`).
+- **Baseline (`b`)**: auto-captures on first snapshot and highlights diffs in the Grid, Watch, and Inspector fields until reset.
+- **Register Writes (`POST /api/write`)**: in Network mode on writable registers, stage bit toggles, Hex/Dec/Bin edits, or RDL enum selections in the Inspector and commit via OGP `fpgarw` (same-origin CSRF enforced). Read-only RDL fields (`sw=r`) stay locked.
+- **Logs**: switch between timestamped `Events` (default, zero extra network traffic) and `Raw` dumps (`HH:MM:SS.mmm`).
+
+> **Trusted LAN Deployment**: Regmon exposes an unauthenticated `/api` proxy (including `POST /api/write`) for lab LANs and sends OGP admission `force=1` by default so it can recover stale frame connections. Keep it on a trusted private network (never expose directly to the public internet), set `REGMON_READ_ONLY=1` (or `--read-only`) to disable register writes, and set `REGMON_NO_FORCE=1` (or `--no-force`) if another controller must not be evicted when a frame's connection slots are full.
 
 ### Environment Variables
 
@@ -36,6 +43,7 @@ Multiple coworkers viewing the same `(host, port, slot)` share a single persiste
 | `REGMON_TIMEOUT_MS`           | `2000`    | OGP command deadline in ms (`100..30000`)                            |
 | `REGMON_IDLE_MS`              | `30000`   | Idle OGP TCP session eviction timeout in ms                          |
 | `REGMON_NO_FORCE`             | `0`       | Set to `1` to avoid evicting an existing frame connection when full  |
+| `REGMON_READ_ONLY`            | `0`       | Set to `1` (or `--read-only`) to disable `POST /api/write`           |
 | `REGMON_REG_READ_CONCURRENCY` | `1`       | Pipelined `fpgarr` window width (`1..32`)                            |
 | `REGMON_SSE_HEARTBEAT_MS`     | `15000`   | SSE keepalive comment interval in ms                                 |
 | `REGMON_DEBUG`                | `0`       | Set to `1` to log OGP frames and diagnostics to `stderr`             |

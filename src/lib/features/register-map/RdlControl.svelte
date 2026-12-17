@@ -49,17 +49,20 @@
 		size="sm"
 		class="h-8 min-w-0 flex-1 justify-start contain-strict"
 		disabled={isPending}
-		aria-label={isLoaded ? 'Replace RDL' : undefined}
+		title={registerMap.fileName ?? registerMap.pendingFileName ?? undefined}
+		aria-label={registerMap.fileName ? `Replace RDL ${registerMap.fileName}` : 'Load RDL'}
 		onclick={openPicker}
 	>
 		{#if registerMap.pendingFileName}
 			<LoaderCircle class="shrink-0 animate-spin" />
-			<span class="min-w-0 flex-1 truncate text-left font-mono">
+			<span class="min-w-0 flex-1 truncate text-left font-mono" title={registerMap.pendingFileName}>
 				{registerMap.pendingFileName}
 			</span>
 		{:else if registerMap.fileName}
 			<FileCode class="shrink-0" />
-			<span class="min-w-0 flex-1 truncate text-left font-mono">{registerMap.fileName}</span>
+			<span class="min-w-0 flex-1 truncate text-left font-mono" title={registerMap.fileName}>
+				{registerMap.fileName}
+			</span>
 			<span class="shrink-0 text-muted-foreground">·</span>
 			<span class="w-6 shrink-0 text-right font-mono text-muted-foreground tabular-nums">
 				{registerMap.catalog.mappedCount}

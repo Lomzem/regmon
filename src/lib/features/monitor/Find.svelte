@@ -20,6 +20,7 @@
 	let open = $state(false);
 	let activeIndex = $state(0);
 
+	let hasRdl = $derived(model.registerMap.fileName !== null);
 	let hits = $derived(model.registerMap.catalog.search(query, 12));
 
 	export function focus(): void {
@@ -94,7 +95,7 @@
 		aria-expanded={open}
 		aria-controls="find-results"
 		aria-autocomplete="list"
-		placeholder="Find register"
+		placeholder={hasRdl ? 'Find' : '0x2A'}
 		class="h-8 pr-7 pl-8 font-mono text-xs"
 		value={query}
 		onfocus={() => (open = true)}
@@ -125,13 +126,15 @@
 			id="find-results"
 			role="listbox"
 			aria-label="Search results"
-			class="absolute top-full left-0 z-30 mt-1 max-h-72 w-80 max-w-screen overflow-y-auto rounded-md border border-border bg-popover p-1 shadow-md"
+			class="absolute top-full left-0 z-30 mt-1 max-h-72 regmon-find-popover overflow-y-auto rounded-md border border-border bg-popover p-1 shadow-md"
 		>
 			{#if hits.length === 0}
 				<div class="px-2.5 py-2 text-xs text-muted-foreground">No match</div>
 			{:else}
 				{#each hits as hit, index (`${index}:${hit.address}`)}
 					{@const watched = model.isWatched(hit.address)}
+					{@const regName = hasRdl ? (hit.name ?? '') : ''}
+					{@const chip = hasRdl ? (hit.matchedEnum ?? hit.matchedField) : null}
 					<div
 						role="option"
 						tabindex={-1}
@@ -151,12 +154,15 @@
 							<span class="shrink-0 font-mono font-medium tabular-nums">
 								{formatHexAddress(hit.address)}
 							</span>
-							<span class="truncate text-foreground">{hit.name ?? '--'}</span>
-							{#if hit.matchedField}
+							<span class="min-w-0 flex-1 truncate text-foreground" title={regName || undefined}>
+								{regName}
+							</span>
+							{#if chip}
 								<span
-									class="shrink-0 rounded-sm bg-muted px-1 font-mono text-xs text-muted-foreground"
+									class="max-w-44 shrink-0 truncate rounded-sm bg-muted px-1 font-mono text-xs text-muted-foreground"
+									title={chip}
 								>
-									{hit.matchedField}
+									{chip}
 								</span>
 							{/if}
 						</button>

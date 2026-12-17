@@ -1,7 +1,10 @@
 <script lang="ts">
 	import { onDestroy, onMount, tick } from 'svelte';
+	import { formatTimestampMs, formatTimestampSec } from '$lib/features/device-session';
 	import { RdlControl } from '$lib/features/register-map';
+	import { buttonVariants } from '$lib/components/ui/button';
 	import { Tabs, TabsList, TabsTrigger } from '$lib/components/ui/tabs';
+	import { cn } from '$lib/utils';
 	import Find from './Find.svelte';
 	import Header from './Header.svelte';
 	import Inspector from './Inspector.svelte';
@@ -13,6 +16,15 @@
 	const model = createMonitorModel();
 	let findRef = $state<Find | null>(null);
 	let gridRef = $state<RegisterGrid | null>(null);
+	let inspectorRef = $state<Inspector | null>(null);
+
+	let hasData = $derived(model.session.frame.hasData);
+	let baselineAt = $derived(model.session.frame.baselineAt);
+	let diffCount = $derived(model.session.frame.diffCount);
+	let baselineLabel = $derived(
+		hasData && baselineAt > 0 ? `Δ ${diffCount} · ${formatTimestampSec(baselineAt)}` : 'Baseline'
+	);
+	let baselineTitle = $derived(baselineAt > 0 ? formatTimestampMs(baselineAt) : 'Baseline');
 
 	onMount(() => model.initBrowser());
 	onDestroy(() => model.dispose());
@@ -36,22 +48,64 @@
 		return target.isContentEditable;
 	}
 
-	function handleGlobalKeydown(event: KeyboardEvent): void {
-		if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+	function hasOpenOverlay(): boolean {
+		if (typeof document === 'undefined') return false;
+		return (
+			document.querySelector('[data-slot="dialog-content"], [data-slot="popover-content"]') !== null
+		);
+	}
+
+	function canRefreshSession(): boolean {
+		const session = model.session;
+		if (session.mode === 'network') {
+			return (
+				session.networkTargetValid && !session.refreshing && session.status.kind !== 'connecting'
+			);
+		}
+		return session.connected && !session.refreshing;
+	}
+
+	function handleShortcutKey(key: string, event: KeyboardEvent): void {
+		if (key === '/') {
 			event.preventDefault();
 			findRef?.focus();
 			return;
 		}
-		if (
-			event.key === '/' &&
-			!event.metaKey &&
-			!event.ctrlKey &&
-			!event.altKey &&
-			!isTypingTarget(event.target)
-		) {
+		if (key === 'b' || key === 'B') {
+			event.preventDefault();
+			model.session.resetBaseline();
+			return;
+		}
+		if ((key === 'r' || key === 'R') && canRefreshSession()) {
+			event.preventDefault();
+			model.session.refresh();
+			return;
+		}
+		if (key === 'e' || key === 'E') {
+			if (inspectorRef?.focusHexInput()) {
+				event.preventDefault();
+			}
+		}
+	}
+
+	function handleGlobalKeydown(event: KeyboardEvent): void {
+		if (event.defaultPrevented) return;
+		if (event.key === 'Escape') {
+			if (!hasOpenOverlay() && model.draft !== null) {
+				event.preventDefault();
+				model.discardDraft();
+			}
+			return;
+		}
+		if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+			if (hasOpenOverlay()) return;
 			event.preventDefault();
 			findRef?.focus();
+			return;
 		}
+		if (event.metaKey || event.ctrlKey || event.altKey) return;
+		if (isTypingTarget(event.target) || hasOpenOverlay()) return;
+		handleShortcutKey(event.key, event);
 	}
 </script>
 
@@ -61,7 +115,7 @@
 	<Header {model} />
 
 	<main
-		class="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-3 px-4 py-3 xl:flex-row xl:items-start"
+		class="mx-auto flex w-full regmon-shell flex-1 flex-col gap-3 px-4 py-3 xl:flex-row xl:items-start"
 	>
 		<section class="flex min-w-0 flex-1 flex-col gap-2">
 			<div
@@ -87,7 +141,26 @@
 						</TabsList>
 					</Tabs>
 				</div>
-				<RdlControl registerMap={model.registerMap} />
+
+				<div class="flex shrink-0 items-center gap-2">
+					<button
+						type="button"
+						data-landmark="baseline-reset"
+						data-testid="baseline-reset"
+						aria-label="Reset baseline"
+						title={baselineTitle}
+						disabled={!hasData}
+						class={cn(
+							buttonVariants({ variant: diffCount > 0 ? 'secondary' : 'outline', size: 'sm' }),
+							'h-8 regmon-baseline-chip shrink-0 justify-start overflow-hidden px-2 font-mono text-xs tabular-nums contain-strict',
+							diffCount > 0 && 'border-warning/50 text-foreground'
+						)}
+						onclick={() => model.session.resetBaseline()}
+					>
+						<span class="w-full truncate text-left" title={baselineTitle}>{baselineLabel}</span>
+					</button>
+					<RdlControl registerMap={model.registerMap} />
+				</div>
 			</div>
 
 			<div class="regmon-panel-viewport w-full shrink-0" data-testid="workspace-panel">
@@ -101,6 +174,6 @@
 			</div>
 		</section>
 
-		<Inspector {model} />
+		<Inspector bind:this={inspectorRef} {model} />
 	</main>
 </div>
