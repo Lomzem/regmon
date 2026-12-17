@@ -409,19 +409,10 @@ async function createBenchPage(
 	};
 }
 
-async function pauseIfRunning(page: Page): Promise<void> {
-	const pauseBtn = page.getByRole('button', { name: /^Pause$/i }).first();
-	if (!(await pauseBtn.isVisible().catch(() => false))) return;
-	if ((await pauseBtn.getAttribute('aria-pressed')) !== 'true') {
-		await pauseBtn.click();
-		await waitOneFrame(page);
-	}
-}
-
 async function connectToServerTarget(
 	page: Page,
 	peer: MockOgpPeerHandle,
-	options: { readonly slot?: number; readonly pauseAfterConnect?: boolean } = {}
+	options: { readonly slot?: number } = {}
 ): Promise<void> {
 	const slot = options.slot ?? peer.fpgaraSlot;
 	const hostInput = page.locator('input[aria-label="Host"]').first();
@@ -452,9 +443,6 @@ async function connectToServerTarget(
 		undefined,
 		{ timeout: 10_000 }
 	);
-	if (options.pauseAfterConnect ?? true) {
-		await pauseIfRunning(page);
-	}
 	await waitTwoFrames(page);
 }
 
@@ -600,7 +588,7 @@ async function measureLoadAndStability(
 		transitionStepsVerified += 1;
 	};
 
-	await connectToServerTarget(page, peer, { pauseAfterConnect: true });
+	await connectToServerTarget(page, peer);
 	await recordDrift(true);
 
 	await clickRefreshOnce(page, peer);
@@ -848,7 +836,7 @@ async function measureGeometryAndEfficiency(
 	);
 	const initial = await measureGeometrySuite(page);
 
-	await connectToServerTarget(page, peer, { pauseAfterConnect: true });
+	await connectToServerTarget(page, peer);
 	const live = await measureGeometrySuite(page);
 
 	const gridTabStops = await page.evaluate(() => {
@@ -1011,7 +999,7 @@ async function measureSelectionLatency(
 	await cdp.send('Performance.enable');
 
 	await uploadRdlFixture(page, rdlSource);
-	await connectToServerTarget(page, peer, { pauseAfterConnect: true });
+	await connectToServerTarget(page, peer);
 
 	const warmupRuns = 3;
 	for (let index = 0; index < warmupRuns; index += 1) {
@@ -1084,7 +1072,7 @@ async function measureUnrelatedLiveUpdates(
 	const session = await createBenchPage(browser, siteUrl, pageErrors, { seedIntervalMs: 1000 });
 	const page = session.page;
 	await uploadRdlFixture(page, rdlSource);
-	await connectToServerTarget(page, peer, { pauseAfterConnect: true });
+	await connectToServerTarget(page, peer);
 
 	await page.locator('[data-register-address="0"]').first().click();
 	const findInput = page.locator('input[aria-label="Find register"]').first();
@@ -1190,7 +1178,7 @@ async function measureRawLogPerformance(
 
 	// Keep SSE stream active (unpaused at 1000ms cadence) so switching to Log tab enables raw=1
 	// and each manual Refresh click drives an immediate server->SSE raw=1 push!
-	await connectToServerTarget(page, peer, { pauseAfterConnect: false });
+	await connectToServerTarget(page, peer);
 	if (selectUnmutatedAddress) {
 		await page.locator('[data-register-address="255"]').first().click();
 		await waitOneFrame(page);
@@ -1409,7 +1397,7 @@ async function measureSparseGridMutations(
 	const page = session.page;
 	const cdp = await page.context().newCDPSession(page);
 	await cdp.send('Performance.enable');
-	await connectToServerTarget(page, peer, { pauseAfterConnect: true });
+	await connectToServerTarget(page, peer);
 
 	peer.resetSparse();
 	peer.setMode('sparse');

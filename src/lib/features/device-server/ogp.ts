@@ -661,15 +661,30 @@ export class OgpTargetClient {
 	private beginSnapshotOp(op: ActiveOp): void {
 		op.deferred = false;
 		if (this.conn !== null && this.conn.handshakeComplete) {
-			op.mode =
-				this.conn.strategy === 'reg-read' ? createRegReadMode(op.includeRaw) : createDumpMode();
+			if (op.mode.kind === 'reconnecting-reg-read') {
+				this.conn.strategy = 'reg-read';
+				op.mode = createRegReadMode(op.includeRaw);
+			} else {
+				op.mode =
+					this.conn.strategy === 'reg-read' ? createRegReadMode(op.includeRaw) : createDumpMode();
+			}
 			this.resetOpTimer(op, this.config.timeoutMs);
 			this.startOperationOnConnection(this.conn, op);
 			return;
 		}
-		op.mode = createDumpMode();
+		if (op.mode.kind !== 'reconnecting-reg-read') {
+			op.mode = createDumpMode();
+		}
 		this.resetOpTimer(op, this.config.timeoutMs);
 		this.connectAndHandshake();
+	}
+
+	private deferPausedSnapshotForReconnect(): void {
+		if (this.activeOp === null || this.activeOp.deferred) return;
+		this.pauseSnapshotOp(this.activeOp);
+		this.activeOp.mode =
+			this.activeOp.mode.kind === 'reg-read' ? { kind: 'reconnecting-reg-read' } : createDumpMode();
+		this.activeOp.deferred = true;
 	}
 
 	private pauseSnapshotOp(op: ActiveOp): void {
@@ -724,9 +739,7 @@ export class OgpTargetClient {
 			return;
 		}
 		this.destroyConnection();
-		if (this.activeOp !== null && !this.activeOp.deferred) {
-			this.failActive(protocolError('trailing partial OGP frame before register write'));
-		}
+		this.deferPausedSnapshotForReconnect();
 		this.resetWriteTimer(writeOp, this.config.timeoutMs);
 		this.connectAndHandshake();
 	}
@@ -1080,9 +1093,12 @@ export class OgpTargetClient {
 	private handleWriteAck(writeOp: ActiveWriteOp, payload: Uint8Array): boolean {
 		const ack = parseAckPayload(payload);
 		if (Either.isLeft(ack)) {
-			this.destroyConnection();
+			const validNak = payload.length === 1 && payload[0] !== 0;
+			if (!validNak) {
+				this.destroyConnection();
+			}
 			this.failActiveWrite(ack.left);
-			return true;
+			return !validNak;
 		}
 		writeOp.mode.acknowledged = true;
 		if (writeOp.mode.reported !== null) {
@@ -1539,9 +1555,8 @@ export class OgpTargetClient {
 			`write error code=${diagnosed.code}${detail} message=${JSON.stringify(diagnosed.message)}`
 		);
 		this.settleWriteOp(writeOp, Either.left(diagnosed));
-		if (this.activeOp !== null && !this.activeOp.deferred) {
-			this.failActive(error);
-			return;
+		if (this.conn === null) {
+			this.deferPausedSnapshotForReconnect();
 		}
 		this.scheduleNextPendingWork();
 	}

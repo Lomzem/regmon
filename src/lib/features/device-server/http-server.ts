@@ -328,15 +328,7 @@ function errorStatusForCode(code: DeviceErrorCode): number {
 	if (code === 'read-only') return 403;
 	if (code === 'busy') return 429;
 	if (code === 'timeout') return 504;
-	if (code === 'server-error') return 500;
-	return 502;
-}
-
-function writeErrorStatusForCode(code: DeviceErrorCode): number {
-	if (code === 'invalid-target') return 400;
-	if (code === 'read-only') return 403;
-	if (code === 'busy') return 429;
-	if (code === 'timeout') return 504;
+	if (code === 'server-error') return 503;
 	return 502;
 }
 
@@ -455,25 +447,25 @@ async function handleWriteRequest(
 
 	const originHeader = request.headers.get('origin');
 	if (originHeader !== null && !isSameOriginWrite(originHeader, request.headers.get('host'))) {
-		return jsonResponse({ code: 'read-only', message: 'Cross-origin write blocked' }, 403);
+		return deviceErrorResponse({ code: 'read-only', detail: 'cross-origin' });
 	}
 
 	if (readOnly) {
-		return jsonResponse({ code: 'read-only', message: 'Server is read-only' }, 403);
+		return deviceErrorResponse({ code: 'read-only', detail: 'server-read-only' });
 	}
 
 	if (!isJsonContentType(request.headers.get('content-type'))) {
-		return jsonResponse({ code: 'invalid-target' }, 400);
+		return deviceErrorResponse({ code: 'invalid-target' });
 	}
 
 	const bodyText = await readBoundedBodyText(request, MAX_WRITE_BODY_BYTES);
 	if (bodyText === null) {
-		return jsonResponse({ code: 'invalid-target' }, 400);
+		return deviceErrorResponse({ code: 'invalid-target' });
 	}
 
 	const parsed = Effect.runSync(Effect.either(decodeDeviceWriteRequest(bodyText)));
 	if (Either.isLeft(parsed)) {
-		return jsonResponse({ code: 'invalid-target' }, 400);
+		return deviceErrorResponse({ code: 'invalid-target' });
 	}
 
 	const target = validateDeviceTarget({
@@ -482,7 +474,7 @@ async function handleWriteRequest(
 		slot: parsed.right.slot
 	});
 	if (target === null) {
-		return jsonResponse({ code: 'invalid-target' }, 400);
+		return deviceErrorResponse({ code: 'invalid-target' });
 	}
 
 	const clientId = parseClientIdHeader(request.headers.get(HEADER_CLIENT_ID));
@@ -493,7 +485,7 @@ async function handleWriteRequest(
 		clientId
 	);
 	if (Either.isLeft(result)) {
-		return jsonResponse(result.left, writeErrorStatusForCode(result.left.code));
+		return deviceErrorResponse(result.left);
 	}
 	return jsonResponse(result.right, 200);
 }

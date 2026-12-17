@@ -3,14 +3,34 @@ import { join, relative } from 'node:path';
 import { Effect, Either } from 'effect';
 import { parse } from 'svelte/compiler';
 
+export type UiTruncationRule =
+	| 'parse-error'
+	| 'legible-field-truncation'
+	| 'disallowed-file-truncation'
+	| 'missing-truncation-title'
+	| 'css-truncation';
+
 export interface UiTruncationViolation {
 	readonly file: string;
 	readonly line: number;
-	readonly rule: 'parse-error' | 'legible-field-truncation' | 'missing-truncation-title';
+	readonly rule: UiTruncationRule;
 	readonly message: string;
 }
 
 type AstRecord = Record<string, unknown>;
+
+export const TRUNCATION_FILE_ALLOWLIST: Readonly<Record<string, string>> = {
+	'src/lib/features/monitor/Watch.svelte':
+		'Compact watch table register-name column; full name in title and Inspector',
+	'src/lib/features/device-session/ConnectionControl.svelte':
+		'Fixed-width header status chip; full status in title',
+	'src/lib/features/monitor/Find.svelte':
+		'Single-line search palette result row and match chip; full text in title and Inspector',
+	'src/lib/features/monitor/Monitor.svelte':
+		'Fixed-width baseline toolbar chip; full baseline timestamp in title',
+	'src/lib/features/register-map/RdlControl.svelte':
+		'Fixed-width toolbar RDL filename chip; full filename in title and aria-label'
+};
 
 const LEGIBLE_DATA_ATTRIBUTES = new Set([
 	'data-legible',
@@ -38,7 +58,17 @@ const BRANCH_KEYS = [
 	'catch'
 ] as const;
 
+const OVERFLOW_CLIP_UTILITIES = new Set([
+	'overflow-hidden',
+	'overflow-x-hidden',
+	'overflow-clip',
+	'overflow-x-clip'
+]);
+
 const LINE_CLAMP_RE = /^line-clamp-(?!none$).+/;
+const CSS_TRUNCATION_RE =
+	/(?:text-overflow\s*:\s*ellipsis|-webkit-line-clamp\s*:\s*(?!none\b)[^;}\s]+)/gi;
+const CSS_LINE_CLAMP_VALUE_RE = /^(?!none$).+/i;
 
 function toPosix(path: string): string {
 	return path.replace(/\\/g, '/');
@@ -118,12 +148,7 @@ function collectExpressionStrings(value: unknown, out: string[]): void {
 	}
 }
 
-function collectClassStringsFromAttribute(attr: AstRecord): string[] {
-	if (attr.type === 'ClassDirective' && typeof attr.name === 'string') {
-		return [attr.name];
-	}
-	if (attr.type !== 'Attribute' || attr.name !== 'class') return [];
-
+function collectAttributeTextParts(attr: AstRecord): string[] {
 	const fragments: string[] = [];
 	for (const part of asAttributeParts(attr.value)) {
 		if (part.type === 'Text' && typeof part.data === 'string') {
@@ -135,20 +160,67 @@ function collectClassStringsFromAttribute(attr: AstRecord): string[] {
 	return fragments;
 }
 
-function collectTruncationTokens(fragment: string, out: string[]): void {
-	for (const token of fragment.split(/\s+/).filter(Boolean)) {
-		if (isTruncationUtility(token)) out.push(token);
+function collectClassStringsFromAttribute(attr: AstRecord): string[] {
+	if (attr.type === 'ClassDirective' && typeof attr.name === 'string') {
+		return [attr.name];
 	}
+	if (attr.type !== 'Attribute' || attr.name !== 'class') return [];
+	return collectAttributeTextParts(attr);
 }
 
-function findTruncationTokens(node: AstRecord): string[] {
-	const found: string[] = [];
+function collectClassTokens(node: AstRecord): string[] {
+	const tokens: string[] = [];
 	for (const attr of asNodeList(node.attributes)) {
 		for (const fragment of collectClassStringsFromAttribute(attr)) {
-			collectTruncationTokens(fragment, found);
+			tokens.push(...fragment.split(/\s+/).filter(Boolean));
 		}
 	}
+	return tokens;
+}
+
+function findTruncationTokens(tokens: readonly string[]): string[] {
+	const found: string[] = [];
+	for (const token of tokens) {
+		if (isTruncationUtility(token)) found.push(token);
+	}
 	return found;
+}
+
+function hasOverflowNowrapClipping(tokens: readonly string[]): boolean {
+	let hasOverflowClip = false;
+	let hasNowrap = false;
+	for (const token of tokens) {
+		const utility = stripTailwindVariants(token);
+		if (OVERFLOW_CLIP_UTILITIES.has(utility)) hasOverflowClip = true;
+		if (utility === 'whitespace-nowrap') hasNowrap = true;
+	}
+	return hasOverflowClip && hasNowrap;
+}
+
+function findInlineCssTruncation(node: AstRecord): string[] {
+	const matches: string[] = [];
+	for (const attr of asNodeList(node.attributes)) {
+		collectInlineCssMatchesFromAttr(attr, matches);
+	}
+	return matches;
+}
+
+function collectInlineCssMatchesFromAttr(attr: AstRecord, matches: string[]): void {
+	if (attr.type === 'StyleDirective' && typeof attr.name === 'string') {
+		const prop = attr.name.toLowerCase();
+		const value = collectAttributeTextParts(attr).join('').trim();
+		if (prop === 'text-overflow' && /ellipsis/i.test(value)) {
+			matches.push(`style:text-overflow=${value}`);
+		} else if (prop === '-webkit-line-clamp' && CSS_LINE_CLAMP_VALUE_RE.test(value)) {
+			matches.push(`style:-webkit-line-clamp=${value}`);
+		}
+		return;
+	}
+	if (attr.type !== 'Attribute' || attr.name !== 'style') return;
+	const combined = collectAttributeTextParts(attr).join(';');
+	for (const match of combined.matchAll(CSS_TRUNCATION_RE)) {
+		matches.push(match[0]);
+	}
 }
 
 function hasAttributeInSet(node: AstRecord, names: ReadonlySet<string>): boolean {
@@ -160,12 +232,66 @@ function hasAttributeInSet(node: AstRecord, names: ReadonlySet<string>): boolean
 	return false;
 }
 
+function unwrapTsExpression(node: AstRecord): AstRecord {
+	let current = node;
+	while (
+		current.type === 'ParenthesizedExpression' ||
+		current.type === 'TSAsExpression' ||
+		current.type === 'TSSatisfiesExpression' ||
+		current.type === 'TSNonNullExpression'
+	) {
+		const inner = asRecord(current.expression);
+		if (!inner) break;
+		current = inner;
+	}
+	return current;
+}
+
+function isNullishOrEmptyTitleExpression(value: unknown): boolean {
+	const rawNode = asRecord(value);
+	if (!rawNode) return true;
+	const node = unwrapTsExpression(rawNode);
+	if (node.type === 'Identifier' && node.name === 'undefined') return true;
+	if (node.type === 'UnaryExpression' && node.operator === 'void') return true;
+	if (node.type === 'Literal') {
+		if (node.value === null || node.value === undefined) return true;
+		return typeof node.value === 'string' && node.value.trim().length === 0;
+	}
+	if (node.type === 'TemplateLiteral') {
+		const expressions = Array.isArray(node.expressions) ? node.expressions : [];
+		if (expressions.length > 0) return false;
+		const text = asNodeList(node.quasis)
+			.map((q) => {
+				const cooked = asRecord(q.value)?.cooked;
+				return typeof cooked === 'string' ? cooked : '';
+			})
+			.join('')
+			.trim();
+		return text.length === 0;
+	}
+	if (node.type === 'LogicalExpression') {
+		return (
+			isNullishOrEmptyTitleExpression(node.left) && isNullishOrEmptyTitleExpression(node.right)
+		);
+	}
+	if (node.type === 'ConditionalExpression') {
+		return (
+			isNullishOrEmptyTitleExpression(node.consequent) &&
+			isNullishOrEmptyTitleExpression(node.alternate)
+		);
+	}
+	return false;
+}
+
 function hasTitleAttribute(node: AstRecord): boolean {
 	for (const attr of asNodeList(node.attributes)) {
 		if (attr.type !== 'Attribute' || attr.name !== 'title') continue;
 		if (attr.value === true) return false;
 		const parts = asAttributeParts(attr.value);
-		if (parts.some((part) => part.type === 'ExpressionTag')) return true;
+		const hasValidExpression = parts.some(
+			(part) => part.type === 'ExpressionTag' && !isNullishOrEmptyTitleExpression(part.expression)
+		);
+		if (hasValidExpression) return true;
 		const staticText = parts
 			.filter((part) => part.type === 'Text' && typeof part.data === 'string')
 			.map((part) => part.data as string)
@@ -192,6 +318,10 @@ function isLegibleElement(node: AstRecord, insideLegibleData: boolean): boolean 
 	return node.type === 'RegularElement' && node.name === 'dd';
 }
 
+function isAllowlistedTruncationFile(file: string): boolean {
+	return Object.prototype.hasOwnProperty.call(TRUNCATION_FILE_ALLOWLIST, toPosix(file));
+}
+
 function checkElementTruncation(
 	node: AstRecord,
 	legible: boolean,
@@ -199,16 +329,48 @@ function checkElementTruncation(
 	file: string,
 	violations: UiTruncationViolation[]
 ): void {
-	const tokens = findTruncationTokens(node);
+	const line = nodeLine(source, node);
+	const cssMatches = findInlineCssTruncation(node);
+	if (cssMatches.length > 0) {
+		violations.push({
+			file,
+			line,
+			rule: 'css-truncation',
+			message: `Forbidden inline CSS truncation (${cssMatches.join(', ')}); wrap text instead`
+		});
+	}
+
+	const classTokens = collectClassTokens(node);
+	if (legible && hasOverflowNowrapClipping(classTokens)) {
+		violations.push({
+			file,
+			line,
+			rule: 'legible-field-truncation',
+			message:
+				'Forbidden overflow-hidden/clip combined with whitespace-nowrap on legible data element; wrap text instead'
+		});
+	}
+
+	const tokens = findTruncationTokens(classTokens);
 	if (tokens.length === 0) return;
 
 	const tokenList = tokens.join(', ');
 	if (legible) {
 		violations.push({
 			file,
-			line: nodeLine(source, node),
+			line,
 			rule: 'legible-field-truncation',
 			message: `Forbidden truncation class (${tokenList}) on legible data element; wrap text instead`
+		});
+		return;
+	}
+
+	if (!isAllowlistedTruncationFile(file)) {
+		violations.push({
+			file,
+			line,
+			rule: 'disallowed-file-truncation',
+			message: `Truncation class (${tokenList}) is forbidden outside the justified chrome allowlist (${file})`
 		});
 		return;
 	}
@@ -218,10 +380,31 @@ function checkElementTruncation(
 
 	violations.push({
 		file,
-		line: nodeLine(source, node),
+		line,
 		rule: 'missing-truncation-title',
-		message: `Truncated dynamic element (${tokenList}) must carry a title attribute for full-text access`
+		message: `Truncated dynamic element (${tokenList}) must carry a non-nullish title attribute for full-text access`
 	});
+}
+
+function checkStyleBlockTruncation(
+	root: AstRecord,
+	source: string,
+	file: string,
+	violations: UiTruncationViolation[]
+): void {
+	const cssNode = asRecord(root.css);
+	const content = asRecord(cssNode?.content);
+	if (!content || typeof content.styles !== 'string') return;
+	const baseOffset = typeof content.start === 'number' ? content.start : 0;
+	for (const match of content.styles.matchAll(CSS_TRUNCATION_RE)) {
+		const offset = baseOffset + (match.index ?? 0);
+		violations.push({
+			file,
+			line: lineAtOffset(source, offset),
+			rule: 'css-truncation',
+			message: `Forbidden <style> truncation declaration (${match[0]}); wrap text instead`
+		});
+	}
 }
 
 function visitNode(
@@ -275,9 +458,10 @@ export function checkUiTruncationSource(source: string, file: string): UiTruncat
 
 	const root = asRecord(parsed.right);
 	const fragment = asRecord(root?.fragment);
-	if (!fragment) return [];
+	if (!root || !fragment) return [];
 
 	const violations: UiTruncationViolation[] = [];
+	checkStyleBlockTruncation(root, source, file, violations);
 	visitFragment(fragment, false, source, file, violations);
 	return violations;
 }

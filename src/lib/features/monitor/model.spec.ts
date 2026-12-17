@@ -141,11 +141,66 @@ describe('createMonitorModel', () => {
 		model.dispose();
 	});
 
-	it('stages, auto-clears, toggles bits, and discards drafts cleanly', () => {
+	it('stages, auto-clears, toggles bits, masks sw=r bits, and commits against latest volatile status bits', async () => {
+		let snapshotBytes = new Uint8Array(256);
+		snapshotBytes[0x05] = 0x10;
+		const writeBodies: Array<{ readonly address: number; readonly value: number }> = [];
+		let nextReported = 0x31;
+
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((input: string | URL | Request, init?: RequestInit) => {
+				const url =
+					typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+				if (url.includes('/api/health')) {
+					return Promise.resolve(
+						new Response(JSON.stringify({ ok: true, writable: true }), {
+							status: 200,
+							headers: { 'Content-Type': 'application/json' }
+						})
+					);
+				}
+				if (url.includes('/api/snapshot')) {
+					return Promise.resolve(
+						new Response(new Uint8Array(snapshotBytes), {
+							status: 200,
+							headers: {
+								'Content-Type': 'application/octet-stream',
+								'x-regmon-seq': '1',
+								'x-regmon-captured-at': '1000'
+							}
+						})
+					);
+				}
+				if (url.includes('/api/write')) {
+					const rawBody = typeof init?.body === 'string' ? init.body : '{}';
+					const parsed = JSON.parse(rawBody) as {
+						readonly address: number;
+						readonly value: number;
+					};
+					writeBodies.push({ address: parsed.address, value: parsed.value });
+					return Promise.resolve(
+						new Response(
+							JSON.stringify({
+								address: parsed.address,
+								requested: parsed.value,
+								reported: nextReported,
+								seq: 2,
+								at: 2000,
+								raw: 'ok\n'
+							}),
+							{ status: 200, headers: { 'Content-Type': 'application/json' } }
+						)
+					);
+				}
+				return Promise.resolve(new Response('{}', { status: 404 }));
+			})
+		);
+
 		const model = createMonitorModel({ storage: new MemoryStorage(), serial: null });
-		const bytes = new Uint8Array(256);
-		bytes[0x05] = 0x10;
-		model.session.frame.commit(bytes, 1_000);
+		model.session.setHost('10.0.0.5');
+		model.session.refresh();
+		await vi.waitFor(() => expect(model.session.frame.hasData).toBe(true));
 		model.selectAddress(0x05);
 
 		model.setDraft(0x11);
@@ -165,6 +220,46 @@ describe('createMonitorModel', () => {
 
 		model.selectAddress(0x06);
 		expect(model.draft).toBeNull();
+
+		// Partly read-only register: STATUS[7:4] sw=r, CTRL[3:0] sw=rw
+		model.registerMap.loadSource(
+			`addrmap mixed {
+				reg {
+					field { sw = r; } STATUS[7:4];
+					field { sw = rw; } CTRL[3:0];
+				} MIXED @ 0x05;
+			};`,
+			'mixed.rdl'
+		);
+		model.selectAddress(0x05);
+
+		// Toggle bit 0 while STATUS=0x10 -> draft=0x11
+		model.toggleDraftBit(0);
+		expect(model.draft).toBe(0x11);
+
+		// Live STATUS flips 0x10 -> 0x20 before user commits
+		snapshotBytes = new Uint8Array(256);
+		snapshotBytes[0x05] = 0x20;
+		model.session.frame.commit(snapshotBytes, 1500);
+
+		// commitDraft() masks against live STATUS (sends 0x21, NOT 0x11) with editMask=0x01;
+		// even if hardware flips STATUS again (0x31), outcome is OK, not mismatch!
+		nextReported = 0x31;
+		const outcome = await model.commitDraft();
+		expect(writeBodies).toEqual([{ address: 0x05, value: 0x21 }]);
+		expect(outcome).toMatchObject({
+			status: 'ok',
+			address: 0x05,
+			requested: 0x21,
+			reported: 0x31
+		});
+		expect(model.draft).toBeNull();
+
+		// Typing 0x01 into Hex editor when live value is 0x30 preserves sw=r bits -> 0x31
+		snapshotBytes[0x05] = 0x30;
+		model.session.frame.commit(snapshotBytes, 2500);
+		model.setDraft(0x01);
+		expect(model.draft).toBe(0x31);
 
 		model.dispose();
 	});

@@ -1043,6 +1043,98 @@ describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and re
 		expect(server.writeRequests).toHaveLength(0);
 	});
 
+	it('refuses writes after disconnect when Host/Port/Slot drifts from loadedTarget and preserves newer SSE bytes over stale write responses', async () => {
+		const initial = makeSnapshot(0x10);
+		let releaseStaleWrite!: () => void;
+
+		const server = await startMockApiServer({
+			onStream: (conn, res) => {
+				res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+				conn.sendEvent({
+					type: 'snapshot',
+					seq: 1,
+					capturedAt: 1000,
+					data: encodeSnapshotBase64(initial)
+				});
+			},
+			onWrite: (request, res) => {
+				const body = JSON.parse(request.body) as { address: number; value: number };
+				releaseStaleWrite = () => {
+					res.writeHead(200, { 'Content-Type': 'application/json' });
+					res.end(
+						JSON.stringify({
+							address: body.address,
+							requested: body.value,
+							reported: body.value,
+							seq: 2,
+							at: 2000,
+							raw: 'ok\n'
+						})
+					);
+				};
+			}
+		});
+		activeServers.push(server);
+		installRelativeApiFetch(server.baseUrl);
+
+		const session = createDeviceSession({
+			initialHost: '10.0.0.20',
+			initialSlot: '1',
+			serial: null
+		});
+		session.initBrowser();
+		activeSessions.push(session);
+
+		// Part A: Stale HTTP POST /api/write (seq=2, 0xAA) settling after newer SSE (seq=3, 0xBB) must NOT overwrite 0xBB
+		session.connect();
+		await waitFor(() => session.status.kind === 'connected');
+		expect(session.canWriteNetworkTarget).toBe(true);
+
+		const writePromise = session.writeRegister(0x04, 0xaa, 0xff);
+		await waitFor(() => server.writeRequests.length === 1);
+
+		const newerSnap = initial.slice();
+		newerSnap[0x04] = 0xbb;
+		server.streams[0]?.sendEvent({
+			type: 'snapshot',
+			seq: 3,
+			capturedAt: 3000,
+			data: encodeSnapshotBase64(newerSnap),
+			writes: [
+				{
+					address: 0x04,
+					requested: 0xbb,
+					reported: 0xbb,
+					at: 3000,
+					client: 'coworker-b'
+				}
+			]
+		});
+		await waitFor(() => session.frame.read(0x04) === 0xbb);
+
+		releaseStaleWrite();
+		const staleOutcome = await writePromise;
+		expect(staleOutcome.status).toBe('ok');
+		expect(session.frame.read(0x04)).toBe(0xbb);
+
+		// Part B: Disconnect -> change host to 10.0.0.99 -> writeRegister refused & zero fetch calls to 10.0.0.99
+		await session.disconnect();
+		expect(session.canWriteNetworkTarget).toBe(true);
+
+		session.setHost('10.0.0.99');
+		expect(session.canWriteNetworkTarget).toBe(false);
+
+		const writesBefore = server.writeRequests.length;
+		const refusedOutcome = await session.writeRegister(0x04, 0xcc, 0xff);
+		expect(refusedOutcome).toMatchObject({
+			status: 'error',
+			address: 0x04,
+			requested: 0xcc,
+			error: { code: 'invalid-target' }
+		});
+		expect(server.writeRequests).toHaveLength(writesBefore);
+	});
+
 	it('restarts SSE on interval and rawLogEnabled changes without clearing frame or flickering idle', async () => {
 		const snap = makeSnapshot(0x12);
 		const server = await startMockApiServer({
@@ -1188,7 +1280,7 @@ describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and re
 		expect(session.frame.read(0)).toBe(0x10);
 
 		// Start slow HTTP refresh while SSE advances to seq 2
-		session.refreshNow();
+		session.refresh();
 		await waitFor(() => server.snapshotRequests.length === 1);
 		server.streams[0]?.sendEvent({
 			type: 'snapshot',
@@ -1204,12 +1296,12 @@ describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and re
 
 		// Older seq is ignored while newer seq is applied
 		snapshotMode = 'older-seq';
-		session.refreshNow();
+		session.refresh();
 		await waitFor(() => server.snapshotRequests.length === 2 && !session.refreshing);
 		expect(session.frame.read(0)).toBe(0x20);
 
 		snapshotMode = 'newer-seq';
-		session.refreshNow();
+		session.refresh();
 		await waitFor(() => session.frame.read(0) === 0x30 && !session.refreshing);
 		expect(session.frame.read(0)).toBe(0x30);
 	});
@@ -1297,7 +1389,7 @@ describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and re
 		expect(session.frame.read(0)).toBe(0x11);
 
 		// Manual refresh stores ETag for A
-		session.refreshNow();
+		session.refresh();
 		await waitFor(() => session.frame.capturedAt === 2000 && !session.refreshing);
 
 		// SSE updates frame to B
@@ -1310,7 +1402,7 @@ describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and re
 		await waitFor(() => session.frame.read(0) === 0x22);
 
 		// Hardware returns to A; manual refresh must not stay stuck on B via stale 304
-		session.refreshNow();
+		session.refresh();
 		await waitFor(() => session.frame.capturedAt === 4000 && !session.refreshing);
 		expect(server.snapshotRequests[1]?.ifNoneMatch).toBeNull();
 		expect(session.frame.read(0)).toBe(0x11);
@@ -1358,7 +1450,7 @@ describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and re
 		await waitFor(() => session.status.kind === 'connected');
 
 		// Delayed HTTP refresh started before SSE error event
-		session.refreshNow();
+		session.refresh();
 		await waitFor(() => pendingReleases.length === 1);
 		server.streams[0]?.sendEvent({ type: 'error', code: 'unreachable' });
 		await waitFor(() => session.status.kind === 'error');
@@ -1371,7 +1463,7 @@ describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and re
 		// Delayed HTTP refresh started before unexpected SSE stream EOF
 		session.retry();
 		await waitFor(() => server.streams.length === 2 && session.status.kind === 'connected');
-		session.refreshNow();
+		session.refresh();
 		await waitFor(() => pendingReleases.length === 1);
 		server.streams[1]?.close();
 		await waitFor(() => session.status.kind === 'error' && !session.connected);

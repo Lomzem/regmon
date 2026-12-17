@@ -1,4 +1,9 @@
-export { computeWriteEditMask, decodeRegister, formatFieldValue } from './decode';
+export {
+	computeWriteEditMask,
+	decodeRegister,
+	formatFieldValue,
+	maskWritableDraft
+} from './decode';
 export { createRegisterMap, type RegisterMapModel } from './model.svelte';
 export { default as RdlControl } from './RdlControl.svelte';
 export type {

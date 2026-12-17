@@ -1,14 +1,10 @@
 export { default as ConnectionControl } from './ConnectionControl.svelte';
-export { EVENT_MAX_GLOBAL, EVENT_MAX_PER_ADDRESS, EventStore } from './events.svelte';
-export { FrameStore, type FrameTransition } from './frame.svelte';
-export { LOG_MAX_CHARS, LOG_MAX_LINES, LogStore } from './log.svelte';
+export { type FrameTransition } from './frame.svelte';
 export { DeviceSession, createDeviceSession, formatTargetSearch } from './session.svelte';
 export {
 	ServerClientError,
 	fetchDeviceSnapshot,
-	fetchServerHealth,
 	openDeviceStream,
-	writeNetworkRegister,
 	type DeviceSnapshotResult,
 	type FetchDeviceSnapshotOptions,
 	type OpenDeviceStreamOptions,

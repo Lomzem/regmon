@@ -298,11 +298,15 @@ export class TargetHub {
 			return Either.left(toDeviceErrorPayload(result.left));
 		}
 
+		const hadOutageError = entry.latestError !== null;
 		const write = result.right;
 		this.nextSeq += 1;
 		const seq = this.nextSeq;
 		entry.consecutiveErrors = 0;
 		entry.latestError = null;
+		if (hadOutageError) {
+			entry.latestSnapshot = null;
+		}
 
 		const notification: DeviceWriteNotification = {
 			address: write.address,

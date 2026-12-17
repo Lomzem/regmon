@@ -1025,9 +1025,12 @@ describe.concurrent('device-server HTTP API and OGP acquisition', () => {
 		});
 		expect(foreignOrigin.status).toBe(403);
 		expect(foreignOrigin.headers.get('access-control-allow-origin')).toBeNull();
-		expect(Effect.runSync(decodeDeviceErrorPayload(await foreignOrigin.text())).code).toBe(
-			'read-only'
-		);
+		const foreignJson = JSON.parse(await foreignOrigin.text()) as Record<string, unknown>;
+		expect(Object.keys(foreignJson).sort()).toEqual(['code', 'detail']);
+		expect(Effect.runSync(decodeDeviceErrorPayload(JSON.stringify(foreignJson)))).toEqual({
+			code: 'read-only',
+			detail: 'cross-origin'
+		});
 		expect(peer.commands).toHaveLength(0);
 
 		// Missing Content-Type -> 400
@@ -1068,7 +1071,12 @@ describe.concurrent('device-server HTTP API and OGP acquisition', () => {
 			body: validBody
 		});
 		expect(roWrite.status).toBe(403);
-		expect(Effect.runSync(decodeDeviceErrorPayload(await roWrite.text())).code).toBe('read-only');
+		const roJson = JSON.parse(await roWrite.text()) as Record<string, unknown>;
+		expect(Object.keys(roJson).sort()).toEqual(['code', 'detail']);
+		expect(Effect.runSync(decodeDeviceErrorPayload(JSON.stringify(roJson)))).toEqual({
+			code: 'read-only',
+			detail: 'server-read-only'
+		});
 		expect(peer.commands).toEqual(['fpgarw 0x10 0x22']);
 	});
 
@@ -1145,6 +1153,128 @@ describe.concurrent('device-server HTTP API and OGP acquisition', () => {
 		if (busyResponse) {
 			expect(Effect.runSync(decodeDeviceErrorPayload(await busyResponse.text())).code).toBe('busy');
 		}
+	});
+
+	it('isolates passive SSE viewers from coworker write NAKs and avoids broadcasting stale pre-outage snapshots after recovery writes', async () => {
+		// Part A: Passive SSE viewer keeps receiving snapshots/ticks WITHOUT error on coworker write NAK
+		const cardBytes = Uint8Array.from({ length: 256 }, (_, i) => i & 0xff);
+		const peer = await createMockOgpServer(14, (ctx) => {
+			if (ctx.commandText === 'fpgara') {
+				ctx.sendRaw(ackFrame(ctx.slot, 0));
+				ctx.sendRaw(printFrame(ctx.slot, 'Unrecognized input: fpgara'));
+				return;
+			}
+			const readMatch = /^fpgarr 0x([0-9a-f]+)$/.exec(ctx.commandText);
+			if (readMatch) {
+				const addr = Number.parseInt(readMatch[1], 16);
+				const val = cardBytes[addr].toString(16).padStart(2, '0');
+				ctx.sendRaw(ackFrame(ctx.slot, 0));
+				ctx.sendRaw(printFrame(ctx.slot, `Register 0x${addr.toString(16)} = 0x${val}`));
+				return;
+			}
+			if (ctx.commandText.startsWith('fpgarw ')) {
+				ctx.sendRaw(ackFrame(ctx.slot, 1));
+			}
+		});
+
+		const server = await startTestServer(['--no-static', '--reg-read-concurrency', '4']);
+		const streamUrl = `${server.url}/api/stream?host=127.0.0.1&port=${peer.port}&slot=14&interval=100`;
+		const viewer = await openSseClient(streamUrl);
+		expect((await viewer.nextEvent(3000)).event.type).toBe('snapshot');
+
+		const nakRes = await fetch(`${server.url}/api/write`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				host: '127.0.0.1',
+				port: peer.port,
+				slot: 14,
+				address: 0x05,
+				value: 0xaa
+			})
+		});
+		expect(nakRes.status).toBe(502);
+		expect(Effect.runSync(decodeDeviceErrorPayload(await nakRes.text())).code).toBe('unsupported');
+
+		// Passive viewer must continue receiving healthy tick/snapshot events with zero error events
+		const afterNak1 = await viewer.nextEvent(2000);
+		const afterNak2 = await viewer.nextEvent(2000);
+		expect(['tick', 'snapshot']).toContain(afterNak1.event.type);
+		expect(['tick', 'snapshot']).toContain(afterNak2.event.type);
+		expect(peer.connectionCount()).toBe(1);
+		viewer.close();
+
+		// Part B: Recovery write during outage error backoff does NOT broadcast stale pre-outage bytes
+		const recoveryBytes = Uint8Array.from({ length: 256 }, () => 0x11);
+		let failReads = false;
+		const outagePeer = await createMockOgpServer(4, (ctx) => {
+			if (ctx.commandText === 'fpgara') {
+				if (failReads) {
+					ctx.sendRaw(ackFrame(ctx.slot, 1));
+					return;
+				}
+				ctx.sendRaw(printFrame(ctx.slot, formatDumpFromBytes(recoveryBytes)));
+				ctx.sendRaw(ackFrame(ctx.slot, 0));
+				return;
+			}
+			const match = /^fpgarw 0x([0-9a-f]+) 0x([0-9a-f]+)$/.exec(ctx.commandText);
+			if (!match) return;
+			const addr = Number.parseInt(match[1], 16);
+			const val = Number.parseInt(match[2], 16);
+			// Hardware rebooted with fresh values (0x22 everywhere) before recovery write succeeded
+			recoveryBytes.fill(0x22);
+			recoveryBytes[addr] = val;
+			failReads = false;
+			ctx.sendRaw(ackFrame(ctx.slot, 0));
+			ctx.sendRaw(
+				printFrame(
+					ctx.slot,
+					`Register 0x${addr.toString(16)} = 0x${formatHexByte(val).toLowerCase()}`
+				)
+			);
+		});
+
+		const outageStreamUrl = `${server.url}/api/stream?host=127.0.0.1&port=${outagePeer.port}&slot=4&interval=100`;
+		const sub = await openSseClient(outageStreamUrl);
+		const initial = await sub.nextEvent();
+		expect(initial.event.type).toBe('snapshot');
+		if (initial.event.type === 'snapshot') {
+			expect(decodeSnapshotBase64(initial.event.data)?.[0x01]).toBe(0x11);
+		}
+
+		failReads = true;
+		let sawError = false;
+		for (let attempt = 0; attempt < 5; attempt += 1) {
+			const ev = await sub.nextEvent(1500);
+			if (ev.event.type === 'error') {
+				sawError = true;
+				break;
+			}
+		}
+		expect(sawError).toBe(true);
+
+		const recoverRes = await fetch(`${server.url}/api/write`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				host: '127.0.0.1',
+				port: outagePeer.port,
+				slot: 4,
+				address: 0x00,
+				value: 0x77
+			})
+		});
+		expect(recoverRes.status).toBe(200);
+
+		// Next snapshot sent to subscriber must come from fresh capture (byte[1] === 0x22), NOT stale 0x11!
+		const nextEvent = await sub.nextEvent(2000);
+		expect(nextEvent.event.type).toBe('snapshot');
+		if (nextEvent.event.type === 'snapshot') {
+			const decoded = decodeSnapshotBase64(nextEvent.event.data);
+			expect(decoded?.[0x00]).toBe(0x77);
+			expect(decoded?.[0x01]).toBe(0x22);
+		}
+		sub.close();
 	});
 });
 

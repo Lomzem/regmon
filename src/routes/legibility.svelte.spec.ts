@@ -141,6 +141,40 @@ function isVisibleElement(el: Element): boolean {
 	return rect.width > 0 && rect.height > 0;
 }
 
+function isOverflowClipped(value: string): boolean {
+	return value === 'hidden' || value === 'clip';
+}
+
+function assertNotClippedByOverflowAncestor(el: HTMLElement, label: string, text: string): void {
+	const elRect = el.getBoundingClientRect();
+	let ancestor = el.parentElement;
+	while (ancestor && ancestor !== document.body && ancestor !== document.documentElement) {
+		const style = window.getComputedStyle(ancestor);
+		const ancRect = ancestor.getBoundingClientRect();
+		if (isOverflowClipped(style.overflowX)) {
+			expect(
+				elRect.left,
+				`${label}: left edge of "${text}" clipped by overflow-x:${style.overflowX} ancestor`
+			).toBeGreaterThanOrEqual(ancRect.left - 1);
+			expect(
+				elRect.right,
+				`${label}: right edge of "${text}" clipped by overflow-x:${style.overflowX} ancestor`
+			).toBeLessThanOrEqual(ancRect.right + 1);
+		}
+		if (isOverflowClipped(style.overflowY)) {
+			expect(
+				elRect.top,
+				`${label}: top edge of "${text}" clipped by overflow-y:${style.overflowY} ancestor`
+			).toBeGreaterThanOrEqual(ancRect.top - 1);
+			expect(
+				elRect.bottom,
+				`${label}: bottom edge of "${text}" clipped by overflow-y:${style.overflowY} ancestor`
+			).toBeLessThanOrEqual(ancRect.bottom + 1);
+		}
+		ancestor = ancestor.parentElement;
+	}
+}
+
 function assertLegibleElementsUnclipped(container: Element, label: string): void {
 	const nodes = Array.from(container.querySelectorAll<HTMLElement>('[data-legible]')).filter(
 		isVisibleElement
@@ -163,6 +197,7 @@ function assertLegibleElementsUnclipped(container: Element, label: string): void
 			heightDelta,
 			`${label}: vertical clip on "${text}" (scrollHeight=${el.scrollHeight}, clientHeight=${el.clientHeight})`
 		).toBeLessThanOrEqual(1);
+		assertNotClippedByOverflowAncestor(el, label, text);
 	}
 }
 

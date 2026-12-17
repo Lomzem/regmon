@@ -350,7 +350,7 @@
 	}
 </script>
 
-<svelte:window onscroll={hideTooltip} />
+<svelte:window onscroll={hideTooltip} onkeydown={hideTooltip} />
 <svelte:document onvisibilitychange={() => document.hidden && hideTooltip()} />
 
 <div

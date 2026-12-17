@@ -15,6 +15,7 @@ import {
 	computeWriteEditMask,
 	createRegisterMap,
 	decodeRegister,
+	maskWritableDraft,
 	type FieldDefinition,
 	type RegisterMapModel
 } from '$lib/features/register-map';
@@ -140,11 +141,17 @@ export function createMonitorModel(options: MonitorModelOptions = {}): MonitorMo
 		initialPort: defaults.settings.port,
 		initialSlot: defaults.settings.slot,
 		serial: options.serial,
-		onConfigCommit: (config) => writer.saveSettingsNow(currentSettings(config))
+		onConfigCommit: (config) => writer.saveSettingsNow(currentSettings(config)),
+		onSessionReset: () => {
+			draft = null;
+		}
 	});
 
 	const registerMap = createRegisterMap({
-		onPersist: (rdl) => writer.saveRdl(rdl)
+		onPersist: (rdl) => {
+			writer.saveRdl(rdl);
+			if (!canWriteSelected()) draft = null;
+		}
 	});
 
 	function syncLogVisibility(): void {
@@ -163,11 +170,17 @@ export function createMonitorModel(options: MonitorModelOptions = {}): MonitorMo
 	}
 
 	function canWriteSelected(): boolean {
-		if (session.mode !== 'network' || !session.serverWritable || !session.frame.hasData) {
-			return false;
-		}
+		if (!session.canWriteNetworkTarget) return false;
 		return !decodeSelected().readOnly;
 	}
+
+	const stopDraftWatcher = $effect.root(() => {
+		$effect(() => {
+			if (!canWriteSelected() && draft !== null) {
+				draft = null;
+			}
+		});
+	});
 
 	function applySelectedAddress(next: number): void {
 		selectedFlags[selectedAddress] = false;
@@ -248,17 +261,17 @@ export function createMonitorModel(options: MonitorModelOptions = {}): MonitorMo
 	}
 
 	function setDraft(value: number | null): void {
-		if (value === null) {
+		if (value === null || !canWriteSelected()) {
 			draft = null;
 			return;
 		}
-		const normalized = value & 0xff;
 		const decoded = decodeSelected();
-		if (decoded.byte !== null && normalized === decoded.byte && decoded.writeOnlyBitMask === 0) {
+		const masked = maskWritableDraft(value, decoded.byte, decoded.readOnlyBitMask);
+		if (decoded.byte !== null && masked === decoded.byte && decoded.writeOnlyBitMask === 0) {
 			draft = null;
 			return;
 		}
-		draft = normalized;
+		draft = masked;
 	}
 
 	function toggleDraftBit(bit: number): void {
@@ -289,13 +302,22 @@ export function createMonitorModel(options: MonitorModelOptions = {}): MonitorMo
 	}
 
 	async function commitDraft(): Promise<WriteOutcome | null> {
-		if (draft === null) return null;
+		if (draft === null || !canWriteSelected()) {
+			draft = null;
+			return null;
+		}
 		const address = selectedAddress;
-		const requested = draft;
+		const draftAtCommit = draft;
 		const decoded = decodeSelected();
-		const editMask = computeWriteEditMask(requested, decoded.byte, decoded.writeOnlyBitMask);
+		const requested = maskWritableDraft(draftAtCommit, decoded.byte, decoded.readOnlyBitMask);
+		const editMask = computeWriteEditMask(
+			requested,
+			decoded.byte,
+			decoded.writeOnlyBitMask,
+			decoded.readOnlyBitMask
+		);
 		const outcome = await session.writeRegister(address, requested, editMask);
-		if (outcome.status === 'ok' && selectedAddress === address && draft === requested) {
+		if (outcome.status === 'ok' && selectedAddress === address && draft === draftAtCommit) {
 			draft = null;
 		}
 		return outcome;
@@ -314,6 +336,7 @@ export function createMonitorModel(options: MonitorModelOptions = {}): MonitorMo
 	function dispose(): void {
 		if (disposed) return;
 		disposed = true;
+		stopDraftWatcher();
 		writer.dispose();
 		session.dispose();
 	}
@@ -337,7 +360,7 @@ export function createMonitorModel(options: MonitorModelOptions = {}): MonitorMo
 			return highlightedFieldIndex;
 		},
 		get draft() {
-			return draft;
+			return canWriteSelected() ? draft : null;
 		},
 		isSelected,
 		isWatched,

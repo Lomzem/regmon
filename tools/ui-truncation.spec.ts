@@ -47,20 +47,116 @@ describe('ui-truncation structural guards', () => {
 		expect(enumViolations).toHaveLength(1);
 		expect(enumViolations[0]?.rule).toBe('legible-field-truncation');
 
-		const historicalUntitledHeader = `
+		const historicalHeaderInInspector = `
 			<script lang="ts">
 				let registerName = 'Long Enum Configuration Register With Extended Display Title';
 			</script>
-			<span class="min-w-0 flex-1 truncate text-sm font-medium text-foreground">
+			<span class="min-w-0 flex-1 truncate text-sm font-medium text-foreground" title={registerName}>
 				{registerName}
 			</span>
 		`;
-		const titleViolations = checkUiTruncationSource(
-			historicalUntitledHeader,
+		const headerViolations = checkUiTruncationSource(
+			historicalHeaderInInspector,
 			'src/lib/features/monitor/Inspector.svelte'
 		);
-		expect(titleViolations).toHaveLength(1);
-		expect(titleViolations[0]?.rule).toBe('missing-truncation-title');
+		expect(headerViolations).toHaveLength(1);
+		expect(headerViolations[0]?.rule).toBe('disallowed-file-truncation');
+	});
+
+	it('rejects truncation outside the justified chrome allowlist even when title= is present', () => {
+		const titledTruncate = `
+			<script lang="ts">
+				let name = 'Long Register Name';
+			</script>
+			<span class="truncate" title={name}>{name}</span>
+		`;
+		for (const disallowedFile of [
+			'src/lib/features/monitor/Inspector.svelte',
+			'src/lib/features/monitor/RegisterGrid.svelte',
+			'src/lib/features/monitor/NewFeature.svelte'
+		]) {
+			const violations = checkUiTruncationSource(titledTruncate, disallowedFile);
+			expect(violations, disallowedFile).toHaveLength(1);
+			expect(violations[0]?.rule).toBe('disallowed-file-truncation');
+		}
+	});
+
+	it('rejects nullish and empty title bypasses (title={undefined}, title={null}, title={""}) in allowlisted files', () => {
+		const nullishTitles = `
+			<script lang="ts">
+				let label = 'Status';
+			</script>
+			<span class="truncate" title={undefined}>{label}</span>
+			<span class="truncate" title={null}>{label}</span>
+			<span class="truncate" title={''}>{label}</span>
+			<span class="truncate" title={void 0}>{label}</span>
+			<span class="truncate" title={undefined || null}>{label}</span>
+		`;
+		const violations = checkUiTruncationSource(
+			nullishTitles,
+			'src/lib/features/monitor/Watch.svelte'
+		);
+		expect(violations.map((v) => v.rule)).toEqual([
+			'missing-truncation-title',
+			'missing-truncation-title',
+			'missing-truncation-title',
+			'missing-truncation-title',
+			'missing-truncation-title'
+		]);
+	});
+
+	it('rejects inline style= and <style> block CSS truncation bypasses', () => {
+		const cssBypass = `
+			<script lang="ts">
+				let label = 'EXTENDED_ENUM';
+			</script>
+			<span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{label}</span>
+			<span style="-webkit-line-clamp: 2">{label}</span>
+			<span style:text-overflow="ellipsis">{label}</span>
+			<span class="custom-cut">{label}</span>
+			<style>
+				.custom-cut {
+					text-overflow: ellipsis;
+					-webkit-line-clamp: 2;
+				}
+			</style>
+		`;
+		const violations = checkUiTruncationSource(cssBypass, 'src/lib/features/monitor/Watch.svelte');
+		expect(violations.map((v) => v.rule)).toEqual([
+			'css-truncation',
+			'css-truncation',
+			'css-truncation',
+			'css-truncation',
+			'css-truncation'
+		]);
+	});
+
+	it('rejects overflow-hidden/clip + whitespace-nowrap on legible elements and <dd>', () => {
+		const nowrapClip = `
+			<script lang="ts">
+				let label = 'Preferred Video Format';
+				let enumName = 'EXTENDED_DIAGNOSTIC_LOOPBACK_CALIBRATION_MODE';
+			</script>
+			<span class="overflow-hidden whitespace-nowrap" data-legible>{label}</span>
+			<span class="overflow-x-clip sm:whitespace-nowrap" data-field-value>{enumName}</span>
+			<div data-field-name="OP_MODE">
+				<span class="overflow-hidden whitespace-nowrap">{label}</span>
+			</div>
+			<dl>
+				<dt>0x1</dt>
+				<dd class="overflow-hidden whitespace-nowrap">{enumName}</dd>
+			</dl>
+		`;
+		const violations = checkUiTruncationSource(
+			nowrapClip,
+			'src/lib/features/monitor/Inspector.svelte'
+		);
+		expect(violations.map((v) => v.rule)).toEqual([
+			'legible-field-truncation',
+			'legible-field-truncation',
+			'legible-field-truncation',
+			'legible-field-truncation'
+		]);
 	});
 
 	it('catches text-ellipsis, line-clamp-*, responsive variants, and dynamic class expressions', () => {
@@ -75,7 +171,7 @@ describe('ui-truncation structural guards', () => {
 		`;
 		const violations = checkUiTruncationSource(
 			variantClamp,
-			'src/lib/features/monitor/Inspector.svelte'
+			'src/lib/features/monitor/Watch.svelte'
 		);
 		expect(violations.map((v) => v.rule)).toEqual([
 			'legible-field-truncation',
@@ -84,13 +180,12 @@ describe('ui-truncation structural guards', () => {
 		]);
 	});
 
-	it('passes on wrapping legible fields, titled truncated controls, and static short labels', () => {
-		const validMarkup = `
+	it('passes on wrapping legible fields in Inspector and titled truncated chrome in allowlisted files', () => {
+		const inspectorMarkup = `
 			<script lang="ts">
 				let registerLabel = 'Long Enum Configuration Register With Extended Display Title';
 				let fieldLabel = 'Preferred Video Format';
 				let enumName = 'FMT_1920X1080P';
-				let fileName = 'alt-very-long-register-definition-name.rdl';
 			</script>
 			<span class="min-w-0 flex-1 break-words text-sm font-medium" title={registerLabel} data-legible>
 				{registerLabel}
@@ -107,12 +202,23 @@ describe('ui-truncation structural guards', () => {
 				<dt>0x3</dt>
 				<dd class="break-all font-mono" data-enum-value data-legible>{enumName}</dd>
 			</dl>
-			<span class="min-w-0 flex-1 truncate font-mono" title={fileName}>{fileName}</span>
-			<span class="truncate text-left">Load RDL</span>
 			<span class="line-clamp-none" data-legible>{fieldLabel}</span>
 		`;
 		expect(
-			checkUiTruncationSource(validMarkup, 'src/lib/features/monitor/Inspector.svelte')
+			checkUiTruncationSource(inspectorMarkup, 'src/lib/features/monitor/Inspector.svelte')
+		).toEqual([]);
+
+		const allowlistedChrome = `
+			<script lang="ts">
+				let fileName = 'alt-very-long-register-definition-name.rdl';
+				let statusLabel = 'Unreachable';
+			</script>
+			<span class="min-w-0 flex-1 truncate font-mono" title={fileName}>{fileName}</span>
+			<span class="truncate font-mono" title={statusLabel || undefined}>{statusLabel}</span>
+			<span class="truncate text-left">Load RDL</span>
+		`;
+		expect(
+			checkUiTruncationSource(allowlistedChrome, 'src/lib/features/register-map/RdlControl.svelte')
 		).toEqual([]);
 	});
 });

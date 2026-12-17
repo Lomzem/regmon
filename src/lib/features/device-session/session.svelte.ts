@@ -197,6 +197,19 @@ export class DeviceSession {
 		return this.validateCurrentTarget() !== null;
 	}
 
+	get canWriteNetworkTarget(): boolean {
+		if (
+			this.disposed ||
+			this.mode !== 'network' ||
+			!this.serverWritable ||
+			!this.frame.hasData ||
+			this.loadedTarget === null
+		) {
+			return false;
+		}
+		return this.currentFormTargetMatches(this.loadedTarget);
+	}
+
 	mode = $state<TransportMode>('network');
 	status = $state<SessionStatus>({ kind: 'idle' });
 	rawLogEnabled = $state(false);
@@ -210,6 +223,7 @@ export class DeviceSession {
 	port = $state(String(DEFAULT_OGP_PORT));
 	slot = $state('1');
 	connectedTarget = $state<DeviceTarget | null>(null);
+	loadedTarget = $state<DeviceTarget | null>(null);
 	connected = $state(false);
 	pendingWrites = $state<Record<number, PendingWrite>>({});
 	writeOutcomes = $state<Record<number, WriteOutcome>>({});
@@ -220,6 +234,7 @@ export class DeviceSession {
 	private browserInitialized = false;
 	private readonly requestTimeoutMs: number;
 	private readonly onConfigCommit?: (config: DeviceSessionConfig) => void;
+	private readonly onSessionReset?: () => void;
 	private healthAbort: AbortController | null = null;
 	private networkAbort: AbortController | null = null;
 	private refreshAbort: AbortController | null = null;
@@ -249,6 +264,7 @@ export class DeviceSession {
 		this.initialMode = options.initialMode ?? 'network';
 		this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_SERIAL_TIMEOUT_MS;
 		this.onConfigCommit = options.onConfigCommit;
+		this.onSessionReset = options.onSessionReset;
 		this.intervalMs = options.initialIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
 		this.mode = 'network';
 		this.host = options.initialHost ?? '';
@@ -311,6 +327,8 @@ export class DeviceSession {
 		this.mode = resolved;
 		this.status = { kind: 'idle' };
 		this.connectedTarget = null;
+		this.loadedTarget = null;
+		this.onSessionReset?.();
 		this.emitConfigCommit();
 	}
 
@@ -434,10 +452,6 @@ export class DeviceSession {
 		this.connectSerial();
 	}
 
-	refreshNow(): void {
-		this.refresh();
-	}
-
 	refresh(): void {
 		if (this.disposed || this.refreshing) return;
 		if (this.mode === 'network') {
@@ -461,8 +475,8 @@ export class DeviceSession {
 			return { status: 'error', address, requested, error: guardError, at: Date.now() };
 		}
 
-		const target = this.resolveNetworkTarget();
-		if (target === null) {
+		const target = this.loadedTarget;
+		if (target === null || !this.canWriteNetworkTarget) {
 			return {
 				status: 'error',
 				address,
@@ -470,10 +484,6 @@ export class DeviceSession {
 				error: { code: 'invalid-target' },
 				at: Date.now()
 			};
-		}
-
-		if (!this.connected) {
-			this.resetIfTargetChanged(target);
 		}
 
 		const mask = editMask & 0xff;
@@ -545,6 +555,7 @@ export class DeviceSession {
 		this.lastEtag = null;
 		this.pendingWrites = {};
 		this.status = { kind: 'idle' };
+		this.onSessionReset?.();
 
 		const activePoll = this.pollFiber;
 		const activeConnection = this.connectionFiber;
@@ -572,6 +583,11 @@ export class DeviceSession {
 		});
 	}
 
+	private currentFormTargetMatches(target: DeviceTarget): boolean {
+		const current = this.validateCurrentTarget();
+		return current !== null && canonicalTargetKey(current) === canonicalTargetKey(target);
+	}
+
 	private resolveNetworkTarget(): DeviceTarget | null {
 		if (this.connected && this.connectedTarget) return this.connectedTarget;
 		return this.validateCurrentTarget();
@@ -581,6 +597,7 @@ export class DeviceSession {
 		if (this.disposed || this.mode !== 'network') return { code: 'unsupported' };
 		if (!this.serverWritable) return { code: 'read-only' };
 		if (!isValidRegisterAddress(address)) return { code: 'invalid-target' };
+		if (!this.canWriteNetworkTarget) return { code: 'invalid-target' };
 		if (this.hasPendingWrite(address)) return { code: 'busy' };
 		return null;
 	}
@@ -602,9 +619,11 @@ export class DeviceSession {
 		const nextKey = canonicalTargetKey(target);
 		if (this.lastTargetKey === nextKey) return;
 		this.frame.reset();
+		this.loadedTarget = null;
 		this.events.clear();
 		this.log.clear();
 		this.clearWriteState();
+		this.onSessionReset?.();
 		this.lastEtag = null;
 		this.lastAppliedSeq = 0;
 		this.sseEventCount = 0;
@@ -639,9 +658,11 @@ export class DeviceSession {
 		this.ownWriteFromByKey.delete(key);
 
 		const from = sseFrom ?? this.frame.read(address) ?? -1;
-		this.frame.commitSingleByte(address, result.reported, result.at);
-		if (result.seq > 0) this.lastAppliedSeq = Math.max(this.lastAppliedSeq, result.seq);
-		this.lastEtag = null;
+		if (result.seq === 0 || result.seq >= this.lastAppliedSeq) {
+			this.frame.commitSingleByte(address, result.reported, result.at);
+			if (result.seq > 0) this.lastAppliedSeq = Math.max(this.lastAppliedSeq, result.seq);
+			this.lastEtag = null;
+		}
 
 		const ok = ((result.reported ^ requested) & editMask) === 0;
 		this.events.record({
@@ -833,8 +854,10 @@ export class DeviceSession {
 				this.lastEtag = result.etag;
 				if (!result.unchanged) {
 					const transitions = this.frame.commit(result.values, result.capturedAt);
+					this.loadedTarget = target;
 					this.recordPollTransitions(transitions, result.capturedAt);
 				} else {
+					if (this.frame.hasData) this.loadedTarget = target;
 					this.frame.capturedAt = result.capturedAt;
 				}
 				if (wasConnected) {
@@ -891,7 +914,7 @@ export class DeviceSession {
 				) {
 					return;
 				}
-				this.handleStreamEvent(event);
+				this.handleStreamEvent(target, event);
 			}
 		}).then(
 			() => {
@@ -957,7 +980,7 @@ export class DeviceSession {
 		return handled;
 	}
 
-	private handleSnapshotEvent(event: StreamSnapshotEvent): void {
+	private handleSnapshotEvent(target: DeviceTarget, event: StreamSnapshotEvent): void {
 		if (event.seq > 0 && event.seq < this.lastAppliedSeq) return;
 		const values = decodeSnapshotBase64(event.data);
 		if (values === null) {
@@ -971,6 +994,7 @@ export class DeviceSession {
 
 		const writeHandled = this.applyStreamWrites(event.seq, event.writes);
 		const transitions = this.frame.commit(values, event.capturedAt);
+		this.loadedTarget = target;
 		this.recordPollTransitions(transitions, event.capturedAt, writeHandled);
 
 		if (event.raw && event.raw.length > 0) {
@@ -980,9 +1004,9 @@ export class DeviceSession {
 		this.status = { kind: 'connected' };
 	}
 
-	private handleStreamEvent(event: StreamEvent): void {
+	private handleStreamEvent(target: DeviceTarget, event: StreamEvent): void {
 		if (event.type === 'snapshot') {
-			this.handleSnapshotEvent(event);
+			this.handleSnapshotEvent(target, event);
 			return;
 		}
 
@@ -1044,10 +1068,12 @@ export class DeviceSession {
 		this.refreshQueued = false;
 		this.refreshing = false;
 		this.connectedTarget = null;
+		this.loadedTarget = null;
 		this.frame.reset();
 		this.events.clear();
 		this.log.clear();
 		this.clearWriteState();
+		this.onSessionReset?.();
 		this.status = { kind: 'connecting' };
 
 		const acquirePort: Effect.Effect<SerialConnection, SerialFailure, Scope.Scope> = Effect.gen(

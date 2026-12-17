@@ -9,6 +9,7 @@
 	import {
 		decodeRegister,
 		formatFieldValue,
+		maskWritableDraft,
 		type BitOwner,
 		type DecodedField,
 		type FieldDefinition
@@ -71,23 +72,35 @@
 	let changeCount = $derived(model.session.frame.readChanges(model.selectedAddress));
 	let pending = $derived(model.session.getPendingWrite(model.selectedAddress));
 	let writeOutcome = $derived(model.session.getWriteOutcome(model.selectedAddress));
-	let displayByte = $derived(model.draft ?? pending?.value ?? currentByte);
 
 	let currentDecoded = $derived(
 		decodeRegister(model.registerMap.catalog, model.selectedAddress, currentByte, baselineByte)
 	);
+	let canEditLayout = $derived(
+		model.session.mode === 'network' && model.session.serverWritable && !currentDecoded.readOnly
+	);
+	let canWrite = $derived(canEditLayout && model.session.canWriteNetworkTarget);
+	let effectiveDraft = $derived(
+		canWrite && model.draft !== null
+			? maskWritableDraft(model.draft, currentByte, currentDecoded.readOnlyBitMask)
+			: null
+	);
+	let displayByte = $derived(effectiveDraft ?? pending?.value ?? currentByte);
 	let decoded = $derived(
 		decodeRegister(model.registerMap.catalog, model.selectedAddress, displayByte, baselineByte)
 	);
 	let watched = $derived(model.isWatched(model.selectedAddress));
-	let canWrite = $derived(
-		model.session.mode === 'network' &&
-			model.session.serverWritable &&
-			model.session.frame.hasData &&
-			!currentDecoded.readOnly
-	);
-	let isDirty = $derived(model.draft !== null);
+	let isDirty = $derived(effectiveDraft !== null);
 	let isPending = $derived(pending !== null);
+
+	$effect(() => {
+		if (!canWrite) {
+			activeCard = null;
+			cardInputText = '';
+			activeFieldInput = null;
+			fieldInputText = '';
+		}
+	});
 	let registerLabel = $derived(decoded.register?.displayName ?? decoded.register?.name ?? '');
 	let formattedBin = $derived(displayByte !== null ? formatSpacedBin(displayByte) : null);
 	let highNibble = $derived(decoded.bitOwners.slice(0, 4));
@@ -141,8 +154,8 @@
 	}
 
 	function bitDraftDirty(bit: number): boolean {
-		if (model.draft === null || currentByte === null) return false;
-		return (((model.draft ^ currentByte) >> bit) & 1) === 1;
+		if (effectiveDraft === null || currentByte === null) return false;
+		return (((effectiveDraft ^ currentByte) >> bit) & 1) === 1;
 	}
 
 	function bitBaselineDiff(bit: number): boolean {
@@ -177,6 +190,12 @@
 		model.discardDraft();
 	}
 
+	function parseCardInput(card: EditCard, raw: string): number | null {
+		if (card === 'hex') return parseHexByteInput(raw);
+		if (card === 'dec') return parseDecByteInput(raw);
+		return parseBinByteInput(raw);
+	}
+
 	function handleCardFocus(card: EditCard, event: FocusEvent): void {
 		cardInputText = formattedCardValue(card);
 		activeCard = card;
@@ -187,12 +206,7 @@
 		const raw = (event.currentTarget as HTMLInputElement).value;
 		activeCard = card;
 		cardInputText = raw;
-		const parsed =
-			card === 'hex'
-				? parseHexByteInput(raw)
-				: card === 'dec'
-					? parseDecByteInput(raw)
-					: parseBinByteInput(raw);
+		const parsed = parseCardInput(card, raw);
 		if (parsed !== null) {
 			model.setDraft(parsed);
 		}
@@ -208,6 +222,8 @@
 	function handleCardKeydown(card: EditCard, event: KeyboardEvent): void {
 		if (event.key === 'Enter') {
 			event.preventDefault();
+			if (!canWrite || isPending) return;
+			if (activeCard !== null && parseCardInput(activeCard, cardInputText) === null) return;
 			activeCard = null;
 			cardInputText = '';
 			void model.commitDraft();
@@ -226,7 +242,7 @@
 	}
 
 	function handleBitKeydown(event: KeyboardEvent): void {
-		if (event.key === 'Enter' && model.draft !== null && !isPending) {
+		if (event.key === 'Enter' && canWrite && isDirty && !isPending) {
 			event.preventDefault();
 			void model.commitDraft();
 		}
@@ -260,9 +276,16 @@
 		}
 	}
 
-	function handleFieldInputKeydown(event: KeyboardEvent): void {
+	function handleFieldInputKeydown(entry: DecodedField, event: KeyboardEvent): void {
 		if (event.key === 'Enter') {
 			event.preventDefault();
+			if (!canWrite || isPending) return;
+			if (
+				activeFieldInput === entry.field.name &&
+				parseFieldValueInput(fieldInputText, entry.field.width) === null
+			) {
+				return;
+			}
 			activeFieldInput = null;
 			fieldInputText = '';
 			void model.commitDraft();
@@ -276,7 +299,7 @@
 	}
 
 	function handleAsideKeydown(event: KeyboardEvent): void {
-		if (event.key !== 'Enter' || event.defaultPrevented || model.draft === null || isPending) {
+		if (event.key !== 'Enter' || event.defaultPrevented || !canWrite || !isDirty || isPending) {
 			return;
 		}
 		const target = event.target as HTMLElement | null;
@@ -327,7 +350,7 @@
 			{#if hasRdl}
 				{#key model.selectedAddress}
 					<span
-						class="min-w-0 flex-1 text-sm leading-5 font-medium break-words text-foreground"
+						class="max-h-full min-w-0 flex-1 overflow-y-auto text-sm leading-5 font-medium break-words text-foreground"
 						title={registerLabel || undefined}
 						data-legible
 					>
@@ -642,11 +665,11 @@
 		data-testid="inspector-action-strip"
 		class="flex h-8 shrink-0 items-center justify-between gap-2 contain-layout"
 	>
-		{#if isDirty && model.draft !== null}
+		{#if isDirty && effectiveDraft !== null}
 			<div class="flex min-w-0 items-center gap-2 font-mono text-xs tabular-nums">
 				<span data-testid="draft-diff" class="font-medium text-warning-foreground">
 					{currentByte !== null ? `0x${formatHexByte(currentByte)}` : '--'} → 0x{formatHexByte(
-						model.draft
+						effectiveDraft
 					)}
 				</span>
 				{#if outcomeLabel && writeOutcome && writeOutcome.status !== 'ok'}
@@ -659,7 +682,7 @@
 				<button
 					type="button"
 					data-testid="write-commit"
-					disabled={isPending}
+					disabled={isPending || !canWrite}
 					class={cn(
 						buttonVariants({ variant: 'default', size: 'xs' }),
 						'w-20 justify-center font-mono'
@@ -781,9 +804,10 @@
 					{#each decoded.fields as entry, index (entry.field.name)}
 						{@const fieldLabel = entry.field.displayName ?? entry.field.name}
 						{@const copyKey = `field-${index}`}
+						{@const fieldEditableLayout = canEditLayout && !entry.readOnly}
 						{@const fieldEditable = canWrite && !entry.readOnly}
 						{@const hasEnum = Boolean(entry.field.encode && entry.field.encode.entries.length > 0)}
-						{@const showBand2 = hasEnum || fieldEditable}
+						{@const showBand2 = hasEnum || fieldEditableLayout}
 						<div
 							role="listitem"
 							data-field-name={entry.field.name}
@@ -836,7 +860,7 @@
 												aria-hidden="true"
 												class={cn(
 													'pointer-events-none invisible col-start-1 row-start-1 font-mono break-all select-none',
-													fieldEditable && 'px-1 py-0.5'
+													fieldEditableLayout && 'px-1 py-0.5'
 												)}
 											>
 												{enumSizerText(entry)}
@@ -911,7 +935,10 @@
 														type="button"
 														data-testid="field-value"
 														disabled={entry.displayValue === null}
-														class="min-w-0 flex-1 text-left outline-none enabled:cursor-pointer enabled:hover:underline disabled:cursor-default"
+														class={cn(
+															'min-w-0 flex-1 text-left outline-none enabled:cursor-pointer enabled:hover:underline disabled:cursor-default',
+															fieldEditableLayout && 'px-1 py-0.5'
+														)}
 														onclick={() =>
 															entry.displayValue !== null &&
 															triggerCopy(copyKey, entry.displayValue)}
@@ -942,12 +969,13 @@
 												{/if}
 											</div>
 										</div>
-									{:else if fieldEditable}
+									{:else if fieldEditableLayout}
 										<div class="flex items-center justify-end gap-1.5">
 											{#if entry.field.width === 1}
 												<button
 													type="button"
 													data-testid={`field-toggle-${entry.field.name}`}
+													disabled={!fieldEditable}
 													aria-pressed={entry.value === 1}
 													class={cn(
 														buttonVariants({
@@ -957,21 +985,23 @@
 														'w-10 justify-center font-mono tabular-nums'
 													)}
 													onclick={() =>
+														fieldEditable &&
 														model.setDraftFieldValue(entry.field, entry.value === 1 ? 0 : 1)}
 												>
-													{entry.value === 1 ? '1' : '0'}
+													{entry.value === null ? '--' : entry.value === 1 ? '1' : '0'}
 												</button>
 											{:else}
 												<input
 													type="text"
 													data-testid={`field-input-${entry.field.name}`}
 													aria-label={fieldLabel}
-													class="h-6 w-20 rounded-sm border border-input bg-background px-1.5 text-right font-mono text-xs text-foreground tabular-nums outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50"
+													disabled={!fieldEditable}
+													class="h-6 w-20 rounded-sm border border-input bg-background px-1.5 text-right font-mono text-xs text-foreground tabular-nums outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50 disabled:opacity-50"
 													value={fieldHexInputValue(entry)}
 													onfocus={(event) => handleFieldInputFocus(entry, event)}
 													oninput={(event) => handleFieldInputChange(entry, event)}
 													onblur={() => handleFieldInputBlur(entry.field.name)}
-													onkeydown={handleFieldInputKeydown}
+													onkeydown={(event) => handleFieldInputKeydown(entry, event)}
 												/>
 											{/if}
 										</div>

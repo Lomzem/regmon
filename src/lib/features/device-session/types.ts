@@ -112,6 +112,7 @@ export interface DeviceSessionOptions {
 	readonly serial?: Serial | null;
 	readonly requestTimeoutMs?: number;
 	readonly onConfigCommit?: (config: DeviceSessionConfig) => void;
+	readonly onSessionReset?: () => void;
 }
 
 export type { DeviceTarget };

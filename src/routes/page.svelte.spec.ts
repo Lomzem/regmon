@@ -585,4 +585,109 @@ describe('Regmon page', () => {
 		await page.getByTestId('settings-toggle').click();
 		await expect.element(page.getByTestId('settings-dialog')).toHaveTextContent('Read-only');
 	});
+
+	it('clears staged drafts on Serial switch and sw=r RDL upload, blocks Enter on invalid partial hex, and dismisses grid tooltip on keydown', async () => {
+		const hadSerial = 'serial' in navigator;
+		const originalSerialDescriptor = Object.getOwnPropertyDescriptor(navigator, 'serial');
+		const restoreSerial = (): void => {
+			if (hadSerial) return;
+			if (originalSerialDescriptor) {
+				Object.defineProperty(navigator, 'serial', originalSerialDescriptor);
+			} else {
+				Reflect.deleteProperty(navigator, 'serial');
+			}
+		};
+		if (!hadSerial) {
+			Object.defineProperty(navigator, 'serial', {
+				configurable: true,
+				value: {
+					getPorts: async () => [],
+					requestPort: async () => Promise.reject(new Error('not used')),
+					addEventListener: () => undefined,
+					removeEventListener: () => undefined
+				}
+			});
+		}
+
+		await (async () => {
+			const fakeApi = installFakeDeviceApi({ writable: true });
+			const screen = render(Page);
+
+			await userEvent.fill(page.getByLabelText('Host'), '10.0.0.9');
+			await page.getByRole('button', { name: 'Connect' }).click();
+			await expect.poll(() => fakeApi.streamUrls.length).toBe(1);
+
+			const snap = buildSnapshotBytes(0x10);
+			fakeApi.emitSnapshotBytes(snap);
+			await expect.element(page.getByTestId('inspector-hex-input')).toHaveValue('0x10');
+
+			// 1. Invalid partial hex input (0x11Z) + Enter must NOT commit the previous valid draft (0x11)
+			const hexInput = page.getByTestId('inspector-hex-input');
+			await userEvent.fill(hexInput, '0x11');
+			await expect.element(page.getByTestId('draft-diff')).toHaveTextContent('0x10 → 0x11');
+			await userEvent.type(hexInput, 'Z');
+			await userEvent.keyboard('{Enter}');
+			expect(fakeApi.writes).toHaveLength(0);
+			await expect.element(page.getByTestId('draft-diff')).toBeVisible();
+
+			// 2. Upload RDL marking 0x00 sw=r -> draft clears immediately and write controls disappear
+			const fileInput = document.querySelector<HTMLInputElement>('input[type="file"]');
+			await userEvent.upload(
+				fileInput as HTMLInputElement,
+				new File(
+					[
+						`addrmap locked {
+							reg {
+								name = "Locked Status";
+								sw = r;
+								field { sw = r; } BITS[7:0];
+							} LOCKED @ 0x00;
+						};`
+					],
+					'locked.rdl',
+					{ type: 'text/plain' }
+				)
+			);
+			await expect
+				.element(page.getByRole('button', { name: 'Replace RDL locked.rdl' }))
+				.toBeVisible();
+			expect(document.querySelector('[data-testid="draft-diff"]')).toBeNull();
+			expect(document.querySelector('[data-testid="write-commit"]')).toBeNull();
+			expect(document.querySelector('[data-testid="inspector-hex-input"]')).toBeNull();
+
+			// 3. Hover over grid cell -> tooltip appears -> pressing 'b' dismisses tooltip immediately
+			const cell1 = document.querySelector<HTMLElement>('[data-register-address="1"]');
+			expect(cell1).not.toBeNull();
+			await userEvent.hover(page.elementLocator(cell1 as HTMLElement));
+			await expect.element(page.getByTestId('grid-tooltip')).toBeVisible();
+			await userEvent.keyboard('b');
+			await expect.poll(() => document.querySelector('[data-testid="grid-tooltip"]')).toBeNull();
+
+			// 4. Select writable 0x01 -> stage draft -> Disconnect -> Settings -> switch to Serial -> draft & Write vanish
+			cell1?.click();
+			await expect.element(page.getByTestId('inspector-hex-input')).toBeVisible();
+			const bit0 = document.querySelector<HTMLButtonElement>('[data-bit="0"]');
+			bit0?.click();
+			await expect.element(page.getByTestId('write-commit')).toBeVisible();
+
+			await page.getByRole('button', { name: 'Disconnect' }).click();
+			await expect.element(page.getByRole('button', { name: 'Connect' })).toBeVisible();
+			expect(document.querySelector('[data-testid="write-commit"]')).toBeNull();
+
+			// Re-stage draft while disconnected on same loadedTarget, then switch to Serial
+			bit0?.click();
+			await expect.element(page.getByTestId('write-commit')).toBeVisible();
+
+			await page.getByTestId('settings-toggle').click();
+			await expect.element(page.getByTestId('settings-dialog')).toBeVisible();
+			await page.getByRole('button', { name: 'Serial' }).click();
+			await userEvent.keyboard('{Escape}');
+
+			expect(document.querySelector('[data-testid="draft-diff"]')).toBeNull();
+			expect(document.querySelector('[data-testid="write-commit"]')).toBeNull();
+			expect(document.querySelector('[data-testid="inspector-hex-input"]')).toBeNull();
+
+			screen.unmount();
+		})().finally(restoreSerial);
+	});
 });

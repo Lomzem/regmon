@@ -1208,4 +1208,191 @@ describe.concurrent('OgpTargetClient register write behavior', () => {
 		expect(dropPeer.commands).toEqual(['fpgarw 0x10 0x55']);
 		expect(dropPeer.connectionCount()).toBe(1);
 	});
+
+	it('isolates mid-sweep write NAK (keeps TCP open), write timeout (reconnects sweep), and dual-write preemption', async () => {
+		// (a) Write NAK during fpgarr sweep -> write fails unsupported, connection stays open, sweep completes
+		const nakCardMemory = Uint8Array.from({ length: 256 }, (_, addr) => (addr + 0x10) & 0xff);
+		const nakPeer = await createMockOgpPeer(14, ({ socket, commandText, slot }) => {
+			if (commandText === 'fpgara') {
+				socket.write(ackFrame(slot, 0));
+				socket.write(printFrame(slot, 'Unrecognized input: fpgara'));
+				return;
+			}
+			const readMatch = /^fpgarr 0x([0-9a-f]+)$/.exec(commandText);
+			if (readMatch) {
+				const addr = Number.parseInt(readMatch[1], 16);
+				setTimeout(() => {
+					if (socket.destroyed) return;
+					const val = nakCardMemory[addr].toString(16).padStart(2, '0');
+					socket.write(ackFrame(slot, 0));
+					socket.write(printFrame(slot, `Register 0x${addr.toString(16)} = 0x${val}`));
+				}, 2);
+				return;
+			}
+			if (commandText.startsWith('fpgarw ')) {
+				socket.write(ackFrame(slot, 1));
+			}
+		});
+
+		// (b) Write timeout during fpgarr sweep -> write fails timeout, sweep reconnects and completes
+		const timeoutCardMemory = Uint8Array.from({ length: 256 }, (_, addr) => (addr ^ 0x5a) & 0xff);
+		const timeoutPeer = await createMockOgpPeer(14, ({ socket, commandText, slot }) => {
+			if (commandText === 'fpgara') {
+				socket.write(ackFrame(slot, 0));
+				socket.write(printFrame(slot, 'Unrecognized input: fpgara'));
+				return;
+			}
+			const readMatch = /^fpgarr 0x([0-9a-f]+)$/.exec(commandText);
+			if (readMatch) {
+				const addr = Number.parseInt(readMatch[1], 16);
+				setTimeout(() => {
+					if (socket.destroyed) return;
+					const val = timeoutCardMemory[addr].toString(16).padStart(2, '0');
+					socket.write(ackFrame(slot, 0));
+					socket.write(printFrame(slot, `Register 0x${addr.toString(16)} = 0x${val}`));
+				}, 2);
+				return;
+			}
+			// Silently drop fpgarw to trigger write timeout
+		});
+
+		// (c) Two writes preempt the same fpgarr sweep (already-read 0x00 + unread 0xc8)
+		const dualCardMemory = Uint8Array.from({ length: 256 }, (_, addr) => addr & 0xff);
+		const dualPeer = await createMockOgpPeer(14, ({ socket, commandText, slot }) => {
+			if (commandText === 'fpgara') {
+				socket.write(ackFrame(slot, 0));
+				socket.write(printFrame(slot, 'Unrecognized input: fpgara'));
+				return;
+			}
+			const readMatch = /^fpgarr 0x([0-9a-f]+)$/.exec(commandText);
+			if (readMatch) {
+				const addr = Number.parseInt(readMatch[1], 16);
+				setTimeout(() => {
+					if (socket.destroyed) return;
+					const val = dualCardMemory[addr].toString(16).padStart(2, '0');
+					socket.write(ackFrame(slot, 0));
+					socket.write(printFrame(slot, `Register 0x${addr.toString(16)} = 0x${val}`));
+				}, 2);
+				return;
+			}
+			const writeMatch = /^fpgarw 0x([0-9a-f]+) 0x([0-9a-f]+)$/.exec(commandText);
+			if (writeMatch) {
+				const addr = Number.parseInt(writeMatch[1], 16);
+				const val = Number.parseInt(writeMatch[2], 16);
+				dualCardMemory[addr] = val;
+				socket.write(ackFrame(slot, 0));
+				socket.write(
+					printFrame(
+						slot,
+						`Register 0x${addr.toString(16)} = 0x${val.toString(16).padStart(2, '0')}`
+					)
+				);
+			}
+		});
+
+		const report = await runBunWriteScenario<{
+			readonly nakWriteCode: string;
+			readonly nakSweepOk: boolean;
+			readonly nakSweepHex: string;
+			readonly timeoutWriteCode: string;
+			readonly timeoutSweepOk: boolean;
+			readonly timeoutSweepHex: string;
+			readonly dualWrite1Ok: boolean;
+			readonly dualWrite2Ok: boolean;
+			readonly dualSweepOk: boolean;
+			readonly dualByte0: number;
+			readonly dualByteC8: number;
+		}>(
+			`
+			const runNak = async () => {
+				const client = new OgpTargetClient({
+					host: '127.0.0.1',
+					port: cfg.nakPort,
+					slot: 14,
+					force: true,
+					timeoutMs: 2500,
+					regReadConcurrency: 4
+				});
+				const sweepPromise = client.captureSnapshot();
+				await Bun.sleep(25);
+				const writeRes = await client.writeRegister(0x10, 0xaa);
+				const sweepRes = await sweepPromise;
+				client.close();
+				return {
+					nakWriteCode: Either.isLeft(writeRes) ? writeRes.left.code : 'ok',
+					nakSweepOk: Either.isRight(sweepRes),
+					nakSweepHex: Either.isRight(sweepRes) ? bytesToHex(sweepRes.right.bytes) : ''
+				};
+			};
+
+			const runTimeout = async () => {
+				const client = new OgpTargetClient({
+					host: '127.0.0.1',
+					port: cfg.timeoutPort,
+					slot: 14,
+					force: true,
+					timeoutMs: 120,
+					regReadConcurrency: 4
+				});
+				const sweepPromise = client.captureSnapshot();
+				await Bun.sleep(25);
+				const writeRes = await client.writeRegister(0x10, 0xbb);
+				const sweepRes = await sweepPromise;
+				client.close();
+				return {
+					timeoutWriteCode: Either.isLeft(writeRes) ? writeRes.left.code : 'ok',
+					timeoutSweepOk: Either.isRight(sweepRes),
+					timeoutSweepHex: Either.isRight(sweepRes) ? bytesToHex(sweepRes.right.bytes) : ''
+				};
+			};
+
+			const runDual = async () => {
+				const client = new OgpTargetClient({
+					host: '127.0.0.1',
+					port: cfg.dualPort,
+					slot: 14,
+					force: true,
+					timeoutMs: 2500,
+					regReadConcurrency: 4
+				});
+				const sweepPromise = client.captureSnapshot();
+				await Bun.sleep(25);
+				const [w1, w2] = await Promise.all([
+					client.writeRegister(0x00, 0xde),
+					client.writeRegister(0xc8, 0xad)
+				]);
+				const sweepRes = await sweepPromise;
+				client.close();
+				return {
+					dualWrite1Ok: Either.isRight(w1),
+					dualWrite2Ok: Either.isRight(w2),
+					dualSweepOk: Either.isRight(sweepRes),
+					dualByte0: Either.isRight(sweepRes) ? sweepRes.right.bytes[0x00] : -1,
+					dualByteC8: Either.isRight(sweepRes) ? sweepRes.right.bytes[0xc8] : -1
+				};
+			};
+
+			const [a, b, c] = await Promise.all([runNak(), runTimeout(), runDual()]);
+			return { ...a, ...b, ...c };
+			`,
+			{ nakPort: nakPeer.port, timeoutPort: timeoutPeer.port, dualPort: dualPeer.port }
+		);
+
+		expect(report.nakWriteCode).toBe('unsupported');
+		expect(report.nakSweepOk).toBe(true);
+		expect(report.nakSweepHex).toBe(bytesToHex(nakCardMemory));
+		expect(nakPeer.connectionCount()).toBe(1);
+
+		expect(report.timeoutWriteCode).toBe('timeout');
+		expect(report.timeoutSweepOk).toBe(true);
+		expect(report.timeoutSweepHex).toBe(bytesToHex(timeoutCardMemory));
+		expect(timeoutPeer.connectionCount()).toBe(2);
+
+		expect(report.dualWrite1Ok).toBe(true);
+		expect(report.dualWrite2Ok).toBe(true);
+		expect(report.dualSweepOk).toBe(true);
+		expect(report.dualByte0).toBe(0xde);
+		expect(report.dualByteC8).toBe(0xad);
+		expect(dualPeer.connectionCount()).toBe(1);
+	});
 });

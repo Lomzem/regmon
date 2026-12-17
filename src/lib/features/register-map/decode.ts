@@ -95,11 +95,23 @@ export function formatFieldValue(value: number, width: number): string {
 export function computeWriteEditMask(
 	draft: number,
 	current: number | null,
-	writeOnlyBitMask: number
+	writeOnlyBitMask: number,
+	readOnlyBitMask = 0
 ): number {
-	const editableMask = ~writeOnlyBitMask & 0xff;
+	const editableMask = ~(writeOnlyBitMask | readOnlyBitMask) & 0xff;
 	if (current === null) return editableMask;
 	return (draft ^ current) & editableMask & 0xff;
+}
+
+export function maskWritableDraft(
+	draft: number,
+	current: number | null,
+	readOnlyBitMask: number
+): number {
+	const normalized = draft & 0xff;
+	if (current === null || readOnlyBitMask === 0) return normalized;
+	const roMask = readOnlyBitMask & 0xff;
+	return (normalized & ~roMask) | (current & roMask);
 }
 
 function decodeFieldsWithoutByte(register: RegisterDefinition | null): readonly DecodedField[] {

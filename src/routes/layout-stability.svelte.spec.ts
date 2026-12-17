@@ -873,4 +873,88 @@ describe('zero layout shift contract', () => {
 			await verifyColdLoadViewport(viewport, 'populated');
 		}
 	}, 30_000);
+
+	it('maintains CLS === 0 when pre-loaded RDL selects a mapped writable register (?addr=0x02) and first snapshot arrives after 700ms', async () => {
+		await page.viewport(1440, 900);
+		const preloadedRdl = `addrmap preload_board {
+			enum mode_e {
+				MODE_OFF = 2'd0;
+				MODE_ACTIVE_STANDARD = 2'd1;
+				MODE_EXTENDED_LOOPBACK = 2'd2;
+			};
+			reg {
+				name = "Preloaded Mixed Control";
+				field { name = "Operating Mode"; encode = mode_e; } OP_MODE[1:0];
+				field { name = "Enable Gate"; } EN[2:2];
+				field { name = "Gain Trim"; } GAIN[6:3];
+				field { name = "Status Ready"; sw = r; } READY[7:7];
+			} MIXED_CTRL @ 0x02;
+		};`;
+		window.localStorage.setItem(
+			SETTINGS_STORAGE_KEY,
+			JSON.stringify({
+				transportMode: 'network',
+				intervalMs: 250,
+				host: '10.0.0.5',
+				port: '5253',
+				slot: '1',
+				watches: []
+			})
+		);
+		window.localStorage.setItem(
+			RDL_STORAGE_KEY,
+			JSON.stringify({
+				fileName: 'preload.rdl',
+				source: preloadedRdl
+			})
+		);
+		window.history.replaceState(null, '', `${window.location.pathname}?addr=0x02`);
+
+		const api = installFakeDeviceApi();
+		const tracker = createClsTracker();
+		const screen = render(Page);
+		await document.fonts.ready;
+		await waitTwoFrames();
+
+		const baseline = captureLandmarks(true, true);
+		const modeRowBefore = readRect(document.querySelector('[data-field-name="OP_MODE"]'));
+		const enRowBefore = readRect(document.querySelector('[data-field-name="EN"]'));
+		const gainRowBefore = readRect(document.querySelector('[data-field-name="GAIN"]'));
+		const readyRowBefore = readRect(document.querySelector('[data-field-name="READY"]'));
+		expect(modeRowBefore).not.toBeNull();
+		expect(enRowBefore).not.toBeNull();
+		expect(gainRowBefore).not.toBeNull();
+		expect(readyRowBefore).not.toBeNull();
+
+		await page.getByRole('button', { name: 'Connect' }).click();
+		await expect.poll(() => api.streamUrls.length).toBe(1);
+
+		// Wait >500ms outside Chromium's hadRecentInput exclusion window before delivering first snapshot
+		await sleep(700);
+		const snap = buildPatternBytes(0x40);
+		snap[0x02] = 0x8d; // READY=1, GAIN=1, EN=1, OP_MODE=MODE_ACTIVE_STANDARD
+		api.emitSnapshot(snap);
+		await expect
+			.poll(() => document.querySelector('[data-register-address="2"]')?.textContent?.trim())
+			.toBe('8D');
+		await waitTwoFrames();
+
+		assertLandmarksStable(baseline, captureLandmarks(true, true), 'preloaded RDL delayed snapshot');
+		expect(
+			maxRectDelta(modeRowBefore!, readRect(document.querySelector('[data-field-name="OP_MODE"]'))!)
+		).toBeLessThanOrEqual(MAX_DRIFT_PX);
+		expect(
+			maxRectDelta(enRowBefore!, readRect(document.querySelector('[data-field-name="EN"]'))!)
+		).toBeLessThanOrEqual(MAX_DRIFT_PX);
+		expect(
+			maxRectDelta(gainRowBefore!, readRect(document.querySelector('[data-field-name="GAIN"]'))!)
+		).toBeLessThanOrEqual(MAX_DRIFT_PX);
+		expect(
+			maxRectDelta(readyRowBefore!, readRect(document.querySelector('[data-field-name="READY"]'))!)
+		).toBeLessThanOrEqual(MAX_DRIFT_PX);
+
+		assertZeroCls(tracker, 'preloaded RDL ?addr=0x02 + 700ms first snapshot');
+		tracker.disconnect();
+		screen.unmount();
+	}, 20_000);
 });

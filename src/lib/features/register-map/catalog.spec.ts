@@ -1,7 +1,7 @@
 import { Effect } from 'effect';
 import { describe, expect, it, vi } from 'vitest';
 import { EMPTY_CATALOG, buildRegisterCatalog } from './catalog';
-import { computeWriteEditMask, decodeRegister } from './decode';
+import { computeWriteEditMask, decodeRegister, maskWritableDraft } from './decode';
 import { createRegisterMap } from './model.svelte';
 import { parseRdl } from './parser';
 import type { PersistedRegisterMap } from './records';
@@ -503,12 +503,25 @@ describe('decodeRegister', () => {
 		);
 		expect(longEnum.fields.find((f) => f.field.name === 'AUX_DIV')?.maxEnumLabel).toBeNull();
 
-		// Write edit mask excludes write-only strobe bits and unedited bits
-		expect(computeWriteEditMask(0x83, 0x01, mixed.writeOnlyBitMask)).toBe(0x02);
+		// Write edit mask excludes BOTH write-only strobe bits AND read-only bits
+		expect(computeWriteEditMask(0x83, 0x01, mixed.writeOnlyBitMask, mixed.readOnlyBitMask)).toBe(
+			0x02
+		);
+		expect(computeWriteEditMask(0x63, 0x01, mixed.writeOnlyBitMask, mixed.readOnlyBitMask)).toBe(
+			0x02
+		);
 		// Writing only a write-only bit yields editMask 0 (never falsely mismatches on readback 0)
-		expect(computeWriteEditMask(0x80, 0x00, mixed.writeOnlyBitMask)).toBe(0x00);
-		// Writing before first snapshot checks all non-write-only bits
-		expect(computeWriteEditMask(0x85, null, mixed.writeOnlyBitMask)).toBe(0x7f);
+		expect(computeWriteEditMask(0x80, 0x00, mixed.writeOnlyBitMask, mixed.readOnlyBitMask)).toBe(
+			0x00
+		);
+		// Writing before first snapshot checks all editable (non-WO, non-RO) bits
+		expect(computeWriteEditMask(0x85, null, mixed.writeOnlyBitMask, mixed.readOnlyBitMask)).toBe(
+			0x1f
+		);
+		// maskWritableDraft preserves live sw=r bits while applying writable draft bits
+		expect(maskWritableDraft(0x01, 0x30, 0xf0)).toBe(0x31);
+		expect(maskWritableDraft(0x11, 0x20, 0xf0)).toBe(0x21);
+		expect(maskWritableDraft(0xff, 0x20, 0b0110_0000)).toBe(0xbf);
 	});
 });
 
