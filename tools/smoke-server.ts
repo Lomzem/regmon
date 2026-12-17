@@ -143,6 +143,40 @@ function startFpgaraMock(slot: number, delayMs = 0): MockOgpTargetServer {
 	});
 }
 
+function formatHexDump(bytes: Uint8Array): string {
+	return Array.from({ length: 16 }, (_, row) => {
+		const offset = row * 16;
+		const cells = Array.from({ length: 16 }, (_, col) =>
+			formatHexByte(bytes[offset + col]).toLowerCase()
+		).join(' ');
+		return `${offset.toString(16).padStart(2, '0')}: ${cells}\n`;
+	}).join('');
+}
+
+function startWritableMock(slot: number): MockOgpTargetServer {
+	const bytes = FPGARA_EXPECTED_BYTES.slice();
+	return startMockOgpServer((commandText, write) => {
+		const writeMatch = /^fpgarw 0x([0-9a-f]+) 0x([0-9a-f]+)$/i.exec(commandText);
+		if (writeMatch) {
+			const addr = Number.parseInt(writeMatch[1], 16) & 0xff;
+			const value = Number.parseInt(writeMatch[2], 16) & 0xff;
+			bytes[addr] = value;
+			write(
+				printFrame(
+					slot,
+					`Register 0x${addr.toString(16)} = 0x${formatHexByte(value).toLowerCase()}`
+				)
+			);
+			write(ackFrame(slot, 0));
+			return;
+		}
+		if (commandText === 'fpgara') {
+			write(printFrame(slot, formatHexDump(bytes)));
+			write(ackFrame(slot, 0));
+		}
+	});
+}
+
 function startRegReadMock(slot: number): MockOgpTargetServer {
 	return startMockOgpServer((commandText, write) => {
 		if (commandText === 'fpgara') {
@@ -212,8 +246,14 @@ function assertCondition(condition: boolean, message: string): void {
 async function verifyStaticAndHealth(serverUrl: string, serverPort: number): Promise<void> {
 	const health = await fetch(`${serverUrl}/api/health`);
 	assertCondition(health.status === 200, `Expected /api/health 200, got ${health.status}`);
-	const healthJson = (await health.json()) as { readonly ok?: boolean };
-	assertCondition(healthJson.ok === true, 'Expected /api/health { ok: true }');
+	const healthJson = (await health.json()) as {
+		readonly ok?: boolean;
+		readonly writable?: boolean;
+	};
+	assertCondition(
+		healthJson.ok === true && healthJson.writable === true,
+		`Expected /api/health { ok: true, writable: true }, got ${JSON.stringify(healthJson)}`
+	);
 
 	const healthCli = Bun.spawnSync(
 		['bun', SERVER_BUNDLE_PATH, '--healthcheck', '--port', String(serverPort)],
@@ -337,13 +377,74 @@ async function verifyOgpSnapshots(
 	return { fpgaraMs, fallbackMs, cachedRegReadMs };
 }
 
+async function verifyOgpWrites(serverUrl: string, writePeer: MockOgpTargetServer): Promise<number> {
+	const startedAt = performance.now();
+	const writeRes = await fetch(`${serverUrl}/api/write`, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({
+			host: '127.0.0.1',
+			port: writePeer.port,
+			slot: 2,
+			address: 0x05,
+			value: 0xab
+		})
+	});
+	const writeMs = performance.now() - startedAt;
+	assertCondition(writeRes.status === 200, `Expected POST /api/write 200, got ${writeRes.status}`);
+	const writeJson = (await writeRes.json()) as {
+		readonly address?: number;
+		readonly requested?: number;
+		readonly reported?: number;
+		readonly seq?: number;
+		readonly at?: number;
+	};
+	assertCondition(
+		writeJson.address === 5 &&
+			writeJson.requested === 0xab &&
+			writeJson.reported === 0xab &&
+			typeof writeJson.seq === 'number' &&
+			writeJson.seq >= 1,
+		`Unexpected write result: ${JSON.stringify(writeJson)}`
+	);
+
+	const readbackRes = await fetch(
+		`${serverUrl}/api/snapshot?host=127.0.0.1&port=${writePeer.port}&slot=2&fresh=1`
+	);
+	assertCondition(readbackRes.status === 200, `Expected readback 200, got ${readbackRes.status}`);
+	const readbackBytes = new Uint8Array(await readbackRes.arrayBuffer());
+	assertCondition(
+		readbackBytes[0x05] === 0xab,
+		`Expected readback byte[0x05] === 0xAB, got 0x${formatHexByte(readbackBytes[0x05] ?? 0)}`
+	);
+
+	const csrfRes = await fetch(`${serverUrl}/api/write`, {
+		method: 'POST',
+		headers: {
+			'Content-Type': 'application/json',
+			Origin: 'https://evil.example'
+		},
+		body: JSON.stringify({
+			host: '127.0.0.1',
+			port: writePeer.port,
+			slot: 2,
+			address: 0x05,
+			value: 0x00
+		})
+	});
+	assertCondition(
+		csrfRes.status === 403,
+		`Expected foreign Origin POST /api/write 403, got ${csrfRes.status}`
+	);
+	return writeMs;
+}
+
 interface ProductionHydrationMetrics {
 	readonly cls: number | null;
 	readonly shifts: readonly string[];
 	readonly cellCount: number;
 	readonly inspectorText: string;
-	readonly hasSerial: boolean;
-	readonly hasTransportToggle: boolean;
+	readonly hasSettingsToggle: boolean;
 }
 
 const HYDRATION_CLS_INIT_SCRIPT = `(() => {
@@ -396,15 +497,13 @@ async function verifyViewportHydrationCls(
 			const cells = document.querySelectorAll('[data-register-address]').length;
 			const inspector =
 				document.querySelector('[data-testid="register-inspector"]')?.textContent ?? '';
-			const hasSerial = 'serial' in navigator && Boolean(navigator.serial);
-			const hasTransportToggle = document.querySelector('[aria-label="Transport"]') !== null;
+			const hasSettingsToggle = document.querySelector('[data-testid="settings-toggle"]') !== null;
 			return {
 				cls: typeof w.__regmonCls === 'number' ? w.__regmonCls : null,
 				shifts: Array.isArray(w.__regmonShifts) ? w.__regmonShifts : [],
 				cellCount: cells,
 				inspectorText: inspector,
-				hasSerial,
-				hasTransportToggle
+				hasSettingsToggle
 			};
 		});
 
@@ -419,8 +518,8 @@ async function verifyViewportHydrationCls(
 			`${label}: expected hydrated click on 0x05 to update inspector`
 		);
 		assertCondition(
-			!metrics.hasSerial || metrics.hasTransportToggle,
-			`${label}: expected Transport toggle mounted when navigator.serial is present`
+			metrics.hasSettingsToggle,
+			`${label}: expected Settings toggle mounted in header`
 		);
 		assertCondition(
 			typeof metrics.cls === 'number',
@@ -436,15 +535,19 @@ async function verifyViewportHydrationCls(
 async function verifyProductionHydrationCls(serverUrl: string): Promise<void> {
 	const browser = await chromium.launch({ headless: true });
 	await (async () => {
-		await verifyViewportHydrationCls(browser, serverUrl, { width: 1024, height: 768 });
-		await verifyViewportHydrationCls(browser, serverUrl, { width: 1280, height: 720 });
-		await verifyViewportHydrationCls(browser, serverUrl, { width: 1440, height: 900 });
+		await Promise.all([
+			verifyViewportHydrationCls(browser, serverUrl, { width: 1024, height: 768 }),
+			verifyViewportHydrationCls(browser, serverUrl, { width: 1280, height: 720 }),
+			verifyViewportHydrationCls(browser, serverUrl, { width: 1440, height: 900 }),
+			verifyViewportHydrationCls(browser, serverUrl, { width: 1920, height: 1080 })
+		]);
 	})().finally(() => browser.close());
 }
 
 async function runSmoke(): Promise<void> {
 	const { bundleBytes, indexBrBytes } = ensureBuildArtifacts();
 	const fpgaraPeer = startFpgaraMock(1);
+	const writePeer = startWritableMock(2);
 	const regReadPeer = startRegReadMock(14);
 	const coalescePeer = startFpgaraMock(5, 40);
 
@@ -464,6 +567,7 @@ async function runSmoke(): Promise<void> {
 			await child.exited;
 		}
 		fpgaraPeer.stop();
+		writePeer.stop();
 		regReadPeer.stop();
 		coalescePeer.stop();
 	};
@@ -474,6 +578,7 @@ async function runSmoke(): Promise<void> {
 
 		await verifyStaticAndHealth(serverUrl, serverPort);
 		const timing = await verifyOgpSnapshots(serverUrl, fpgaraPeer, regReadPeer, coalescePeer);
+		const writeMs = await verifyOgpWrites(serverUrl, writePeer);
 		await verifyProductionHydrationCls(serverUrl);
 
 		child.kill('SIGTERM');
@@ -487,7 +592,7 @@ async function runSmoke(): Promise<void> {
 		const htmlBrKb = (indexBrBytes / 1024).toFixed(1);
 		const fpgaraList = timing.fpgaraMs.map((ms) => `${ms.toFixed(1)}ms`).join(', ');
 		console.log(
-			`smoke:server passed | server.js=${bundleKb}KB | index.html.br=${htmlBrKb}KB | slot1=[${fpgaraList}] | slot14Fallback=${timing.fallbackMs.toFixed(1)}ms | slot14Cached=${timing.cachedRegReadMs.toFixed(1)}ms | hydrationCLS=0(1024x768,1280x720,1440x900)`
+			`smoke:server passed | server.js=${bundleKb}KB | index.html.br=${htmlBrKb}KB | slot1=[${fpgaraList}] | slot2Write=${writeMs.toFixed(1)}ms | slot14Fallback=${timing.fallbackMs.toFixed(1)}ms | slot14Cached=${timing.cachedRegReadMs.toFixed(1)}ms | hydrationCLS=0(1024x768,1280x720,1440x900,1920x1080)`
 		);
 	})().finally(cleanup);
 }

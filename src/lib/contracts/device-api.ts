@@ -19,6 +19,7 @@ export const DEVICE_TIMEOUT_MAX_MS = 30_000;
 
 export const HEADER_SNAPSHOT_SEQ = 'x-regmon-seq';
 export const HEADER_SNAPSHOT_CAPTURED_AT = 'x-regmon-captured-at';
+export const HEADER_CLIENT_ID = 'x-regmon-client';
 
 const SNAPSHOT_BASE64_LENGTH = 344;
 const HAS_ALNUM_PATTERN = /[A-Za-z0-9]/;
@@ -122,6 +123,8 @@ export const DEVICE_ERROR_CODES = [
 	'protocol',
 	'incomplete',
 	'unsupported',
+	'read-only',
+	'busy',
 	'server-error'
 ] as const;
 
@@ -206,6 +209,46 @@ export function decodeSnapshotBase64(encoded: string): RegisterSnapshot | null {
 
 const NonNegativeInt = Schema.Int.pipe(Schema.greaterThanOrEqualTo(0));
 
+export const RegisterByteSchema = Schema.Int.pipe(Schema.between(0, REGISTER_COUNT - 1));
+
+export const DeviceWriteRequestSchema = Schema.Struct({
+	host: DeviceHostSchema,
+	port: Schema.optional(DevicePortSchema),
+	slot: DeviceSlotSchema,
+	address: RegisterByteSchema,
+	value: RegisterByteSchema
+});
+
+export type DeviceWriteRequest = Schema.Schema.Type<typeof DeviceWriteRequestSchema>;
+
+export const DeviceWriteResultSchema = Schema.Struct({
+	address: RegisterByteSchema,
+	requested: RegisterByteSchema,
+	reported: RegisterByteSchema,
+	seq: NonNegativeInt,
+	at: NonNegativeInt,
+	raw: Schema.String
+});
+
+export type DeviceWriteResult = Schema.Schema.Type<typeof DeviceWriteResultSchema>;
+
+export const DeviceWriteNotificationSchema = Schema.Struct({
+	address: RegisterByteSchema,
+	requested: RegisterByteSchema,
+	reported: RegisterByteSchema,
+	at: NonNegativeInt,
+	client: Schema.optional(Schema.String)
+});
+
+export type DeviceWriteNotification = Schema.Schema.Type<typeof DeviceWriteNotificationSchema>;
+
+export const DeviceHealthSchema = Schema.Struct({
+	ok: Schema.Literal(true),
+	writable: Schema.Boolean
+});
+
+export type DeviceHealth = Schema.Schema.Type<typeof DeviceHealthSchema>;
+
 const SnapshotBase64Schema = Schema.String.pipe(
 	Schema.filter((value) => decodeSnapshotBase64(value) !== null, {
 		message: () => 'Expected canonical base64 encoding of 256 register bytes'
@@ -217,7 +260,8 @@ export const StreamSnapshotEventSchema = Schema.Struct({
 	seq: NonNegativeInt,
 	capturedAt: NonNegativeInt,
 	data: SnapshotBase64Schema,
-	raw: Schema.optional(Schema.String)
+	raw: Schema.optional(Schema.String),
+	writes: Schema.optional(Schema.Array(DeviceWriteNotificationSchema))
 });
 
 export type StreamSnapshotEvent = Schema.Schema.Type<typeof StreamSnapshotEventSchema>;
@@ -258,19 +302,37 @@ export class DeviceApiError extends Data.TaggedError('DeviceApiError')<{
 
 const decodeErrorJson = Schema.decodeUnknown(Schema.parseJson(DeviceErrorPayloadSchema));
 const decodeStreamJson = Schema.decodeUnknown(Schema.parseJson(StreamEventSchema));
+const decodeWriteRequestJson = Schema.decodeUnknown(Schema.parseJson(DeviceWriteRequestSchema));
+const decodeWriteResultJson = Schema.decodeUnknown(Schema.parseJson(DeviceWriteResultSchema));
+const decodeHealthJson = Schema.decodeUnknown(Schema.parseJson(DeviceHealthSchema));
+
+function mapParseError(cause: ParseResult.ParseError): DeviceApiError {
+	return new DeviceApiError({
+		message: ParseResult.TreeFormatter.formatErrorSync(cause),
+		cause
+	});
+}
 
 export function decodeDeviceErrorPayload(
 	raw: string
 ): Effect.Effect<DeviceErrorPayload, DeviceApiError> {
-	return decodeErrorJson(raw).pipe(
-		Effect.mapError(
-			(cause) =>
-				new DeviceApiError({
-					message: ParseResult.TreeFormatter.formatErrorSync(cause),
-					cause
-				})
-		)
-	);
+	return decodeErrorJson(raw).pipe(Effect.mapError(mapParseError));
+}
+
+export function decodeDeviceWriteRequest(
+	raw: string
+): Effect.Effect<DeviceWriteRequest, DeviceApiError> {
+	return decodeWriteRequestJson(raw).pipe(Effect.mapError(mapParseError));
+}
+
+export function decodeDeviceWriteResult(
+	raw: string
+): Effect.Effect<DeviceWriteResult, DeviceApiError> {
+	return decodeWriteResultJson(raw).pipe(Effect.mapError(mapParseError));
+}
+
+export function decodeDeviceHealth(raw: string): Effect.Effect<DeviceHealth, DeviceApiError> {
+	return decodeHealthJson(raw).pipe(Effect.mapError(mapParseError));
 }
 
 export function encodeSseEvent(event: StreamEvent): string {
@@ -282,13 +344,7 @@ export function decodeSseEvent(
 	data: string
 ): Effect.Effect<StreamEvent, DeviceApiError> {
 	return decodeStreamJson(data).pipe(
-		Effect.mapError(
-			(cause) =>
-				new DeviceApiError({
-					message: ParseResult.TreeFormatter.formatErrorSync(cause),
-					cause
-				})
-		),
+		Effect.mapError(mapParseError),
 		Effect.flatMap((event) =>
 			event.type === eventName
 				? Effect.succeed(event)

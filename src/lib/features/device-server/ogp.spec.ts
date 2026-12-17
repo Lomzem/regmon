@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { createServer, type AddressInfo, type Server, type Socket } from 'node:net';
 import { resolve } from 'node:path';
 import { Either } from 'effect';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 import { bytesToHex } from '../../contracts/register-values';
 import {
 	OGP_CONTROLLER_ADDR,
@@ -18,6 +18,7 @@ import {
 	encodeHandshakeFrame,
 	encodeOgpFrame,
 	encodeRegReadCommand,
+	encodeRegWriteCommand,
 	isAdmissionResponse,
 	isUnsupportedFpgaraPrint,
 	parseAckPayload,
@@ -78,11 +79,9 @@ interface MockOgpPeer {
 
 const activePeers: MockOgpPeer[] = [];
 
-afterEach(async () => {
-	while (activePeers.length > 0) {
-		const peer = activePeers.pop();
-		if (peer) await peer.close();
-	}
+afterAll(async () => {
+	const peers = activePeers.splice(0);
+	await Promise.all(peers.map((peer) => peer.close()));
 });
 
 function peerFrame(source: number, kind: number, payload: Uint8Array): Uint8Array {
@@ -314,6 +313,21 @@ describe('OGP binary codec and reg-read parser', () => {
 			0xba, 0xd2, 0xac, 0xe5, 0x00, 0x1e, 0x44, 0x00, 0x0c, 0x66, 0x70, 0x67, 0x61, 0x72, 0x72,
 			0x20, 0x30, 0x78, 0x34, 0x33, 0x00
 		]);
+
+		expect(encodeRegWriteCommand(0x0, 0x0)).toBe('fpgarw 0x0 0x0');
+		expect(encodeRegWriteCommand(0x20, 0x11)).toBe('fpgarw 0x20 0x11');
+		expect(encodeRegWriteCommand(0xff, 0xff)).toBe('fpgarw 0xff 0xff');
+		expect(() => encodeRegWriteCommand(-1, 0)).toThrow(RangeError);
+		expect(() => encodeRegWriteCommand(0, -1)).toThrow(RangeError);
+		expect(() => encodeRegWriteCommand(0, 256)).toThrow(RangeError);
+
+		const regWriteFrame = Either.getOrThrow(
+			encodeCommandFrame(1, encodeRegWriteCommand(0x20, 0x11))
+		);
+		expect(Array.from(regWriteFrame)).toEqual([
+			0xba, 0xd2, 0xac, 0xe5, 0x00, 0x11, 0x44, 0x00, 0x11, 0x66, 0x70, 0x67, 0x61, 0x72, 0x77,
+			0x20, 0x30, 0x78, 0x32, 0x30, 0x20, 0x30, 0x78, 0x31, 0x31, 0x00
+		]);
 	});
 
 	it('parses Register print lines strictly matching ogreg rules', () => {
@@ -403,7 +417,7 @@ describe('OGP binary codec and reg-read parser', () => {
 	});
 });
 
-describe('OgpTargetClient acquisition behavior', () => {
+describe.concurrent('OgpTargetClient acquisition behavior', () => {
 	it('falls back immediately on Unrecognized input: fpgara, caches reg-read, and resets on disconnect', async () => {
 		const cardMemory = Uint8Array.from({ length: 256 }, (_, addr) => (addr * 5 + 3) & 0xff);
 		const expectedHex = bytesToHex(cardMemory);
@@ -863,5 +877,335 @@ describe('OgpTargetClient acquisition behavior', () => {
 		expect(run.results[0].ok).toBe(false);
 		expect(run.results[0].code).toBe('protocol');
 		expect(peer.commands).toEqual(['fpgara']);
+	});
+});
+
+function runBunWriteScenario<T>(scriptBody: string, cfg: Record<string, unknown>): Promise<T> {
+	const script = `
+		import { Either } from 'effect';
+		import { OgpTargetClient } from ${JSON.stringify(OGP_MODULE_PATH)};
+		import { bytesToHex } from ${JSON.stringify(resolve(process.cwd(), 'src/lib/contracts/register-values.ts'))};
+		const cfg = JSON.parse(process.env.REGMON_TEST_CFG);
+		const output = await (async () => {
+			${scriptBody}
+		})();
+		process.stdout.write(JSON.stringify(output));
+	`;
+
+	return new Promise((resolveRun, rejectRun) => {
+		const child = spawn('bun', ['-e', script], {
+			cwd: process.cwd(),
+			env: { ...process.env, REGMON_TEST_CFG: JSON.stringify(cfg) },
+			stdio: ['ignore', 'pipe', 'pipe']
+		});
+		let stdout = '';
+		let stderr = '';
+		child.stdout.on('data', (chunk: Buffer) => {
+			stdout += chunk.toString('utf8');
+		});
+		child.stderr.on('data', (chunk: Buffer) => {
+			stderr += chunk.toString('utf8');
+		});
+		child.once('error', rejectRun);
+		child.once('close', (code) => {
+			if (code !== 0) {
+				rejectRun(new Error(`Bun write runner exited ${String(code)}: ${stderr}`));
+				return;
+			}
+			resolveRun(JSON.parse(stdout) as T);
+		});
+	});
+}
+
+describe.concurrent('OgpTargetClient register write behavior', () => {
+	it('handles ACK-then-PRINT, PRINT-then-ACK, readback mismatch without retry, and coalesced revocation', async () => {
+		let writeCount = 0;
+		const peer = await createMockOgpPeer(1, ({ socket, commandText, slot }) => {
+			const match = /^fpgarw 0x([0-9a-f]+) 0x([0-9a-f]+)$/.exec(commandText);
+			if (!match) return;
+			writeCount += 1;
+			const addr = Number.parseInt(match[1], 16);
+			const val = Number.parseInt(match[2], 16);
+
+			if (writeCount === 1) {
+				// ACK then diagnostic noise + wrong address + matching PRINT
+				socket.write(ackFrame(slot, 0));
+				socket.write(printFrame(slot, 'writing fpga register'));
+				socket.write(printFrame(slot, 'Register 0x99 = 0xff'));
+				socket.write(
+					printFrame(slot, `Register 0x${addr.toString(16)} = 0x${val.toString(16)}\r\n`)
+				);
+				return;
+			}
+			if (writeCount === 2) {
+				// PRINT before ACK with readback mismatch (0x11 requested -> 0x10 reported)
+				socket.write(printFrame(slot, `Register 0x${addr.toString(16)} = 0x10`));
+				socket.write(ackFrame(slot, 0));
+				return;
+			}
+			// Third write: completion coalesced with ADMISSION_RES revocation
+			socket.write(
+				Buffer.concat([
+					ackFrame(slot, 0),
+					printFrame(slot, `Register 0x${addr.toString(16)} = 0x${val.toString(16)}`),
+					admissionRevokedFrame()
+				])
+			);
+		});
+
+		const report = await runBunWriteScenario<{
+			readonly results: ReadonlyArray<{
+				readonly ok: boolean;
+				readonly address?: number;
+				readonly requested?: number;
+				readonly reported?: number;
+				readonly raw?: string;
+				readonly connectedAfter: boolean;
+			}>;
+		}>(
+			`
+			const client = new OgpTargetClient({
+				host: '127.0.0.1',
+				port: cfg.port,
+				slot: cfg.slot,
+				force: true,
+				timeoutMs: 1000
+			});
+			const ops = [
+				[0x20, 0x11],
+				[0x20, 0x11],
+				[0x21, 0xaa]
+			];
+			const results = [];
+			for (const [address, value] of ops) {
+				const res = await client.writeRegister(address, value);
+				if (Either.isRight(res)) {
+					results.push({
+						ok: true,
+						address: res.right.address,
+						requested: res.right.requested,
+						reported: res.right.reported,
+						raw: res.right.raw,
+						connectedAfter: client.isConnected()
+					});
+				} else {
+					results.push({ ok: false, connectedAfter: client.isConnected() });
+				}
+			}
+			client.close();
+			return { results };
+			`,
+			{ port: peer.port, slot: 1 }
+		);
+
+		expect(report.results).toHaveLength(3);
+		expect(report.results[0]).toMatchObject({
+			ok: true,
+			address: 0x20,
+			requested: 0x11,
+			reported: 0x11,
+			connectedAfter: true
+		});
+		expect(report.results[0].raw).toContain('fpgarw 0x20 0x11');
+		expect(report.results[0].raw).toContain('Register 0x20 = 0x11');
+
+		expect(report.results[1]).toMatchObject({
+			ok: true,
+			address: 0x20,
+			requested: 0x11,
+			reported: 0x10,
+			connectedAfter: true
+		});
+
+		expect(report.results[2]).toMatchObject({
+			ok: true,
+			address: 0x21,
+			requested: 0xaa,
+			reported: 0xaa,
+			connectedAfter: false
+		});
+
+		expect(peer.commands).toEqual(['fpgarw 0x20 0x11', 'fpgarw 0x20 0x11', 'fpgarw 0x21 0xaa']);
+		expect(peer.connectionCount()).toBe(1);
+	});
+
+	it('preempts a 256-register fpgarr sweep between batches so queued writes finish before the sweep', async () => {
+		const cardMemory = Uint8Array.from({ length: 256 }, (_, addr) => addr & 0xff);
+		const peer = await createMockOgpPeer(14, ({ socket, commandText, slot }) => {
+			if (commandText === 'fpgara') {
+				socket.write(ackFrame(slot, 0));
+				socket.write(printFrame(slot, 'Unrecognized input: fpgara'));
+				return;
+			}
+			const readMatch = /^fpgarr 0x([0-9a-f]+)$/.exec(commandText);
+			if (readMatch) {
+				const addr = Number.parseInt(readMatch[1], 16);
+				setTimeout(() => {
+					if (socket.destroyed) return;
+					const val = cardMemory[addr].toString(16).padStart(2, '0');
+					socket.write(ackFrame(slot, 0));
+					socket.write(printFrame(slot, `Register 0x${addr.toString(16)} = 0x${val}`));
+				}, 3);
+				return;
+			}
+			const writeMatch = /^fpgarw 0x([0-9a-f]+) 0x([0-9a-f]+)$/.exec(commandText);
+			if (writeMatch) {
+				const addr = Number.parseInt(writeMatch[1], 16);
+				const val = Number.parseInt(writeMatch[2], 16);
+				cardMemory[addr] = val;
+				socket.write(ackFrame(slot, 0));
+				socket.write(
+					printFrame(
+						slot,
+						`Register 0x${addr.toString(16)} = 0x${val.toString(16).padStart(2, '0')}`
+					)
+				);
+			}
+		});
+
+		const report = await runBunWriteScenario<{
+			readonly writeOk: boolean;
+			readonly writeReported: number;
+			readonly writeFinishedAt: number;
+			readonly sweepOk: boolean;
+			readonly sweepFinishedAt: number;
+			readonly sweepByte0: number;
+			readonly sweepByte200: number;
+		}>(
+			`
+			const client = new OgpTargetClient({
+				host: '127.0.0.1',
+				port: cfg.port,
+				slot: cfg.slot,
+				force: true,
+				timeoutMs: 4000,
+				regReadConcurrency: 4
+			});
+			const start = performance.now();
+			const sweepPromise = client.captureSnapshot();
+			await Bun.sleep(30);
+			const writePromise = client.writeRegister(0x00, 0xab).then((res) => ({
+				res,
+				at: Math.round(performance.now() - start)
+			}));
+			const writeOutcome = await writePromise;
+			const sweepOutcome = await sweepPromise;
+			const sweepFinishedAt = Math.round(performance.now() - start);
+			client.close();
+			return {
+				writeOk: Either.isRight(writeOutcome.res),
+				writeReported: Either.isRight(writeOutcome.res) ? writeOutcome.res.right.reported : -1,
+				writeFinishedAt: writeOutcome.at,
+				sweepOk: Either.isRight(sweepOutcome),
+				sweepFinishedAt,
+				sweepByte0: Either.isRight(sweepOutcome) ? sweepOutcome.right.bytes[0x00] : -1,
+				sweepByte200: Either.isRight(sweepOutcome) ? sweepOutcome.right.bytes[0xc8] : -1
+			};
+			`,
+			{ port: peer.port, slot: 14 }
+		);
+
+		expect(report.writeOk).toBe(true);
+		expect(report.writeReported).toBe(0xab);
+		expect(report.sweepOk).toBe(true);
+		expect(report.writeFinishedAt).toBeLessThan(report.sweepFinishedAt - 60);
+		// Swept byte 0x00 (read before the write) was patched to 0xab so completing sweep never regresses it
+		expect(report.sweepByte0).toBe(0xab);
+		expect(report.sweepByte200).toBe(0xc8);
+
+		const writeIdx = peer.commands.indexOf('fpgarw 0x0 0xab');
+		const lastReadIdx = peer.commands.indexOf('fpgarr 0xff');
+		expect(writeIdx).toBeGreaterThan(0);
+		expect(writeIdx).toBeLessThan(lastReadIdx);
+		expect(peer.connectionCount()).toBe(1);
+	});
+
+	it('fails writes on timeout (missing ACK / missing PRINT with lastOutput), NAK, malformed Register PRINT, and disconnect with zero retries', async () => {
+		const [missingAckPeer, missingPrintPeer, nakPeer, malformedPeer, dropPeer] = await Promise.all([
+			createMockOgpPeer(2, ({ socket, slot }) => {
+				socket.write(printFrame(slot, 'Register 0x10 = 0x55'));
+			}),
+			createMockOgpPeer(2, ({ socket, slot }) => {
+				socket.write(ackFrame(slot, 0));
+				socket.write(printFrame(slot, 'write blocked by hardware lock'));
+			}),
+			createMockOgpPeer(2, ({ socket, slot }) => {
+				socket.write(ackFrame(slot, 1));
+			}),
+			createMockOgpPeer(2, ({ socket, slot }) => {
+				socket.write(ackFrame(slot, 0));
+				socket.write(printFrame(slot, 'Register 0x10 = 0xZZ'));
+			}),
+			createMockOgpPeer(2, ({ socket }) => {
+				socket.destroy();
+			})
+		]);
+
+		const report = await runBunWriteScenario<{
+			readonly missingAck: { readonly code: string; readonly message: string };
+			readonly missingPrint: {
+				readonly code: string;
+				readonly message: string;
+				readonly raw?: string;
+			};
+			readonly nak: { readonly code: string };
+			readonly malformed: { readonly code: string; readonly elapsedMs: number };
+			readonly drop: { readonly code: string };
+		}>(
+			`
+			const runOne = async (port, timeoutMs) => {
+				const client = new OgpTargetClient({
+					host: '127.0.0.1',
+					port,
+					slot: 2,
+					force: true,
+					timeoutMs
+				});
+				const start = performance.now();
+				const res = await client.writeRegister(0x10, 0x55);
+				const elapsedMs = Math.round(performance.now() - start);
+				client.close();
+				if (Either.isLeft(res)) {
+					return { code: res.left.code, message: res.left.message, raw: res.left.raw, elapsedMs };
+				}
+				return { code: 'ok', message: '', elapsedMs };
+			};
+			const [missingAck, missingPrint, nak, malformed, drop] = await Promise.all([
+				runOne(cfg.missingAckPort, 100),
+				runOne(cfg.missingPrintPort, 100),
+				runOne(cfg.nakPort, 1000),
+				runOne(cfg.malformedPort, 2000),
+				runOne(cfg.dropPort, 1000)
+			]);
+			return { missingAck, missingPrint, nak, malformed, drop };
+			`,
+			{
+				missingAckPort: missingAckPeer.port,
+				missingPrintPort: missingPrintPeer.port,
+				nakPort: nakPeer.port,
+				malformedPort: malformedPeer.port,
+				dropPort: dropPeer.port
+			}
+		);
+
+		expect(report.missingAck.code).toBe('timeout');
+		expect(report.missingAck.message).toContain('acknowledgement');
+		expect(missingAckPeer.commands).toEqual(['fpgarw 0x10 0x55']);
+
+		expect(report.missingPrint.code).toBe('timeout');
+		expect(report.missingPrint.message).toContain('write blocked by hardware lock');
+		expect(report.missingPrint.raw).toContain('write blocked by hardware lock');
+		expect(missingPrintPeer.commands).toEqual(['fpgarw 0x10 0x55']);
+
+		expect(report.nak.code).toBe('unsupported');
+		expect(nakPeer.commands).toEqual(['fpgarw 0x10 0x55']);
+
+		expect(report.malformed.code).toBe('protocol');
+		expect(report.malformed.elapsedMs).toBeLessThan(500);
+		expect(malformedPeer.commands).toEqual(['fpgarw 0x10 0x55']);
+
+		expect(report.drop.code).toBe('protocol');
+		expect(dropPeer.commands).toEqual(['fpgarw 0x10 0x55']);
+		expect(dropPeer.connectionCount()).toBe(1);
 	});
 });

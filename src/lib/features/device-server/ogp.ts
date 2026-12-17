@@ -28,7 +28,7 @@ const OGP_MAX_COMMAND_BYTES = 259;
 const REG_ADDRESS_MAX = 0xff_ff_ff;
 const UNSUPPORTED_ACK_DRAIN_MS = 50;
 const REG_READ_PRINT_RE = /^\s*Register\s+0x([0-9a-fA-F]+)\s+=\s+0x([0-9a-fA-F]+)\s*$/;
-const REG_READ_PREFIX_RE = /^Register\s/;
+const REG_READ_PREFIX_RE = /^Register(?:\s|$)/;
 const EMPTY_BYTES = new Uint8Array(0);
 const UTF8_ENCODER = new TextEncoder();
 const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
@@ -72,6 +72,14 @@ export interface OgpCaptureOptions {
 
 export interface OgpSnapshotResult {
 	readonly bytes: RegisterSnapshot;
+	readonly raw: string;
+}
+
+export interface OgpWriteResult {
+	readonly address: number;
+	readonly requested: number;
+	readonly reported: number;
+	readonly at: number;
 	readonly raw: string;
 }
 
@@ -154,6 +162,16 @@ export function encodeRegReadCommand(address: number): string {
 		throw new RangeError(`Register address must be an integer in 0..0xffffff, got ${address}`);
 	}
 	return `fpgarr 0x${address.toString(16)}`;
+}
+
+export function encodeRegWriteCommand(address: number, value: number): string {
+	if (!Number.isInteger(address) || address < 0 || address > REG_ADDRESS_MAX) {
+		throw new RangeError(`Register address must be an integer in 0..0xffffff, got ${address}`);
+	}
+	if (!Number.isInteger(value) || value < 0 || value > 0xff) {
+		throw new RangeError(`Register value must be an integer in 0..0xff, got ${value}`);
+	}
+	return `fpgarw 0x${address.toString(16)} 0x${value.toString(16)}`;
 }
 
 export function parseRegReadPrint(text: string): ParsedRegReadPrint | null {
@@ -366,13 +384,35 @@ interface RegReadMode {
 	printFrameCount: number;
 }
 
-type ActiveMode = DumpMode | DrainingAckMode | ReconnectingRegReadMode | RegReadMode;
+interface WriteMode {
+	readonly kind: 'write';
+	readonly address: number;
+	readonly value: number;
+	readonly commandText: string;
+	readonly commandFrame: Uint8Array;
+	acknowledged: boolean;
+	reported: number | null;
+	lastOutput: string | null;
+	raw: string;
+	rawBytes: number;
+	sentOnWire: boolean;
+}
+
+type SnapshotMode = DumpMode | DrainingAckMode | ReconnectingRegReadMode | RegReadMode;
 
 interface ActiveOp {
 	readonly resolve: (result: Either.Either<OgpSnapshotResult, OgpError>) => void;
 	readonly includeRaw: boolean;
-	mode: ActiveMode;
+	mode: SnapshotMode;
+	deferred: boolean;
 	retriedWarmWrite: boolean;
+	timer: ReturnType<typeof setTimeout> | null;
+	settled: boolean;
+}
+
+interface ActiveWriteOp {
+	readonly resolve: (result: Either.Either<OgpWriteResult, OgpError>) => void;
+	readonly mode: WriteMode;
 	timer: ReturnType<typeof setTimeout> | null;
 	settled: boolean;
 }
@@ -399,6 +439,28 @@ function createRegReadMode(includeRaw: boolean): RegReadMode {
 		nextToSend: 0,
 		outstandingAcks: 0,
 		printFrameCount: 0
+	};
+}
+
+function createWriteMode(
+	address: number,
+	value: number,
+	commandText: string,
+	commandFrame: Uint8Array
+): WriteMode {
+	const header = `${commandText}\n`;
+	return {
+		kind: 'write',
+		address,
+		value,
+		commandText,
+		commandFrame,
+		acknowledged: false,
+		reported: null,
+		lastOutput: null,
+		raw: header,
+		rawBytes: UTF8_ENCODER.encode(header).byteLength,
+		sentOnWire: false
 	};
 }
 
@@ -451,6 +513,26 @@ function withOpDiagnostics(error: OgpError, op: ActiveOp): OgpError {
 	});
 }
 
+function withWriteDiagnostics(error: OgpError, op: ActiveWriteOp): OgpError {
+	const raw = error.raw ?? (op.mode.raw.length > 0 ? op.mode.raw : undefined);
+	if (raw === error.raw) return error;
+	return new OgpError({
+		code: error.code,
+		message: error.message,
+		...(error.detail !== undefined ? { detail: error.detail } : {}),
+		...(raw !== undefined ? { raw } : {})
+	});
+}
+
+function isRegReadAtBatchBoundary(op: ActiveOp): boolean {
+	return (
+		!op.deferred &&
+		op.mode.kind === 'reg-read' &&
+		op.mode.inFlightPrints.size === 0 &&
+		op.mode.outstandingAcks === 0
+	);
+}
+
 function clampConcurrency(value: number | undefined): number {
 	const raw = value ?? REG_READ_CONCURRENCY_MIN;
 	if (!Number.isFinite(raw)) return REG_READ_CONCURRENCY_MIN;
@@ -467,6 +549,9 @@ export class OgpTargetClient {
 	private conn: TcpConnection | null = null;
 	private generation = 0;
 	private activeOp: ActiveOp | null = null;
+	private activeWrite: ActiveWriteOp | null = null;
+	private readonly writeQueue: ActiveWriteOp[] = [];
+	private inDataLoop = false;
 
 	constructor(config: OgpTargetClientConfig) {
 		this.config = config;
@@ -478,6 +563,43 @@ export class OgpTargetClient {
 
 	isConnected(): boolean {
 		return this.conn !== null && this.conn.handshakeComplete;
+	}
+
+	writeRegister(address: number, value: number): Promise<Either.Either<OgpWriteResult, OgpError>> {
+		if (
+			!Number.isInteger(address) ||
+			address < 0 ||
+			address >= REGISTER_COUNT ||
+			!Number.isInteger(value) ||
+			value < 0 ||
+			value > 0xff
+		) {
+			return Promise.resolve(
+				Either.left(
+					new OgpError({
+						code: 'invalid-target',
+						message: `invalid register write address=${String(address)} value=${String(value)}`
+					})
+				)
+			);
+		}
+
+		let resolveWrite!: (result: Either.Either<OgpWriteResult, OgpError>) => void;
+		const promise = new Promise<Either.Either<OgpWriteResult, OgpError>>((resolve) => {
+			resolveWrite = resolve;
+		});
+
+		const commandText = encodeRegWriteCommand(address, value);
+		const commandFrame = Either.getOrThrow(encodeCommandFrame(this.config.slot, commandText));
+		const writeOp: ActiveWriteOp = {
+			resolve: resolveWrite,
+			mode: createWriteMode(address, value, commandText, commandFrame),
+			timer: null,
+			settled: false
+		};
+		this.writeQueue.push(writeOp);
+		this.scheduleNextPendingWork();
+		return promise;
 	}
 
 	captureSnapshot(
@@ -497,6 +619,7 @@ export class OgpTargetClient {
 		});
 
 		const includeRaw = options.includeRaw ?? false;
+		const hasPendingWrites = this.activeWrite !== null || this.writeQueue.length > 0;
 		const useCachedRegRead =
 			this.conn !== null && this.conn.handshakeComplete && this.conn.strategy === 'reg-read';
 
@@ -504,28 +627,130 @@ export class OgpTargetClient {
 			resolve: resolveOp,
 			includeRaw,
 			mode: useCachedRegRead ? createRegReadMode(includeRaw) : createDumpMode(),
+			deferred: hasPendingWrites,
 			retriedWarmWrite: false,
 			timer: null,
 			settled: false
 		};
 		this.activeOp = op;
-		this.resetOpTimer(op, this.config.timeoutMs);
 
-		if (this.conn !== null && this.conn.handshakeComplete) {
-			this.startOperationOnConnection(this.conn, op);
-			return promise;
-		}
+		if (hasPendingWrites) return promise;
 
-		this.connectAndHandshake();
+		this.beginSnapshotOp(op);
 		return promise;
 	}
 
 	close(): void {
 		this.destroyConnection();
+		const closedError = protocolError('target client closed');
+		if (this.activeWrite !== null) {
+			const currentWrite = this.activeWrite;
+			this.activeWrite = null;
+			this.settleWriteOp(currentWrite, Either.left(closedError));
+		}
+		while (this.writeQueue.length > 0) {
+			const queued = this.writeQueue.shift();
+			if (queued) this.settleWriteOp(queued, Either.left(closedError));
+		}
 		if (!this.activeOp) return;
 		const current = this.activeOp;
 		this.activeOp = null;
-		this.settleOp(current, Either.left(protocolError('target client closed')));
+		this.settleOp(current, Either.left(closedError));
+	}
+
+	private beginSnapshotOp(op: ActiveOp): void {
+		op.deferred = false;
+		if (this.conn !== null && this.conn.handshakeComplete) {
+			op.mode =
+				this.conn.strategy === 'reg-read' ? createRegReadMode(op.includeRaw) : createDumpMode();
+			this.resetOpTimer(op, this.config.timeoutMs);
+			this.startOperationOnConnection(this.conn, op);
+			return;
+		}
+		op.mode = createDumpMode();
+		this.resetOpTimer(op, this.config.timeoutMs);
+		this.connectAndHandshake();
+	}
+
+	private pauseSnapshotOp(op: ActiveOp): void {
+		if (op.timer === null) return;
+		clearTimeout(op.timer);
+		op.timer = null;
+	}
+
+	private scheduleNextPendingWork(): void {
+		if (this.inDataLoop || this.activeWrite !== null) return;
+		if (this.writeQueue.length > 0) {
+			this.tryStartQueuedWrite();
+			return;
+		}
+		if (this.activeOp === null) return;
+		if (this.activeOp.deferred) {
+			this.beginSnapshotOp(this.activeOp);
+			return;
+		}
+		if (
+			this.conn !== null &&
+			this.conn.handshakeComplete &&
+			isRegReadAtBatchBoundary(this.activeOp)
+		) {
+			this.resumeRegReadSweep(this.conn, this.activeOp);
+		}
+	}
+
+	private tryStartQueuedWrite(): void {
+		if (this.activeOp !== null && !this.activeOp.deferred) {
+			if (!isRegReadAtBatchBoundary(this.activeOp)) return;
+			this.pauseSnapshotOp(this.activeOp);
+		}
+		const writeOp = this.writeQueue.shift();
+		if (!writeOp) return;
+		this.activeWrite = writeOp;
+
+		if (this.conn !== null && this.conn.handshakeComplete) {
+			this.startWriteOnWarmConnection(this.conn, writeOp);
+			return;
+		}
+
+		this.resetWriteTimer(writeOp, this.config.timeoutMs);
+		if (this.conn === null) {
+			this.connectAndHandshake();
+		}
+	}
+
+	private startWriteOnWarmConnection(conn: TcpConnection, writeOp: ActiveWriteOp): void {
+		if (!conn.decoder.hasPendingBytes()) {
+			this.sendWriteOnConnection(conn, writeOp);
+			return;
+		}
+		this.destroyConnection();
+		if (this.activeOp !== null && !this.activeOp.deferred) {
+			this.failActive(protocolError('trailing partial OGP frame before register write'));
+		}
+		this.resetWriteTimer(writeOp, this.config.timeoutMs);
+		this.connectAndHandshake();
+	}
+
+	private sendWriteOnConnection(conn: TcpConnection, writeOp: ActiveWriteOp): void {
+		writeOp.mode.sentOnWire = true;
+		this.resetWriteTimer(writeOp, this.config.timeoutMs);
+		if (this.writeBytes(conn, writeOp.mode.commandFrame)) return;
+		this.destroyConnection();
+		this.failActiveWrite(protocolError('connection closed before sending write command'));
+	}
+
+	private resumeRegReadSweep(conn: TcpConnection, op: ActiveOp): void {
+		if (op.mode.kind !== 'reg-read') return;
+		if (conn.decoder.hasPendingBytes()) {
+			if (op.mode.nextToSend === 0) {
+				this.reconnectForRegRead(op);
+				return;
+			}
+			this.destroyConnection();
+			this.failActive(protocolError('trailing partial OGP frame during register read'));
+			return;
+		}
+		this.pumpRegReadBatch(conn, op, op.mode);
 	}
 
 	private getRegReadFrames(): readonly Uint8Array[] {
@@ -569,6 +794,38 @@ export class OgpTargetClient {
 		op.timer = setTimeout(() => {
 			this.handleOpTimeout(op);
 		}, delayMs);
+	}
+
+	private resetWriteTimer(writeOp: ActiveWriteOp, delayMs: number): void {
+		if (writeOp.timer !== null) clearTimeout(writeOp.timer);
+		writeOp.timer = setTimeout(() => {
+			this.handleWriteTimeout(writeOp);
+		}, delayMs);
+	}
+
+	private handleWriteTimeout(writeOp: ActiveWriteOp): void {
+		if (this.activeWrite !== writeOp || writeOp.settled) return;
+		const sent = writeOp.mode.sentOnWire;
+		this.destroyConnection();
+
+		if (!sent) {
+			this.failActiveWrite(
+				new OgpError({ code: 'timeout', message: 'connection handshake timed out' })
+			);
+			return;
+		}
+		if (!writeOp.mode.acknowledged) {
+			this.failActiveWrite(
+				new OgpError({ code: 'timeout', message: 'timed out waiting for command acknowledgement' })
+			);
+			return;
+		}
+		const base = `timed out waiting for register 0x${writeOp.mode.address.toString(16)}`;
+		const suffix =
+			writeOp.mode.lastOutput !== null
+				? `; last device output: ${JSON.stringify(writeOp.mode.lastOutput)}`
+				: '';
+		this.failActiveWrite(new OgpError({ code: 'timeout', message: `${base}${suffix}` }));
 	}
 
 	private handleOpTimeout(op: ActiveOp): void {
@@ -649,7 +906,7 @@ export class OgpTargetClient {
 		Effect.runSync(Effect.ignore(Effect.try(() => socket.setNoDelay(true))));
 		if (!this.writeBytes(conn, this.handshakeFrame)) {
 			this.destroyConnection();
-			this.failActive(protocolError('connection closed before sending handshake'));
+			this.failCurrentConnectionOps(protocolError('connection closed before sending handshake'));
 		}
 	}
 
@@ -660,7 +917,7 @@ export class OgpTargetClient {
 			`tcp connect-error gen=${conn.generation} code=${classified.code} message=${JSON.stringify(classified.message)}`
 		);
 		this.destroyConnection();
-		this.failActive(classified);
+		this.failCurrentConnectionOps(classified);
 	}
 
 	private handleSocketError(conn: TcpConnection, error: Error): void {
@@ -670,7 +927,18 @@ export class OgpTargetClient {
 			`tcp error gen=${conn.generation} handshake=${String(hadHandshake)} message=${JSON.stringify(error.message)}`
 		);
 		this.destroyConnection();
-		if (!this.activeOp) return;
+		if (this.activeWrite !== null) {
+			this.failActiveWrite(
+				hadHandshake
+					? protocolError(`network error: ${error.message}`)
+					: classifyConnectError(error)
+			);
+			return;
+		}
+		if (!this.activeOp || this.activeOp.deferred) {
+			this.scheduleNextPendingWork();
+			return;
+		}
 		if (hadHandshake && this.activeOp.mode.kind === 'draining-ack') {
 			this.trace('socket error during unsupported fpgara ACK drain; reconnecting for reg-read');
 			this.reconnectForRegRead(this.activeOp);
@@ -686,7 +954,20 @@ export class OgpTargetClient {
 		const hadHandshake = conn.handshakeComplete;
 		this.trace(`tcp close gen=${conn.generation} handshake=${String(hadHandshake)}`);
 		this.destroyConnection();
-		if (!this.activeOp) return;
+		if (this.activeWrite !== null) {
+			this.failActiveWrite(
+				protocolError(
+					hadHandshake
+						? 'connection closed before write completed'
+						: 'connection closed before handshake completed'
+				)
+			);
+			return;
+		}
+		if (!this.activeOp || this.activeOp.deferred) {
+			this.scheduleNextPendingWork();
+			return;
+		}
 
 		if (!hadHandshake) {
 			this.failActive(protocolError('connection closed before handshake completed'));
@@ -722,14 +1003,18 @@ export class OgpTargetClient {
 		const decoded = conn.decoder.push(chunk);
 		if (Either.isLeft(decoded)) {
 			this.destroyConnection();
-			this.failActive(decoded.left);
+			this.failCurrentConnectionOps(decoded.left);
 			return;
 		}
 
+		this.inDataLoop = true;
 		for (const message of decoded.right) {
-			if (this.conn !== conn) return;
+			if (this.conn !== conn) break;
 			if (this.dispatchMessage(conn, message)) break;
 		}
+		this.inDataLoop = false;
+
+		this.scheduleNextPendingWork();
 	}
 
 	private dispatchMessage(conn: TcpConnection, message: OgpMessage): boolean {
@@ -740,7 +1025,11 @@ export class OgpTargetClient {
 		if (isAdmissionResponse(message)) {
 			return this.handleRevocationMessage(message);
 		}
-		if (this.activeOp && message.source === this.cardSource) {
+		if (message.source !== this.cardSource) return false;
+		if (this.activeWrite !== null) {
+			return this.handleWriteCardMessage(this.activeWrite, message);
+		}
+		if (this.activeOp !== null && !this.activeOp.deferred) {
 			return this.handleCardMessage(conn, this.activeOp, message);
 		}
 		return false;
@@ -754,14 +1043,18 @@ export class OgpTargetClient {
 				`handshake fail gen=${conn.generation} code=${valid.left.code} message=${JSON.stringify(valid.left.message)}`
 			);
 			this.destroyConnection();
-			this.failActive(valid.left);
+			this.failCurrentConnectionOps(valid.left);
 			return true;
 		}
 		conn.handshakeComplete = true;
 		this.trace(
 			`handshake ok gen=${conn.generation} slot=${this.config.slot} force=${String(this.config.force)}`
 		);
-		if (!this.activeOp) return false;
+		if (this.activeWrite !== null) {
+			this.sendWriteOnConnection(conn, this.activeWrite);
+			return true;
+		}
+		if (!this.activeOp || this.activeOp.deferred) return false;
 		this.startOperationOnConnection(conn, this.activeOp);
 		return true;
 	}
@@ -770,8 +1063,81 @@ export class OgpTargetClient {
 		const valid = validateHandshakePayload(message.payload, true);
 		if (Either.isRight(valid)) return false;
 		this.destroyConnection();
-		this.failActive(valid.left);
+		this.failCurrentConnectionOps(valid.left);
 		return true;
+	}
+
+	private handleWriteCardMessage(writeOp: ActiveWriteOp, message: OgpMessage): boolean {
+		if (message.kind === OGP_KIND_COMMAND_ACK) {
+			return this.handleWriteAck(writeOp, message.payload);
+		}
+		if (message.kind === OGP_KIND_PRINT) {
+			return this.handleWritePrint(writeOp, message.payload);
+		}
+		return false;
+	}
+
+	private handleWriteAck(writeOp: ActiveWriteOp, payload: Uint8Array): boolean {
+		const ack = parseAckPayload(payload);
+		if (Either.isLeft(ack)) {
+			this.destroyConnection();
+			this.failActiveWrite(ack.left);
+			return true;
+		}
+		writeOp.mode.acknowledged = true;
+		if (writeOp.mode.reported !== null) {
+			this.succeedActiveWrite(writeOp);
+		}
+		return false;
+	}
+
+	private handleWritePrint(writeOp: ActiveWriteOp, payload: Uint8Array): boolean {
+		const decoded = decodePrintPayload(payload);
+		if (Either.isLeft(decoded)) {
+			this.destroyConnection();
+			this.failActiveWrite(decoded.left);
+			return true;
+		}
+
+		const hasNewline = decoded.right.endsWith('\n');
+		const normalized = hasNewline ? decoded.right : `${decoded.right}\n`;
+		const chunkBytes = Math.max(0, payload.length - 1) + (hasNewline ? 0 : 1);
+		if (writeOp.mode.rawBytes + chunkBytes > OGP_MAX_RAW_BYTES) {
+			this.destroyConnection();
+			this.failActiveWrite(protocolError('printed output exceeds 65536-byte limit'));
+			return true;
+		}
+		writeOp.mode.rawBytes += chunkBytes;
+		writeOp.mode.raw += normalized;
+
+		const parsed = parseRegReadPrint(decoded.right);
+		if (parsed === null) {
+			return this.handleNonRegisterWritePrint(writeOp, decoded.right);
+		}
+		if (parsed.address !== writeOp.mode.address) {
+			writeOp.mode.lastOutput = decoded.right.trim();
+			return false;
+		}
+		if (writeOp.mode.reported === null) {
+			writeOp.mode.reported = parsed.value;
+		}
+		if (writeOp.mode.acknowledged && writeOp.mode.reported !== null) {
+			this.succeedActiveWrite(writeOp);
+		}
+		return false;
+	}
+
+	private handleNonRegisterWritePrint(writeOp: ActiveWriteOp, text: string): boolean {
+		const trimmed = text.trim();
+		if (REG_READ_PREFIX_RE.test(trimmed)) {
+			this.destroyConnection();
+			this.failActiveWrite(protocolError('malformed register write output'));
+			return true;
+		}
+		if (trimmed.length > 0) {
+			writeOp.mode.lastOutput = trimmed;
+		}
+		return false;
 	}
 
 	private handleCardMessage(conn: TcpConnection, op: ActiveOp, message: OgpMessage): boolean {
@@ -941,13 +1307,24 @@ export class OgpTargetClient {
 		conn.strategy = 'reg-read';
 		const regMode = createRegReadMode(op.includeRaw);
 		op.mode = regMode;
+		if (this.writeQueue.length > 0) {
+			this.pauseSnapshotOp(op);
+			return;
+		}
 		this.resetOpTimer(op, this.config.timeoutMs);
-		this.pumpRegReadBatch(conn, op, regMode);
+		if (!this.inDataLoop) {
+			this.pumpRegReadBatch(conn, op, regMode);
+		}
 	}
 
 	private pumpRegReadBatch(conn: TcpConnection, op: ActiveOp, mode: RegReadMode): boolean {
 		if (mode.inFlightPrints.size > 0 || mode.outstandingAcks > 0) return false;
 		if (mode.nextToSend >= REGISTER_COUNT) return false;
+		if (this.writeQueue.length > 0) {
+			this.pauseSnapshotOp(op);
+			this.scheduleNextPendingWork();
+			return false;
+		}
 
 		const frames = this.getRegReadFrames();
 		const batchSize = Math.min(this.regReadConcurrency, REGISTER_COUNT - mode.nextToSend);
@@ -1055,6 +1432,7 @@ export class OgpTargetClient {
 			this.succeedActive({ bytes: mode.bytes, raw }, mode.printFrameCount, conn.strategy);
 			return false;
 		}
+		if (this.inDataLoop) return false;
 		return this.pumpRegReadBatch(conn, op, mode);
 	}
 
@@ -1108,6 +1486,78 @@ export class OgpTargetClient {
 		op.resolve(result);
 	}
 
+	private settleWriteOp(
+		writeOp: ActiveWriteOp,
+		result: Either.Either<OgpWriteResult, OgpError>
+	): void {
+		if (writeOp.settled) return;
+		writeOp.settled = true;
+		if (writeOp.timer !== null) {
+			clearTimeout(writeOp.timer);
+			writeOp.timer = null;
+		}
+		writeOp.resolve(result);
+	}
+
+	private patchPausedRegRead(address: number, reported: number): void {
+		const op = this.activeOp;
+		if (op === null || op.deferred || op.mode.kind !== 'reg-read') return;
+		if (address >= op.mode.nextToSend) return;
+		op.mode.bytes[address] = reported;
+		if (op.mode.rawLines !== null) {
+			op.mode.rawLines[address] =
+				`Register 0x${address.toString(16)} = 0x${formatHexByte(reported).toLowerCase()}`;
+		}
+	}
+
+	private succeedActiveWrite(writeOp: ActiveWriteOp): void {
+		if (this.activeWrite !== writeOp || writeOp.settled) return;
+		this.activeWrite = null;
+		const reported = writeOp.mode.reported ?? 0;
+		const result: OgpWriteResult = {
+			address: writeOp.mode.address,
+			requested: writeOp.mode.value,
+			reported,
+			at: Date.now(),
+			raw: writeOp.mode.raw
+		};
+		this.patchPausedRegRead(result.address, result.reported);
+		this.trace(
+			`write ok addr=0x${formatHexByte(result.address)} req=0x${formatHexByte(result.requested)} rep=0x${formatHexByte(result.reported)}`
+		);
+		this.settleWriteOp(writeOp, Either.right(result));
+		this.scheduleNextPendingWork();
+	}
+
+	private failActiveWrite(error: OgpError): void {
+		const writeOp = this.activeWrite;
+		if (writeOp === null) return;
+		this.activeWrite = null;
+		const diagnosed = withWriteDiagnostics(error, writeOp);
+		const detail = diagnosed.detail ? ` detail=${diagnosed.detail}` : '';
+		this.trace(
+			`write error code=${diagnosed.code}${detail} message=${JSON.stringify(diagnosed.message)}`
+		);
+		this.settleWriteOp(writeOp, Either.left(diagnosed));
+		if (this.activeOp !== null && !this.activeOp.deferred) {
+			this.failActive(error);
+			return;
+		}
+		this.scheduleNextPendingWork();
+	}
+
+	private failCurrentConnectionOps(error: OgpError): void {
+		if (this.activeWrite !== null) {
+			this.failActiveWrite(error);
+			return;
+		}
+		if (this.activeOp !== null && !this.activeOp.deferred) {
+			this.failActive(error);
+			return;
+		}
+		this.scheduleNextPendingWork();
+	}
+
 	private succeedActive(
 		result: OgpSnapshotResult,
 		frames: number,
@@ -1118,6 +1568,7 @@ export class OgpTargetClient {
 		this.activeOp = null;
 		this.trace(`snapshot ok strategy=${strategy} frames=${frames} rawBytes=${result.raw.length}`);
 		this.settleOp(op, Either.right(result));
+		this.scheduleNextPendingWork();
 	}
 
 	private failActive(error: OgpError): void {
@@ -1130,6 +1581,7 @@ export class OgpTargetClient {
 			`snapshot error code=${diagnosed.code}${detail} frames=${diagnosed.frames ?? 0} message=${JSON.stringify(diagnosed.message)}`
 		);
 		this.settleOp(op, Either.left(diagnosed));
+		this.scheduleNextPendingWork();
 	}
 
 	private trace(event: string): void {

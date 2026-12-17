@@ -7,13 +7,16 @@ import {
 	encodeSnapshotBase64,
 	type DeviceErrorPayload,
 	type DeviceTarget,
+	type DeviceWriteNotification,
+	type DeviceWriteResult,
 	type StreamEvent
 } from '../../contracts/device-api';
 import { type RegisterSnapshot } from '../../contracts/register-values';
-import { OgpTargetClient, type OgpError, type OgpSnapshotResult } from './ogp';
+import { OgpTargetClient, type OgpError, type OgpSnapshotResult, type OgpWriteResult } from './ogp';
 
 const BASE_ERROR_BACKOFF_MS = 1000;
 const MAX_ERROR_BACKOFF_MS = 4000;
+const MAX_PENDING_WRITES = 8;
 const INCOMPLETE_DETAIL_RE = /^(?:1[0-6]|[0-9])\/16$/;
 const SAFE_DETAIL_RE = /^[a-z0-9][a-z0-9._:/-]{0,31}$/;
 
@@ -62,6 +65,8 @@ interface TargetEntry {
 	consecutiveErrors: number;
 	lastCompletedAt: number;
 	inFlight: Promise<Either.Either<TargetSnapshot, DeviceErrorPayload>> | null;
+	pendingWriteCount: number;
+	needsPostWriteCapture: boolean;
 	pollTimer: ReturnType<typeof setTimeout> | null;
 	pollDueAt: number | null;
 	idleTimer: ReturnType<typeof setTimeout> | null;
@@ -164,7 +169,9 @@ export class TargetHub {
 		this.clearIdleTimer(entry);
 
 		if (!options.fresh && entry.latestSnapshot !== null && entry.latestError === null) {
-			if (entry.subscribers.size === 0) this.scheduleIdleEviction(entry);
+			if (entry.subscribers.size === 0 && entry.pendingWriteCount === 0) {
+				this.scheduleIdleEviction(entry);
+			}
 			return Promise.resolve(Either.right(entry.latestSnapshot));
 		}
 		if (!options.fresh && entry.latestError !== null && entry.pollTimer !== null) {
@@ -175,6 +182,30 @@ export class TargetHub {
 			entry.consecutiveErrors = 0;
 		}
 		return this.acquire(entry, anySubscriberNeedsRaw(entry));
+	}
+
+	writeRegister(
+		target: DeviceTarget,
+		address: number,
+		value: number,
+		clientId?: string
+	): Promise<Either.Either<DeviceWriteResult, DeviceErrorPayload>> {
+		if (this.stopped) {
+			return Promise.resolve(Either.left({ code: 'server-error' }));
+		}
+
+		const entry = this.getOrCreateEntry(target);
+		if (entry.pendingWriteCount >= MAX_PENDING_WRITES) {
+			return Promise.resolve(Either.left({ code: 'busy' }));
+		}
+
+		this.clearIdleTimer(entry);
+		this.clearPollTimer(entry);
+		entry.pendingWriteCount += 1;
+
+		return entry.client
+			.writeRegister(address, value)
+			.then((result) => this.handleWriteResult(entry, result, clientId));
 	}
 
 	subscribe(target: DeviceTarget, options: SubscribeOptions): () => void {
@@ -244,12 +275,109 @@ export class TargetHub {
 			consecutiveErrors: 0,
 			lastCompletedAt: 0,
 			inFlight: null,
+			pendingWriteCount: 0,
+			needsPostWriteCapture: false,
 			pollTimer: null,
 			pollDueAt: null,
 			idleTimer: null
 		};
 		this.entries.set(key, entry);
 		return entry;
+	}
+
+	private handleWriteResult(
+		entry: TargetEntry,
+		result: Either.Either<OgpWriteResult, OgpError>,
+		clientId: string | undefined
+	): Either.Either<DeviceWriteResult, DeviceErrorPayload> {
+		entry.pendingWriteCount = Math.max(0, entry.pendingWriteCount - 1);
+		if (this.stopped) return Either.left({ code: 'server-error' });
+
+		if (Either.isLeft(result)) {
+			this.scheduleAfterWriteDrain(entry, false);
+			return Either.left(toDeviceErrorPayload(result.left));
+		}
+
+		const write = result.right;
+		this.nextSeq += 1;
+		const seq = this.nextSeq;
+		entry.consecutiveErrors = 0;
+		entry.latestError = null;
+
+		const notification: DeviceWriteNotification = {
+			address: write.address,
+			requested: write.requested,
+			reported: write.reported,
+			at: write.at,
+			...(clientId !== undefined ? { client: clientId } : {})
+		};
+
+		if (entry.latestSnapshot !== null) {
+			this.applyWriteToSnapshot(entry, entry.latestSnapshot, write, seq, notification);
+		}
+
+		this.scheduleAfterWriteDrain(entry, true);
+		return Either.right({
+			address: write.address,
+			requested: write.requested,
+			reported: write.reported,
+			seq,
+			at: write.at,
+			raw: write.raw
+		});
+	}
+
+	private applyWriteToSnapshot(
+		entry: TargetEntry,
+		previous: TargetSnapshot,
+		write: OgpWriteResult,
+		seq: number,
+		notification: DeviceWriteNotification
+	): void {
+		const patchedBytes = new Uint8Array(previous.bytes);
+		const byteChanged = patchedBytes[write.address] !== write.reported;
+		patchedBytes[write.address] = write.reported;
+
+		const nextSnapshot: TargetSnapshot = {
+			bytes: patchedBytes,
+			base64: encodeSnapshotBase64(patchedBytes),
+			seq,
+			capturedAt: write.at,
+			etag: byteChanged ? computeSnapshotEtag(patchedBytes) : `"w-${seq}"`,
+			...(previous.raw !== undefined ? { raw: previous.raw } : {})
+		};
+		entry.latestSnapshot = nextSnapshot;
+
+		for (const sub of Array.from(entry.subscribers)) {
+			sub.hasSentInitial = true;
+			const raw = sub.includeRaw && write.raw.length > 0 ? write.raw : undefined;
+			if (raw !== undefined) sub.hasSentRaw = true;
+			sub.onEvent({
+				type: 'snapshot',
+				seq: nextSnapshot.seq,
+				capturedAt: nextSnapshot.capturedAt,
+				data: nextSnapshot.base64,
+				...(raw !== undefined ? { raw } : {}),
+				writes: [notification]
+			});
+		}
+	}
+
+	private scheduleAfterWriteDrain(entry: TargetEntry, succeeded: boolean): void {
+		if (entry.pendingWriteCount > 0) return;
+		if (entry.subscribers.size === 0) {
+			if (entry.inFlight === null) this.scheduleIdleEviction(entry);
+			return;
+		}
+		if (!succeeded) {
+			this.ensurePolling(entry);
+			return;
+		}
+		if (entry.inFlight !== null) {
+			entry.needsPostWriteCapture = true;
+			return;
+		}
+		this.schedulePollAt(entry, Date.now());
 	}
 
 	private deliverSnapshotToSubscriber(
@@ -263,7 +391,7 @@ export class TargetHub {
 	}
 
 	private ensurePolling(entry: TargetEntry): void {
-		if (entry.inFlight !== null) return;
+		if (entry.inFlight !== null || entry.pendingWriteCount > 0) return;
 		if (entry.consecutiveErrors > 0) {
 			if (entry.pollTimer !== null) return;
 			const backoffMs = computeBackoffMs(entry.consecutiveErrors);
@@ -287,7 +415,9 @@ export class TargetHub {
 		if (!entry.subscribers.delete(subscriber)) return;
 		if (entry.subscribers.size === 0) {
 			this.clearPollTimer(entry);
-			if (entry.inFlight === null) this.scheduleIdleEviction(entry);
+			if (entry.inFlight === null && entry.pendingWriteCount === 0) {
+				this.scheduleIdleEviction(entry);
+			}
 			return;
 		}
 		if (entry.consecutiveErrors > 0 || entry.pollTimer === null) return;
@@ -367,12 +497,15 @@ export class TargetHub {
 			};
 		}
 		const mergedRaw = raw ?? previous.raw;
+		const etag = previous.etag.startsWith('"s-')
+			? previous.etag
+			: computeSnapshotEtag(captured.bytes);
 		return {
 			bytes: previous.bytes,
 			base64: previous.base64,
 			seq,
 			capturedAt,
-			etag: previous.etag,
+			etag,
 			...(mergedRaw !== undefined ? { raw: mergedRaw } : {})
 		};
 	}
@@ -411,8 +544,15 @@ export class TargetHub {
 	}
 
 	private scheduleAfterAcquisition(entry: TargetEntry, failed: boolean): void {
+		if (entry.pendingWriteCount > 0) return;
 		if (entry.subscribers.size === 0) {
+			entry.needsPostWriteCapture = false;
 			this.scheduleIdleEviction(entry);
+			return;
+		}
+		if (!failed && entry.needsPostWriteCapture) {
+			entry.needsPostWriteCapture = false;
+			this.schedulePollAt(entry, Date.now());
 			return;
 		}
 		const delay = failed ? computeBackoffMs(entry.consecutiveErrors) : computeCadenceMs(entry);
@@ -427,7 +567,7 @@ export class TargetHub {
 		entry.pollTimer = setTimeout(() => {
 			entry.pollTimer = null;
 			entry.pollDueAt = null;
-			if (this.stopped || entry.subscribers.size === 0) return;
+			if (this.stopped || entry.subscribers.size === 0 || entry.pendingWriteCount > 0) return;
 			void this.acquire(entry, anySubscriberNeedsRaw(entry));
 		}, delayMs);
 	}
@@ -444,7 +584,14 @@ export class TargetHub {
 		this.clearIdleTimer(entry);
 		entry.idleTimer = setTimeout(() => {
 			entry.idleTimer = null;
-			if (this.stopped || entry.subscribers.size > 0 || entry.inFlight !== null) return;
+			if (
+				this.stopped ||
+				entry.subscribers.size > 0 ||
+				entry.inFlight !== null ||
+				entry.pendingWriteCount > 0
+			) {
+				return;
+			}
 			entry.client.close();
 			this.entries.delete(entry.key);
 		}, this.config.idleTimeoutMs);

@@ -5,12 +5,16 @@ import { describe, expect, it } from 'vitest';
 import {
 	DEFAULT_OGP_PORT,
 	DEVICE_ERROR_CODES,
+	HEADER_CLIENT_ID,
 	HEADER_SNAPSHOT_CAPTURED_AT,
 	HEADER_SNAPSHOT_SEQ,
 	POLL_INTERVAL_MAX_MS,
 	POLL_INTERVAL_MIN_MS,
 	canonicalTargetKey,
 	decodeDeviceErrorPayload,
+	decodeDeviceHealth,
+	decodeDeviceWriteRequest,
+	decodeDeviceWriteResult,
 	decodeSnapshotBase64,
 	decodeSseEvent,
 	encodeSnapshotBase64,
@@ -353,6 +357,157 @@ describe('device-api contract', () => {
 				Effect.runSync(
 					Effect.either(
 						decodeDeviceErrorPayload(JSON.stringify({ code: 'incomplete', detail: '10/32' }))
+					)
+				)
+			)
+		).toBe(true);
+	});
+
+	it('validates write requests, write results, health payloads, and snapshot write notifications', () => {
+		expect(HEADER_CLIENT_ID).toBe('x-regmon-client');
+		expect(DEVICE_ERROR_CODES).toContain('read-only');
+		expect(DEVICE_ERROR_CODES).toContain('busy');
+
+		// Valid write requests (with and without optional port, boundary values)
+		expect(
+			Effect.runSync(
+				decodeDeviceWriteRequest(
+					JSON.stringify({ host: '127.0.0.1', slot: 1, address: 0, value: 0 })
+				)
+			)
+		).toEqual({ host: '127.0.0.1', slot: 1, address: 0, value: 0 });
+
+		expect(
+			Effect.runSync(
+				decodeDeviceWriteRequest(
+					JSON.stringify({
+						host: 'frame-01.lab',
+						port: 65_535,
+						slot: 20,
+						address: 255,
+						value: 255
+					})
+				)
+			)
+		).toEqual({
+			host: 'frame-01.lab',
+			port: 65_535,
+			slot: 20,
+			address: 255,
+			value: 255
+		});
+
+		const invalidWriteRequests: readonly Record<string, unknown>[] = [
+			{ host: '127.0.0.1', slot: 1, address: -1, value: 0 },
+			{ host: '127.0.0.1', slot: 1, address: 256, value: 0 },
+			{ host: '127.0.0.1', slot: 1, address: 1.5, value: 0 },
+			{ host: '127.0.0.1', slot: 1, address: 0, value: -1 },
+			{ host: '127.0.0.1', slot: 1, address: 0, value: 256 },
+			{ host: '127.0.0.1', slot: 1, address: 0, value: 1.5 },
+			{ host: '127.0.0.1', slot: 0, address: 0, value: 0 },
+			{ host: '127.0.0.1', slot: 21, address: 0, value: 0 },
+			{ host: '127.0.0.1', port: 0, slot: 1, address: 0, value: 0 },
+			{ host: '127.0.0.1', port: 65_536, slot: 1, address: 0, value: 0 },
+			{ host: 'bad host', slot: 1, address: 0, value: 0 },
+			{ host: '', slot: 1, address: 0, value: 0 }
+		];
+		for (const payload of invalidWriteRequests) {
+			expect(
+				Either.isLeft(
+					Effect.runSync(Effect.either(decodeDeviceWriteRequest(JSON.stringify(payload))))
+				)
+			).toBe(true);
+		}
+
+		// Write results (including readback mismatch)
+		expect(
+			Effect.runSync(
+				decodeDeviceWriteResult(
+					JSON.stringify({
+						address: 0x20,
+						requested: 0x11,
+						reported: 0x10,
+						seq: 42,
+						at: 1_700_000_000_000,
+						raw: 'fpgarw 0x20 0x11\nRegister 0x20 = 0x10\n'
+					})
+				)
+			)
+		).toEqual({
+			address: 0x20,
+			requested: 0x11,
+			reported: 0x10,
+			seq: 42,
+			at: 1_700_000_000_000,
+			raw: 'fpgarw 0x20 0x11\nRegister 0x20 = 0x10\n'
+		});
+
+		const invalidWriteResults: readonly Record<string, unknown>[] = [
+			{ address: 0x20, requested: 0x11, reported: 256, seq: 1, at: 1, raw: '' },
+			{ address: 0x20, requested: 0x11, reported: 0x10, seq: -1, at: 1, raw: '' },
+			{ address: 0x20, requested: 0x11, reported: 0x10, seq: 1, at: -1, raw: '' },
+			{ address: 0x20, requested: 0x11, reported: 0x10, seq: 1, at: 1 }
+		];
+		for (const payload of invalidWriteResults) {
+			expect(
+				Either.isLeft(
+					Effect.runSync(Effect.either(decodeDeviceWriteResult(JSON.stringify(payload))))
+				)
+			).toBe(true);
+		}
+
+		// Health payloads
+		expect(
+			Effect.runSync(decodeDeviceHealth(JSON.stringify({ ok: true, writable: true })))
+		).toEqual({ ok: true, writable: true });
+		expect(
+			Effect.runSync(decodeDeviceHealth(JSON.stringify({ ok: true, writable: false })))
+		).toEqual({ ok: true, writable: false });
+
+		for (const badHealth of [{ ok: false, writable: true }, { ok: true }, { writable: true }]) {
+			expect(
+				Either.isLeft(Effect.runSync(Effect.either(decodeDeviceHealth(JSON.stringify(badHealth)))))
+			).toBe(true);
+		}
+
+		// Snapshot SSE event with optional writes notifications
+		const data = encodeSnapshotBase64(Uint8Array.from({ length: 256 }, (_, index) => index));
+		const withWritesWire = encodeSseEvent({
+			type: 'snapshot',
+			seq: 9,
+			capturedAt: 1_700_000_000_500,
+			data,
+			writes: [
+				{ address: 0x20, requested: 0x11, reported: 0x11, at: 1_700_000_000_500, client: 'tab-1' },
+				{ address: 0x21, requested: 0x05, reported: 0x04, at: 1_700_000_000_501 }
+			]
+		});
+		const withWritesData = withWritesWire.split('\n')[1].slice('data: '.length);
+		expect(Effect.runSync(decodeSseEvent('snapshot', withWritesData))).toEqual({
+			type: 'snapshot',
+			seq: 9,
+			capturedAt: 1_700_000_000_500,
+			data,
+			writes: [
+				{ address: 0x20, requested: 0x11, reported: 0x11, at: 1_700_000_000_500, client: 'tab-1' },
+				{ address: 0x21, requested: 0x05, reported: 0x04, at: 1_700_000_000_501 }
+			]
+		});
+
+		expect(
+			Either.isLeft(
+				Effect.runSync(
+					Effect.either(
+						decodeSseEvent(
+							'snapshot',
+							JSON.stringify({
+								type: 'snapshot',
+								seq: 9,
+								capturedAt: 1_700_000_000_500,
+								data,
+								writes: [{ address: 256, requested: 0, reported: 0, at: 1 }]
+							})
+						)
 					)
 				)
 			)

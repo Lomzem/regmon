@@ -5,8 +5,10 @@ import {
 	DEFAULT_POLL_INTERVAL_MS,
 	DEVICE_TIMEOUT_MAX_MS,
 	DEVICE_TIMEOUT_MIN_MS,
+	HEADER_CLIENT_ID,
 	HEADER_SNAPSHOT_CAPTURED_AT,
 	HEADER_SNAPSHOT_SEQ,
+	decodeDeviceWriteRequest,
 	encodeSseEvent,
 	parsePollIntervalMs,
 	validateDeviceTarget,
@@ -28,7 +30,10 @@ const IDLE_TIMEOUT_MIN_MS = 50;
 const IDLE_TIMEOUT_MAX_MS = 3_600_000;
 const HEARTBEAT_MIN_MS = 100;
 const HEARTBEAT_MAX_MS = 300_000;
+const MAX_WRITE_BODY_BYTES = 4096;
+const MAX_CLIENT_ID_LENGTH = 64;
 const UTF8_ENCODER = new TextEncoder();
+const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
 const SSE_PING_BYTES = UTF8_ENCODER.encode(': ping\n\n');
 
 const CLI_USAGE = `Usage: bun server/main.ts [options]
@@ -41,6 +46,7 @@ Options:
   --timeout <ms>                 OGP deadline in ms, 100-30000 (env: REGMON_TIMEOUT_MS, default: 2000)
   --idle-ms <ms>                 Idle OGP session eviction in ms (env: REGMON_IDLE_MS, default: 30000)
   --no-force                     Do not evict an existing frame connection (env: REGMON_NO_FORCE)
+  --read-only                    Disable POST /api/write (env: REGMON_READ_ONLY)
   --reg-read-concurrency <1-32>  Register-read window width (env: REGMON_REG_READ_CONCURRENCY, default: 1)
   --sse-heartbeat-ms <ms>        SSE ping interval in ms (env: REGMON_SSE_HEARTBEAT_MS, default: 15000)
   --debug                        Log OGP frames and server diagnostics to stderr (env: REGMON_DEBUG)
@@ -54,6 +60,7 @@ export interface DeviceServerConfig {
 	readonly timeoutMs: number;
 	readonly idleTimeoutMs: number;
 	readonly force: boolean;
+	readonly readOnly?: boolean;
 	readonly regReadConcurrency: number;
 	readonly sseHeartbeatMs: number;
 	readonly debug: boolean;
@@ -79,6 +86,7 @@ interface MutableCliState {
 	timeoutMs: number;
 	idleTimeoutMs: number;
 	force: boolean;
+	readOnly: boolean;
 	regReadConcurrency: number;
 	sseHeartbeatMs: number;
 	debug: boolean;
@@ -140,6 +148,7 @@ function readInitialStateFromEnv(
 					)
 				: DEFAULT_IDLE_TIMEOUT_MS,
 		force: !parseBooleanEnv(env.REGMON_NO_FORCE),
+		readOnly: parseBooleanEnv(env.REGMON_READ_ONLY),
 		regReadConcurrency:
 			env.REGMON_REG_READ_CONCURRENCY !== undefined && env.REGMON_REG_READ_CONCURRENCY.trim() !== ''
 				? parseIntSetting(
@@ -191,6 +200,7 @@ function applyBooleanFlag(
 ): boolean {
 	if (
 		flag !== '--no-force' &&
+		flag !== '--read-only' &&
 		flag !== '--debug' &&
 		flag !== '--healthcheck' &&
 		flag !== '--no-static'
@@ -199,6 +209,7 @@ function applyBooleanFlag(
 	}
 	if (inlineValue !== undefined) throw new Error(`${flag} does not take a value`);
 	if (flag === '--no-force') state.force = false;
+	else if (flag === '--read-only') state.readOnly = true;
 	else if (flag === '--debug') state.debug = true;
 	else if (flag === '--healthcheck') state.healthcheck = true;
 	else state.staticDir = null;
@@ -289,6 +300,7 @@ export function parseDeviceServerCli(
 					timeoutMs: state.timeoutMs,
 					idleTimeoutMs: state.idleTimeoutMs,
 					force: state.force,
+					readOnly: state.readOnly,
 					regReadConcurrency: state.regReadConcurrency,
 					sseHeartbeatMs: state.sseHeartbeatMs,
 					debug: state.debug
@@ -313,8 +325,18 @@ function jsonResponse(body: unknown, status: number): Response {
 
 function errorStatusForCode(code: DeviceErrorCode): number {
 	if (code === 'invalid-target') return 400;
+	if (code === 'read-only') return 403;
+	if (code === 'busy') return 429;
 	if (code === 'timeout') return 504;
 	if (code === 'server-error') return 500;
+	return 502;
+}
+
+function writeErrorStatusForCode(code: DeviceErrorCode): number {
+	if (code === 'invalid-target') return 400;
+	if (code === 'read-only') return 403;
+	if (code === 'busy') return 429;
+	if (code === 'timeout') return 504;
 	return 502;
 }
 
@@ -326,7 +348,81 @@ function parseBoolParam(raw: string | null): boolean {
 	return raw === '1' || raw === 'true';
 }
 
-function handleHealthRequest(request: Request): Response {
+function isJsonContentType(header: string | null): boolean {
+	if (header === null) return false;
+	const mediaType = header.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+	return mediaType === 'application/json';
+}
+
+function isCleanOriginUrl(parsed: URL): boolean {
+	return (
+		(parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+		parsed.pathname === '/' &&
+		parsed.search === '' &&
+		parsed.hash === '' &&
+		parsed.username === '' &&
+		parsed.password === ''
+	);
+}
+
+function isSameOriginWrite(originHeader: string, hostHeader: string | null): boolean {
+	if (hostHeader === null || hostHeader.trim() === '') return false;
+	const parsedOrigin = Effect.runSync(Effect.either(Effect.try(() => new URL(originHeader))));
+	if (Either.isLeft(parsedOrigin) || !isCleanOriginUrl(parsedOrigin.right)) return false;
+
+	const originUrl = parsedOrigin.right;
+	const parsedHost = Effect.runSync(
+		Effect.either(Effect.try(() => new URL(`${originUrl.protocol}//${hostHeader.trim()}`)))
+	);
+	if (Either.isLeft(parsedHost) || !isCleanOriginUrl(parsedHost.right)) return false;
+	return originUrl.host === parsedHost.right.host;
+}
+
+function parseClientIdHeader(header: string | null): string | undefined {
+	if (header === null) return undefined;
+	const trimmed = header.trim();
+	if (trimmed.length === 0) return undefined;
+	return trimmed.slice(0, MAX_CLIENT_ID_LENGTH);
+}
+
+async function readBoundedBodyText(request: Request, maxBytes: number): Promise<string | null> {
+	const rawLength = request.headers.get('content-length');
+	if (rawLength !== null) {
+		const declared = Number.parseInt(rawLength.trim(), 10);
+		if (Number.isFinite(declared) && declared > maxBytes) return null;
+	}
+	if (!request.body) return '';
+
+	const reader = request.body.getReader();
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+
+	for (;;) {
+		const step = await reader.read().then(
+			(value) => ({ ok: true as const, value }),
+			() => ({ ok: false as const })
+		);
+		if (!step.ok) return null;
+		if (step.value.done) break;
+		total += step.value.value.byteLength;
+		if (total > maxBytes) {
+			void reader.cancel().catch(() => undefined);
+			return null;
+		}
+		chunks.push(step.value.value);
+	}
+
+	const combined = new Uint8Array(total);
+	let offset = 0;
+	for (const chunk of chunks) {
+		combined.set(chunk, offset);
+		offset += chunk.byteLength;
+	}
+	const decoded = Effect.runSync(Effect.either(Effect.try(() => UTF8_DECODER.decode(combined))));
+	return Either.isRight(decoded) ? decoded.right : null;
+}
+
+function handleHealthRequest(request: Request, readOnly: boolean): Response {
 	if (request.method === 'HEAD') {
 		return new Response(null, {
 			status: 200,
@@ -342,7 +438,64 @@ function handleHealthRequest(request: Request): Response {
 			headers: { Allow: 'GET, HEAD' }
 		});
 	}
-	return jsonResponse({ ok: true }, 200);
+	return jsonResponse({ ok: true, writable: !readOnly }, 200);
+}
+
+async function handleWriteRequest(
+	request: Request,
+	hub: TargetHub,
+	readOnly: boolean
+): Promise<Response> {
+	if (request.method !== 'POST') {
+		return new Response('Method Not Allowed', {
+			status: 405,
+			headers: { Allow: 'POST' }
+		});
+	}
+
+	const originHeader = request.headers.get('origin');
+	if (originHeader !== null && !isSameOriginWrite(originHeader, request.headers.get('host'))) {
+		return jsonResponse({ code: 'read-only', message: 'Cross-origin write blocked' }, 403);
+	}
+
+	if (readOnly) {
+		return jsonResponse({ code: 'read-only', message: 'Server is read-only' }, 403);
+	}
+
+	if (!isJsonContentType(request.headers.get('content-type'))) {
+		return jsonResponse({ code: 'invalid-target' }, 400);
+	}
+
+	const bodyText = await readBoundedBodyText(request, MAX_WRITE_BODY_BYTES);
+	if (bodyText === null) {
+		return jsonResponse({ code: 'invalid-target' }, 400);
+	}
+
+	const parsed = Effect.runSync(Effect.either(decodeDeviceWriteRequest(bodyText)));
+	if (Either.isLeft(parsed)) {
+		return jsonResponse({ code: 'invalid-target' }, 400);
+	}
+
+	const target = validateDeviceTarget({
+		host: parsed.right.host,
+		port: parsed.right.port,
+		slot: parsed.right.slot
+	});
+	if (target === null) {
+		return jsonResponse({ code: 'invalid-target' }, 400);
+	}
+
+	const clientId = parseClientIdHeader(request.headers.get(HEADER_CLIENT_ID));
+	const result = await hub.writeRegister(
+		target,
+		parsed.right.address,
+		parsed.right.value,
+		clientId
+	);
+	if (Either.isLeft(result)) {
+		return jsonResponse(result.left, writeErrorStatusForCode(result.left.code));
+	}
+	return jsonResponse(result.right, 200);
 }
 
 async function handleSnapshotRequest(
@@ -497,11 +650,12 @@ function handleApiRequest(
 	request: Request,
 	url: URL,
 	hub: TargetHub,
+	readOnly: boolean,
 	heartbeatMs: number,
 	activeStreams: Set<() => void>
 ): Response | Promise<Response> {
 	if (url.pathname === '/api/health') {
-		return handleHealthRequest(request);
+		return handleHealthRequest(request, readOnly);
 	}
 	if (url.pathname === '/api/snapshot') {
 		return handleSnapshotRequest(request, url, hub);
@@ -509,10 +663,14 @@ function handleApiRequest(
 	if (url.pathname === '/api/stream') {
 		return handleStreamRequest(request, url, hub, heartbeatMs, activeStreams);
 	}
+	if (url.pathname === '/api/write') {
+		return handleWriteRequest(request, hub, readOnly);
+	}
 	return jsonResponse({ code: 'not-found' }, 404);
 }
 
 export function startDeviceServer(config: DeviceServerConfig): DeviceServerHandle {
+	const readOnly = config.readOnly ?? false;
 	const hub = new TargetHub({
 		timeoutMs: config.timeoutMs,
 		idleTimeoutMs: config.idleTimeoutMs,
@@ -535,7 +693,7 @@ export function startDeviceServer(config: DeviceServerConfig): DeviceServerHandl
 			}
 			const url = parsed.right;
 			if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
-				return handleApiRequest(request, url, hub, config.sseHeartbeatMs, activeStreams);
+				return handleApiRequest(request, url, hub, readOnly, config.sseHeartbeatMs, activeStreams);
 			}
 			if (staticHandler !== null) {
 				return staticHandler(request, url);
