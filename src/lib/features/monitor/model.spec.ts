@@ -261,6 +261,27 @@ describe('createMonitorModel', () => {
 		model.setDraft(0x01);
 		expect(model.draft).toBe(0x31);
 
+		// Session reset (disconnect) genuinely clears draft even while loadedTarget stays writable
+		await model.session.disconnect();
+		expect(model.session.canWriteNetworkTarget).toBe(true);
+		expect(model.draft).toBeNull();
+
+		// Replacing RDL with sw=r register genuinely clears draft (stays cleared after clear())
+		model.setDraft(0x32);
+		expect(model.draft).toBe(0x32);
+		model.registerMap.loadSource(
+			`addrmap locked {
+				reg {
+					sw = r;
+					field { sw = r; } ALL[7:0];
+				} LOCKED @ 0x05;
+			};`,
+			'locked.rdl'
+		);
+		expect(model.draft).toBeNull();
+		model.registerMap.clear();
+		expect(model.draft).toBeNull();
+
 		model.dispose();
 	});
 

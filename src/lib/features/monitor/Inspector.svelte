@@ -76,10 +76,7 @@
 	let currentDecoded = $derived(
 		decodeRegister(model.registerMap.catalog, model.selectedAddress, currentByte, baselineByte)
 	);
-	let canEditLayout = $derived(
-		model.session.mode === 'network' && model.session.serverWritable && !currentDecoded.readOnly
-	);
-	let canWrite = $derived(canEditLayout && model.session.canWriteNetworkTarget);
+	let canWrite = $derived(model.session.canWriteNetworkTarget && !currentDecoded.readOnly);
 	let effectiveDraft = $derived(
 		canWrite && model.draft !== null
 			? maskWritableDraft(model.draft, currentByte, currentDecoded.readOnlyBitMask)
@@ -804,10 +801,8 @@
 					{#each decoded.fields as entry, index (entry.field.name)}
 						{@const fieldLabel = entry.field.displayName ?? entry.field.name}
 						{@const copyKey = `field-${index}`}
-						{@const fieldEditableLayout = canEditLayout && !entry.readOnly}
 						{@const fieldEditable = canWrite && !entry.readOnly}
 						{@const hasEnum = Boolean(entry.field.encode && entry.field.encode.entries.length > 0)}
-						{@const showBand2 = hasEnum || fieldEditableLayout}
 						<div
 							role="listitem"
 							data-field-name={entry.field.name}
@@ -825,7 +820,7 @@
 							onfocusin={() => model.setHighlightedField(index)}
 							onfocusout={() => model.setHighlightedField(null)}
 						>
-							<div class="grid regmon-field-band1 items-baseline gap-1.5">
+							<div class="grid regmon-field-band1 items-center gap-1.5">
 								<span class="font-mono text-muted-foreground tabular-nums">
 									{formatBitRange(entry.field)}
 								</span>
@@ -837,111 +832,83 @@
 								>
 									{fieldLabel}
 								</span>
-								<span class="flex w-full items-center gap-1 font-mono tabular-nums">
-									{#if entry.readOnly}
-										<Lock class="size-3 shrink-0 text-muted-foreground" aria-label="Read-only" />
-									{/if}
-									{#if entry.changed && entry.baselineHexValue !== null && entry.hexValue !== null}
-										<span class="text-warning-foreground">
-											<span class="text-muted-foreground">{entry.baselineHexValue} → </span>
-											{entry.hexValue}
+								<div class="flex h-6 w-full items-center gap-1 font-mono tabular-nums">
+									{#if !hasEnum && fieldEditable}
+										<span class="h-4 min-w-0 flex-1 text-left leading-4 text-muted-foreground">
+											{#if entry.changed && entry.baselineHexValue !== null && entry.hexValue !== null}
+												{entry.baselineHexValue}→
+											{/if}
 										</span>
+										{#if entry.field.width === 1}
+											<button
+												type="button"
+												data-testid={`field-toggle-${entry.field.name}`}
+												aria-label={fieldLabel}
+												aria-pressed={entry.value === 1}
+												class={cn(
+													buttonVariants({
+														variant: entry.value === 1 ? 'secondary' : 'outline',
+														size: 'xs'
+													}),
+													'h-5 w-7 shrink-0 justify-center px-1.5 font-mono tabular-nums'
+												)}
+												onclick={() =>
+													model.setDraftFieldValue(entry.field, entry.value === 1 ? 0 : 1)}
+											>
+												{entry.value === null ? '--' : entry.value === 1 ? '1' : '0'}
+											</button>
+										{:else}
+											<input
+												type="text"
+												data-testid={`field-input-${entry.field.name}`}
+												aria-label={fieldLabel}
+												class="h-5 w-14 shrink-0 rounded-sm border border-input bg-background px-1.5 text-right font-mono text-xs text-foreground tabular-nums outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50"
+												value={fieldHexInputValue(entry)}
+												onfocus={(event) => handleFieldInputFocus(entry, event)}
+												oninput={(event) => handleFieldInputChange(entry, event)}
+												onblur={() => handleFieldInputBlur(entry.field.name)}
+												onkeydown={(event) => handleFieldInputKeydown(entry, event)}
+											/>
+										{/if}
 									{:else}
-										<span class="text-muted-foreground">{entry.hexValue ?? '--'}</span>
+										{#if entry.readOnly}
+											<Lock class="size-3 shrink-0 text-muted-foreground" aria-label="Read-only" />
+										{/if}
+										<span
+											class={cn(
+												'h-4 min-w-0 flex-1 text-left leading-4',
+												entry.changed && entry.baselineHexValue !== null && entry.hexValue !== null
+													? 'text-warning-foreground'
+													: 'text-muted-foreground'
+											)}
+										>
+											{#if entry.changed && entry.baselineHexValue !== null && entry.hexValue !== null}
+												{entry.baselineHexValue}→{entry.hexValue}
+											{:else}
+												{entry.hexValue ?? '--'}
+											{/if}
+										</span>
 									{/if}
-								</span>
+								</div>
 							</div>
 
-							{#if showBand2}
+							{#if hasEnum && entry.field.encode}
 								<div class="w-full pt-0.5">
-									{#if hasEnum && entry.field.encode}
-										<div class="grid w-full items-start">
-											<span
-												aria-hidden="true"
-												class={cn(
-													'pointer-events-none invisible col-start-1 row-start-1 font-mono break-all select-none',
-													fieldEditableLayout && 'px-1 py-0.5'
-												)}
-											>
-												{enumSizerText(entry)}
-											</span>
-											<div
-												class="col-start-1 row-start-1 flex min-w-0 items-center justify-between gap-1 font-mono"
-											>
-												{#if fieldEditable}
-													<Popover>
-														<PopoverTrigger
-															data-testid={`field-enum-trigger-${entry.field.name}`}
-															class="min-w-0 flex-1 rounded-xs px-1 py-0.5 text-left outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
-														>
-															{#if entry.changed && entry.baselineDisplayValue !== null && entry.displayValue !== null}
-																<span
-																	class="block break-all text-warning-foreground"
-																	data-legible
-																	data-field-value
-																>
-																	<span class="text-muted-foreground">
-																		{entry.baselineDisplayValue} →{' '}
-																	</span>
-																	{entry.displayValue}
-																</span>
-															{:else if entry.displayValue !== null}
-																<span
-																	class="block break-all text-foreground"
-																	data-legible
-																	data-field-value
-																>
-																	{enumFormattedCurrent(entry)}
-																</span>
-															{:else}
-																<span class="text-muted-foreground">--</span>
-															{/if}
-														</PopoverTrigger>
-														<PopoverContent
-															side="bottom"
-															align="start"
-															class="regmon-enum-popover regmon-scroll overflow-y-auto p-1"
-														>
-															<div
-																role="listbox"
-																aria-label={fieldLabel}
-																class="flex flex-col gap-0.5 font-mono text-xs"
-															>
-																{#each entry.field.encode.entries as item (item.name)}
-																	<PopoverClose
-																		role="option"
-																		aria-selected={entry.value === item.value}
-																		class={cn(
-																			'flex w-full items-center justify-between gap-2 rounded-xs px-2 py-1 text-left hover:bg-muted',
-																			entry.value === item.value &&
-																				'bg-primary/10 font-semibold text-foreground'
-																		)}
-																		onclick={() =>
-																			model.setDraftFieldValue(entry.field, item.value)}
-																	>
-																		<span class="break-all" data-enum-value data-legible>
-																			{item.name}
-																		</span>
-																		<span class="shrink-0 text-muted-foreground tabular-nums">
-																			{formatFieldValue(item.value, entry.field.width)}
-																		</span>
-																	</PopoverClose>
-																{/each}
-															</div>
-														</PopoverContent>
-													</Popover>
-												{:else}
-													<button
-														type="button"
-														data-testid="field-value"
-														disabled={entry.displayValue === null}
-														class={cn(
-															'min-w-0 flex-1 text-left outline-none enabled:cursor-pointer enabled:hover:underline disabled:cursor-default',
-															fieldEditableLayout && 'px-1 py-0.5'
-														)}
-														onclick={() =>
-															entry.displayValue !== null &&
-															triggerCopy(copyKey, entry.displayValue)}
+									<div class="grid w-full items-start">
+										<span
+											aria-hidden="true"
+											class="pointer-events-none invisible col-start-1 row-start-1 px-1 py-0.5 font-mono break-all select-none"
+										>
+											{enumSizerText(entry)}
+										</span>
+										<div
+											class="col-start-1 row-start-1 flex min-w-0 items-center justify-between gap-1 font-mono"
+										>
+											{#if fieldEditable}
+												<Popover>
+													<PopoverTrigger
+														data-testid={`field-enum-trigger-${entry.field.name}`}
+														class="min-w-0 flex-1 rounded-xs px-1 py-0.5 text-left outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
 													>
 														{#if entry.changed && entry.baselineDisplayValue !== null && entry.displayValue !== null}
 															<span
@@ -960,52 +927,79 @@
 																data-legible
 																data-field-value
 															>
-																{copyFeedback(copyKey, enumFormattedCurrent(entry))}
+																{enumFormattedCurrent(entry)}
 															</span>
 														{:else}
 															<span class="text-muted-foreground">--</span>
 														{/if}
-													</button>
-												{/if}
-											</div>
-										</div>
-									{:else if fieldEditableLayout}
-										<div class="flex items-center justify-end gap-1.5">
-											{#if entry.field.width === 1}
+													</PopoverTrigger>
+													<PopoverContent
+														side="bottom"
+														align="start"
+														class="regmon-enum-popover regmon-scroll overflow-y-auto p-1"
+													>
+														<div
+															role="listbox"
+															aria-label={fieldLabel}
+															class="flex flex-col gap-0.5 font-mono text-xs"
+														>
+															{#each entry.field.encode.entries as item (item.name)}
+																<PopoverClose
+																	role="option"
+																	aria-selected={entry.value === item.value}
+																	class={cn(
+																		'flex w-full items-center justify-between gap-2 rounded-xs px-2 py-1 text-left hover:bg-muted',
+																		entry.value === item.value &&
+																			'bg-primary/10 font-semibold text-foreground'
+																	)}
+																	onclick={() => model.setDraftFieldValue(entry.field, item.value)}
+																>
+																	<span class="break-all" data-enum-value data-legible>
+																		{item.name}
+																	</span>
+																	<span class="shrink-0 text-muted-foreground tabular-nums">
+																		{formatFieldValue(item.value, entry.field.width)}
+																	</span>
+																</PopoverClose>
+															{/each}
+														</div>
+													</PopoverContent>
+												</Popover>
+											{:else}
 												<button
 													type="button"
-													data-testid={`field-toggle-${entry.field.name}`}
-													disabled={!fieldEditable}
-													aria-pressed={entry.value === 1}
-													class={cn(
-														buttonVariants({
-															variant: entry.value === 1 ? 'secondary' : 'outline',
-															size: 'xs'
-														}),
-														'w-10 justify-center font-mono tabular-nums'
-													)}
+													data-testid="field-value"
+													disabled={entry.displayValue === null}
+													class="min-w-0 flex-1 rounded-xs px-1 py-0.5 text-left outline-none enabled:cursor-pointer enabled:hover:underline disabled:cursor-default"
 													onclick={() =>
-														fieldEditable &&
-														model.setDraftFieldValue(entry.field, entry.value === 1 ? 0 : 1)}
+														entry.displayValue !== null && triggerCopy(copyKey, entry.displayValue)}
 												>
-													{entry.value === null ? '--' : entry.value === 1 ? '1' : '0'}
+													{#if entry.changed && entry.baselineDisplayValue !== null && entry.displayValue !== null}
+														<span
+															class="block break-all text-warning-foreground"
+															data-legible
+															data-field-value
+														>
+															<span class="text-muted-foreground">
+																{entry.baselineDisplayValue} →{' '}
+															</span>
+															{entry.displayValue}
+														</span>
+													{:else if entry.displayValue !== null}
+														<span
+															class="block break-all text-foreground"
+															data-legible
+															data-field-value
+														>
+															{copyFeedback(copyKey, enumFormattedCurrent(entry))}
+														</span>
+													{:else}
+														<span class="text-muted-foreground">--</span>
+													{/if}
 												</button>
-											{:else}
-												<input
-													type="text"
-													data-testid={`field-input-${entry.field.name}`}
-													aria-label={fieldLabel}
-													disabled={!fieldEditable}
-													class="h-6 w-20 rounded-sm border border-input bg-background px-1.5 text-right font-mono text-xs text-foreground tabular-nums outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50 disabled:opacity-50"
-													value={fieldHexInputValue(entry)}
-													onfocus={(event) => handleFieldInputFocus(entry, event)}
-													oninput={(event) => handleFieldInputChange(entry, event)}
-													onblur={() => handleFieldInputBlur(entry.field.name)}
-													onkeydown={(event) => handleFieldInputKeydown(entry, event)}
-												/>
 											{/if}
 										</div>
-									{/if}
+									</div>
 								</div>
 							{/if}
 						</div>

@@ -8,7 +8,7 @@ export interface FrameTransition {
 
 // Suppress simultaneous >64-cell CSS flash storms (e.g., full 256-byte bank switch);
 // persistent diff highlights still apply to all 256 cells. Measured A/B (N=15):
-// uncapped 256-cell flash = 22.98ms RecalcStyle / 72.96ms Task vs capped = 1.51ms / 19.53ms.
+// uncapped 256-cell flash = 22.984ms RecalcStyle / 72.959ms Task vs capped = 1.499ms / 17.195ms.
 const BULK_FLASH_LIMIT = 64;
 
 export class FrameStore {

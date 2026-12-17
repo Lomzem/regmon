@@ -69,6 +69,8 @@ const LINE_CLAMP_RE = /^line-clamp-(?!none$).+/;
 const CSS_TRUNCATION_RE =
 	/(?:text-overflow\s*:\s*ellipsis|-webkit-line-clamp\s*:\s*(?!none\b)[^;}\s]+)/gi;
 const CSS_LINE_CLAMP_VALUE_RE = /^(?!none$).+/i;
+const CSS_OVERFLOW_CLIP_RE = /\boverflow(?:-[xy])?\s*:\s*(?:hidden|clip)\b/i;
+const CSS_WHITE_SPACE_NOWRAP_RE = /\bwhite-space\s*:\s*nowrap\b/i;
 
 function toPosix(path: string): string {
 	return path.replace(/\\/g, '/');
@@ -142,6 +144,12 @@ function collectExpressionStrings(value: unknown, out: string[]): void {
 		if (typeof raw?.cooked === 'string') out.push(raw.cooked);
 		return;
 	}
+	if (node.type === 'Property' && node.computed !== true) {
+		const keyNode = asRecord(node.key);
+		if (keyNode?.type === 'Identifier' && typeof keyNode.name === 'string') {
+			out.push(keyNode.name);
+		}
+	}
 	for (const [key, child] of Object.entries(node)) {
 		if (key === 'type' || key === 'start' || key === 'end' || key === 'loc') continue;
 		collectExpressionStrings(child, out);
@@ -186,15 +194,38 @@ function findTruncationTokens(tokens: readonly string[]): string[] {
 	return found;
 }
 
-function hasOverflowNowrapClipping(tokens: readonly string[]): boolean {
-	let hasOverflowClip = false;
-	let hasNowrap = false;
+function inspectStyleAttrOverflowFlags(
+	attr: AstRecord,
+	flags: { overflowClip: boolean; nowrap: boolean }
+): void {
+	if (attr.type === 'StyleDirective' && typeof attr.name === 'string') {
+		const prop = attr.name.toLowerCase();
+		const value = collectAttributeTextParts(attr).join('').trim();
+		if ((prop === 'overflow' || prop === 'overflow-x') && /^(?:hidden|clip)$/i.test(value)) {
+			flags.overflowClip = true;
+		}
+		if (prop === 'white-space' && /^nowrap$/i.test(value)) {
+			flags.nowrap = true;
+		}
+		return;
+	}
+	if (attr.type !== 'Attribute' || attr.name !== 'style') return;
+	const combined = collectAttributeTextParts(attr).join(';');
+	if (CSS_OVERFLOW_CLIP_RE.test(combined)) flags.overflowClip = true;
+	if (CSS_WHITE_SPACE_NOWRAP_RE.test(combined)) flags.nowrap = true;
+}
+
+function hasOverflowNowrapClipping(node: AstRecord, tokens: readonly string[]): boolean {
+	const flags = { overflowClip: false, nowrap: false };
 	for (const token of tokens) {
 		const utility = stripTailwindVariants(token);
-		if (OVERFLOW_CLIP_UTILITIES.has(utility)) hasOverflowClip = true;
-		if (utility === 'whitespace-nowrap') hasNowrap = true;
+		if (OVERFLOW_CLIP_UTILITIES.has(utility)) flags.overflowClip = true;
+		if (utility === 'whitespace-nowrap') flags.nowrap = true;
 	}
-	return hasOverflowClip && hasNowrap;
+	for (const attr of asNodeList(node.attributes)) {
+		inspectStyleAttrOverflowFlags(attr, flags);
+	}
+	return flags.overflowClip && flags.nowrap;
 }
 
 function findInlineCssTruncation(node: AstRecord): string[] {
@@ -341,7 +372,7 @@ function checkElementTruncation(
 	}
 
 	const classTokens = collectClassTokens(node);
-	if (legible && hasOverflowNowrapClipping(classTokens)) {
+	if (legible && hasOverflowNowrapClipping(node, classTokens)) {
 		violations.push({
 			file,
 			line,
@@ -466,13 +497,13 @@ export function checkUiTruncationSource(source: string, file: string): UiTruncat
 	return violations;
 }
 
-function collectFeatureSvelteFiles(dir: string): string[] {
+function collectSvelteFiles(dir: string): string[] {
 	if (!existsSync(dir)) return [];
 	const results: string[] = [];
 	for (const entry of readdirSync(dir, { withFileTypes: true })) {
 		const fullPath = join(dir, entry.name);
 		if (entry.isDirectory()) {
-			results.push(...collectFeatureSvelteFiles(fullPath));
+			results.push(...collectSvelteFiles(fullPath));
 		} else if (entry.isFile() && entry.name.endsWith('.svelte')) {
 			results.push(fullPath);
 		}
@@ -481,7 +512,10 @@ function collectFeatureSvelteFiles(dir: string): string[] {
 }
 
 export function checkUiTruncation(rootDir: string): string[] {
-	const files = collectFeatureSvelteFiles(join(rootDir, 'src', 'lib', 'features'));
+	const files = [
+		...collectSvelteFiles(join(rootDir, 'src', 'lib', 'features')),
+		...collectSvelteFiles(join(rootDir, 'src', 'routes'))
+	];
 	const errors: string[] = [];
 	for (const fullPath of files) {
 		const relPath = toPosix(relative(rootDir, fullPath));

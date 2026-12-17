@@ -141,6 +141,7 @@ describe('ui-truncation structural guards', () => {
 			<span class="overflow-x-clip sm:whitespace-nowrap" data-field-value>{enumName}</span>
 			<div data-field-name="OP_MODE">
 				<span class="overflow-hidden whitespace-nowrap">{label}</span>
+				<span style="overflow: hidden; white-space: nowrap;">{enumName}</span>
 			</div>
 			<dl>
 				<dt>0x1</dt>
@@ -155,11 +156,12 @@ describe('ui-truncation structural guards', () => {
 			'legible-field-truncation',
 			'legible-field-truncation',
 			'legible-field-truncation',
+			'legible-field-truncation',
 			'legible-field-truncation'
 		]);
 	});
 
-	it('catches text-ellipsis, line-clamp-*, responsive variants, and dynamic class expressions', () => {
+	it('catches text-ellipsis, line-clamp-*, responsive variants, Svelte 5 object classes, and dynamic class expressions', () => {
 		const variantClamp = `
 			<script lang="ts">
 				let label = 'Status';
@@ -168,6 +170,7 @@ describe('ui-truncation structural guards', () => {
 			<div class="sm:line-clamp-2" data-legible>{label}</div>
 			<span class={compact ? 'text-ellipsis overflow-hidden' : ''}>{label}</span>
 			<span class:truncate={compact}>{label}</span>
+			<span class={{ truncate: compact }} data-legible>{label}</span>
 		`;
 		const violations = checkUiTruncationSource(
 			variantClamp,
@@ -176,7 +179,8 @@ describe('ui-truncation structural guards', () => {
 		expect(violations.map((v) => v.rule)).toEqual([
 			'legible-field-truncation',
 			'missing-truncation-title',
-			'missing-truncation-title'
+			'missing-truncation-title',
+			'legible-field-truncation'
 		]);
 	});
 

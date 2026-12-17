@@ -90,10 +90,16 @@ interface PendingWriteResolver {
 	readonly finish: (reported: number) => void;
 }
 
+interface FakeDeviceApiOptions {
+	readonly writable?: boolean;
+	readonly healthDelayMs?: number;
+}
+
 interface FakeDeviceApi {
 	readonly streamUrls: string[];
 	readonly snapshotUrls: string[];
 	readonly pendingWrites: PendingWriteResolver[];
+	readonly isHealthSettled: () => boolean;
 	readonly setSnapshotBytes: (bytes: Uint8Array) => void;
 	readonly setHoldWrites: (hold: boolean) => void;
 	readonly setNextWriteReported: (reported: number | null) => void;
@@ -290,7 +296,9 @@ function parseWriteBody(init?: RequestInit): { readonly address: number; readonl
 	};
 }
 
-function installFakeDeviceApi(): FakeDeviceApi {
+function installFakeDeviceApi(options?: FakeDeviceApiOptions): FakeDeviceApi {
+	const writable = options?.writable ?? true;
+	const healthDelayMs = options?.healthDelayMs ?? 0;
 	const encoder = new TextEncoder();
 	const streamUrls: string[] = [];
 	const snapshotUrls: string[] = [];
@@ -300,6 +308,7 @@ function installFakeDeviceApi(): FakeDeviceApi {
 	let seq = 0;
 	let holdWrites = false;
 	let nextWriteReported: number | null = null;
+	let healthSettled = false;
 
 	const makeWriteResponse = (address: number, requested: number, reported: number): Response => {
 		seq += 1;
@@ -319,12 +328,19 @@ function installFakeDeviceApi(): FakeDeviceApi {
 	const stubFetch = vi.fn((input: string | URL | Request, init?: RequestInit) => {
 		const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
 		if (url.includes('/api/health')) {
-			return Promise.resolve(
-				new Response(JSON.stringify({ ok: true, writable: true }), {
+			const makeHealthResponse = (): Response => {
+				healthSettled = true;
+				return new Response(JSON.stringify({ ok: true, writable }), {
 					status: 200,
 					headers: { 'Content-Type': 'application/json' }
-				})
-			);
+				});
+			};
+			if (healthDelayMs > 0) {
+				return new Promise<Response>((resolve) => {
+					setTimeout(() => resolve(makeHealthResponse()), healthDelayMs);
+				});
+			}
+			return Promise.resolve(makeHealthResponse());
 		}
 		if (url.includes('/api/write')) {
 			const { address, value } = parseWriteBody(init);
@@ -393,6 +409,7 @@ function installFakeDeviceApi(): FakeDeviceApi {
 		streamUrls,
 		snapshotUrls,
 		pendingWrites,
+		isHealthSettled: () => healthSettled,
 		setSnapshotBytes: (bytes: Uint8Array) => {
 			snapshotBytes = bytes.slice();
 		},
@@ -954,6 +971,117 @@ describe('zero layout shift contract', () => {
 		).toBeLessThanOrEqual(MAX_DRIFT_PX);
 
 		assertZeroCls(tracker, 'preloaded RDL ?addr=0x02 + 700ms first snapshot');
+		tracker.disconnect();
+		screen.unmount();
+	}, 20_000);
+
+	it('maintains CLS === 0 and <= 0.02px field row drift on read-only server when delayed /api/health returns writable:false after 600ms', async () => {
+		await page.viewport(1440, 900);
+		const preloadedRdl = `addrmap preload_ro_board {
+			enum mode_e {
+				MODE_OFF = 2'd0;
+				MODE_ACTIVE_STANDARD = 2'd1;
+				MODE_EXTENDED_LOOPBACK = 2'd2;
+			};
+			reg {
+				name = "Preloaded Mixed Control";
+				field { name = "Operating Mode"; encode = mode_e; } OP_MODE[1:0];
+				field { name = "Enable Gate"; } EN[2:2];
+				field { name = "Gain Trim"; } GAIN[6:3];
+				field { name = "Status Ready"; sw = r; } READY[7:7];
+			} MIXED_CTRL @ 0x02;
+		};`;
+		window.localStorage.setItem(
+			SETTINGS_STORAGE_KEY,
+			JSON.stringify({
+				transportMode: 'network',
+				intervalMs: 250,
+				host: '10.0.0.5',
+				port: '5253',
+				slot: '1',
+				watches: []
+			})
+		);
+		window.localStorage.setItem(
+			RDL_STORAGE_KEY,
+			JSON.stringify({
+				fileName: 'preload.rdl',
+				source: preloadedRdl
+			})
+		);
+		window.history.replaceState(null, '', `${window.location.pathname}?addr=0x02`);
+
+		// Delay /api/health (>500ms outside Chromium's hadRecentInput exclusion window)
+		const api = installFakeDeviceApi({ writable: false, healthDelayMs: 600 });
+		const tracker = createClsTracker();
+		const screen = render(Page);
+		await document.fonts.ready;
+		await waitTwoFrames();
+
+		const baseline = captureLandmarks(true, true);
+		const modeRowBefore = readRect(document.querySelector('[data-field-name="OP_MODE"]'));
+		const enRowBefore = readRect(document.querySelector('[data-field-name="EN"]'));
+		const gainRowBefore = readRect(document.querySelector('[data-field-name="GAIN"]'));
+		const readyRowBefore = readRect(document.querySelector('[data-field-name="READY"]'));
+		expect(modeRowBefore).not.toBeNull();
+		expect(enRowBefore).not.toBeNull();
+		expect(gainRowBefore).not.toBeNull();
+		expect(readyRowBefore).not.toBeNull();
+
+		// Wait until delayed /api/health settles with writable: false (outside recent-input window)
+		await expect.poll(() => api.isHealthSettled(), { timeout: 3000 }).toBe(true);
+		await waitTwoFrames();
+
+		assertLandmarksStable(baseline, captureLandmarks(true, true), 'read-only health settled');
+		expect(
+			maxRectDelta(modeRowBefore!, readRect(document.querySelector('[data-field-name="OP_MODE"]'))!)
+		).toBeLessThanOrEqual(MAX_DRIFT_PX);
+		expect(
+			maxRectDelta(enRowBefore!, readRect(document.querySelector('[data-field-name="EN"]'))!)
+		).toBeLessThanOrEqual(MAX_DRIFT_PX);
+		expect(
+			maxRectDelta(gainRowBefore!, readRect(document.querySelector('[data-field-name="GAIN"]'))!)
+		).toBeLessThanOrEqual(MAX_DRIFT_PX);
+		expect(
+			maxRectDelta(readyRowBefore!, readRect(document.querySelector('[data-field-name="READY"]'))!)
+		).toBeLessThanOrEqual(MAX_DRIFT_PX);
+
+		// Connect and deliver snapshot after >500ms outside hadRecentInput; editors stay hidden & rows stay invariant
+		await page.getByRole('button', { name: 'Connect' }).click();
+		await expect.poll(() => api.streamUrls.length).toBe(1);
+		if (tracker.supported) await sleep(600);
+		const snap = buildPatternBytes(0x40);
+		snap[0x02] = 0x8d;
+		api.emitSnapshot(snap);
+		await expect
+			.poll(() => document.querySelector('[data-register-address="2"]')?.textContent?.trim())
+			.toBe('8D');
+		await waitTwoFrames();
+
+		expect(document.querySelector('[data-testid="inspector-hex-input"]')).toBeNull();
+		expect(document.querySelector('[data-testid="field-enum-trigger-OP_MODE"]')).toBeNull();
+		expect(document.querySelector('[data-testid="field-toggle-EN"]')).toBeNull();
+		expect(document.querySelector('[data-testid="field-input-GAIN"]')).toBeNull();
+
+		assertLandmarksStable(
+			baseline,
+			captureLandmarks(true, true),
+			'read-only server delayed snapshot'
+		);
+		expect(
+			maxRectDelta(modeRowBefore!, readRect(document.querySelector('[data-field-name="OP_MODE"]'))!)
+		).toBeLessThanOrEqual(MAX_DRIFT_PX);
+		expect(
+			maxRectDelta(enRowBefore!, readRect(document.querySelector('[data-field-name="EN"]'))!)
+		).toBeLessThanOrEqual(MAX_DRIFT_PX);
+		expect(
+			maxRectDelta(gainRowBefore!, readRect(document.querySelector('[data-field-name="GAIN"]'))!)
+		).toBeLessThanOrEqual(MAX_DRIFT_PX);
+		expect(
+			maxRectDelta(readyRowBefore!, readRect(document.querySelector('[data-field-name="READY"]'))!)
+		).toBeLessThanOrEqual(MAX_DRIFT_PX);
+
+		assertZeroCls(tracker, 'read-only server preloaded RDL ?addr=0x02 + 600ms /api/health');
 		tracker.disconnect();
 		screen.unmount();
 	}, 20_000);

@@ -174,14 +174,6 @@ export function createMonitorModel(options: MonitorModelOptions = {}): MonitorMo
 		return !decodeSelected().readOnly;
 	}
 
-	const stopDraftWatcher = $effect.root(() => {
-		$effect(() => {
-			if (!canWriteSelected() && draft !== null) {
-				draft = null;
-			}
-		});
-	});
-
 	function applySelectedAddress(next: number): void {
 		selectedFlags[selectedAddress] = false;
 		selectedAddress = next;
@@ -336,7 +328,6 @@ export function createMonitorModel(options: MonitorModelOptions = {}): MonitorMo
 	function dispose(): void {
 		if (disposed) return;
 		disposed = true;
-		stopDraftWatcher();
 		writer.dispose();
 		session.dispose();
 	}
