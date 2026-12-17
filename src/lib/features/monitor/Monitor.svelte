@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onDestroy, onMount, tick } from 'svelte';
+	import RotateCcw from '@lucide/svelte/icons/rotate-ccw';
 	import { formatTimestampMs, formatTimestampSec } from '$lib/features/device-session';
 	import { RdlControl } from '$lib/features/register-map';
 	import { buttonVariants } from '$lib/components/ui/button';
@@ -21,10 +22,11 @@
 	let hasData = $derived(model.session.frame.hasData);
 	let baselineAt = $derived(model.session.frame.baselineAt);
 	let diffCount = $derived(model.session.frame.diffCount);
-	let baselineLabel = $derived(
-		hasData && baselineAt > 0 ? `Δ ${diffCount} · ${formatTimestampSec(baselineAt)}` : 'Baseline'
+	let baselineTitle = $derived(
+		hasData && baselineAt > 0
+			? `Reset baseline (B) · ${formatTimestampMs(baselineAt)}`
+			: 'Reset baseline (B)'
 	);
-	let baselineTitle = $derived(baselineAt > 0 ? formatTimestampMs(baselineAt) : 'Baseline');
 
 	onMount(() => model.initBrowser());
 	onDestroy(() => model.dispose());
@@ -148,16 +150,29 @@
 						data-landmark="baseline-reset"
 						data-testid="baseline-reset"
 						aria-label="Reset baseline"
+						aria-keyshortcuts="b"
 						title={baselineTitle}
 						disabled={!hasData}
 						class={cn(
 							buttonVariants({ variant: diffCount > 0 ? 'secondary' : 'outline', size: 'sm' }),
-							'h-8 regmon-baseline-chip shrink-0 justify-start overflow-hidden px-2 font-mono text-xs tabular-nums contain-strict',
+							'h-8 regmon-baseline-chip shrink-0 justify-center overflow-hidden px-2 font-mono text-xs tabular-nums contain-strict',
 							diffCount > 0 && 'border-warning/50 text-foreground'
 						)}
 						onclick={() => model.session.resetBaseline()}
 					>
-						<span class="w-full truncate text-left" title={baselineTitle}>{baselineLabel}</span>
+						{#if hasData && baselineAt > 0}
+							{#key String(diffCount).length}
+								<span class="inline-flex items-center gap-1.5">
+									<RotateCcw class="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+									<span>Δ {diffCount} · {formatTimestampSec(baselineAt)}</span>
+								</span>
+							{/key}
+						{:else}
+							<span class="inline-flex items-center gap-1.5">
+								<RotateCcw class="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+								<span>Baseline</span>
+							</span>
+						{/if}
 					</button>
 					<RdlControl registerMap={model.registerMap} />
 				</div>

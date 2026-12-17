@@ -2,7 +2,6 @@
 	import Check from '@lucide/svelte/icons/check';
 	import Copy from '@lucide/svelte/icons/copy';
 	import Info from '@lucide/svelte/icons/info';
-	import Lock from '@lucide/svelte/icons/lock';
 	import Star from '@lucide/svelte/icons/star';
 	import { formatHexByte } from '$lib/contracts/register-values';
 	import { formatSessionErrorLabel, formatTimestampMs } from '$lib/features/device-session';
@@ -25,6 +24,7 @@
 	} from '$lib/components/ui/popover';
 	import { cn } from '$lib/utils';
 	import { copyToClipboard, formatCopyLabel, type CopyState } from './clipboard';
+	import ExportPopover from './ExportPopover.svelte';
 	import {
 		formatEventCauseGlyph,
 		formatHistoryTransition,
@@ -664,7 +664,7 @@
 	>
 		{#if isDirty && effectiveDraft !== null}
 			<div class="flex min-w-0 items-center gap-2 font-mono text-xs tabular-nums">
-				<span data-testid="draft-diff" class="font-medium text-warning-foreground">
+				<span data-testid="draft-diff" class="font-medium text-warning-ink">
 					{currentByte !== null ? `0x${formatHexByte(currentByte)}` : '--'} → 0x{formatHexByte(
 						effectiveDraft
 					)}
@@ -734,9 +734,12 @@
 		data-testid="inspector-history"
 		class={cn('flex min-h-0 flex-col gap-1', hasRdl ? 'h-20 shrink-0' : 'flex-1')}
 	>
-		<div class="flex h-4 shrink-0 items-center justify-between text-xs text-muted-foreground">
+		<div class="flex h-5 shrink-0 items-center justify-between text-xs text-muted-foreground">
 			<span class="font-medium">History</span>
-			<span class="w-8 text-right font-mono tabular-nums">{history.length}</span>
+			<div class="flex shrink-0 items-center gap-1">
+				<span class="w-8 text-right font-mono tabular-nums">{history.length}</span>
+				<ExportPopover {model} defaultScope="register" compact testId="inspector-export-trigger" />
+			</div>
 		</div>
 		<div
 			class="min-h-0 flex-1 regmon-scroll overflow-y-auto rounded-sm border border-border bg-background font-mono text-xs"
@@ -872,13 +875,19 @@
 										{/if}
 									{:else}
 										{#if entry.readOnly}
-											<Lock class="size-3 shrink-0 text-muted-foreground" aria-label="Read-only" />
+											<span
+												class="shrink-0 rounded-xs border border-border px-1 font-mono text-xs leading-4 text-muted-foreground"
+												title="Read-only"
+												aria-label="Read-only"
+											>
+												RO
+											</span>
 										{/if}
 										<span
 											class={cn(
 												'h-4 min-w-0 flex-1 text-left leading-4',
 												entry.changed && entry.baselineHexValue !== null && entry.hexValue !== null
-													? 'text-warning-foreground'
+													? 'text-warning-ink'
 													: 'text-muted-foreground'
 											)}
 										>
@@ -912,7 +921,7 @@
 													>
 														{#if entry.changed && entry.baselineDisplayValue !== null && entry.displayValue !== null}
 															<span
-																class="block break-all text-warning-foreground"
+																class="block break-all text-warning-ink"
 																data-legible
 																data-field-value
 															>
@@ -976,7 +985,7 @@
 												>
 													{#if entry.changed && entry.baselineDisplayValue !== null && entry.displayValue !== null}
 														<span
-															class="block break-all text-warning-foreground"
+															class="block break-all text-warning-ink"
 															data-legible
 															data-field-value
 														>

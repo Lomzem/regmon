@@ -36,7 +36,7 @@ export function formatSessionStatusLabel(status: SessionStatus): string {
 		case 'connecting':
 			return 'Connecting';
 		case 'connected':
-			return '';
+			return 'Connected';
 		case 'error':
 			return formatSessionErrorLabel(status.error);
 	}

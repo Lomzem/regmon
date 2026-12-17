@@ -13,6 +13,7 @@
 	import { ButtonGroup } from '$lib/components/ui/button-group';
 	import { cn } from '$lib/utils';
 	import { copyToClipboard, formatCopyLabel, type CopyState } from './clipboard';
+	import ExportPopover from './ExportPopover.svelte';
 	import { formatEventCauseGlyph, formatHistoryTransition } from './inspector-edit';
 	import type { MonitorModel } from './model.svelte';
 
@@ -172,6 +173,7 @@
 		</div>
 
 		<div class="flex shrink-0 items-center gap-1.5">
+			<ExportPopover {model} defaultScope="all" testId="log-export-trigger" />
 			<button
 				type="button"
 				class={cn(

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { tick } from 'svelte';
 	import Search from '@lucide/svelte/icons/search';
 	import Star from '@lucide/svelte/icons/star';
 	import X from '@lucide/svelte/icons/x';
@@ -16,12 +17,20 @@
 	} = $props();
 
 	let inputEl = $state<HTMLInputElement | null>(null);
+	let listboxEl = $state<HTMLDivElement | null>(null);
 	let query = $state('');
 	let open = $state(false);
 	let activeIndex = $state(0);
 
 	let hasRdl = $derived(model.registerMap.fileName !== null);
-	let hits = $derived(model.registerMap.catalog.search(query, 12));
+	let hits = $derived(open ? model.registerMap.catalog.search(query) : []);
+
+	function scrollActiveOptionIntoView(index: number): void {
+		void tick().then(() => {
+			const option = listboxEl?.querySelector<HTMLElement>(`[data-hit-index="${index}"]`);
+			option?.scrollIntoView({ block: 'nearest' });
+		});
+	}
 
 	export function focus(): void {
 		inputEl?.focus();
@@ -58,13 +67,19 @@
 		if (event.key === 'ArrowDown') {
 			event.preventDefault();
 			open = true;
-			if (hits.length > 0) activeIndex = (activeIndex + 1) % hits.length;
+			if (hits.length > 0) {
+				activeIndex = (activeIndex + 1) % hits.length;
+				scrollActiveOptionIntoView(activeIndex);
+			}
 			return;
 		}
 		if (event.key === 'ArrowUp') {
 			event.preventDefault();
 			open = true;
-			if (hits.length > 0) activeIndex = (activeIndex - 1 + hits.length) % hits.length;
+			if (hits.length > 0) {
+				activeIndex = (activeIndex - 1 + hits.length) % hits.length;
+				scrollActiveOptionIntoView(activeIndex);
+			}
 			return;
 		}
 		if (event.key === 'Enter' && hits.length > 0) {
@@ -123,10 +138,11 @@
 
 	{#if open}
 		<div
+			bind:this={listboxEl}
 			id="find-results"
 			role="listbox"
 			aria-label="Search results"
-			class="absolute top-full left-0 z-30 mt-1 max-h-72 regmon-find-popover overflow-y-auto rounded-md border border-border bg-popover p-1 shadow-md"
+			class="absolute top-full left-0 z-30 mt-1 max-h-72 regmon-find-popover regmon-scroll overflow-y-auto rounded-md border border-border bg-popover p-1 shadow-md"
 		>
 			{#if hits.length === 0}
 				<div class="px-2.5 py-2 text-xs text-muted-foreground">No match</div>
@@ -137,6 +153,7 @@
 					{@const chip = hasRdl ? (hit.matchedEnum ?? hit.matchedField) : null}
 					<div
 						role="option"
+						data-hit-index={index}
 						tabindex={-1}
 						aria-selected={index === activeIndex}
 						class={cn(

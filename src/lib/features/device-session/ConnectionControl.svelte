@@ -56,13 +56,20 @@
 		if (kind === 'error') return 'bg-destructive';
 		return 'bg-muted-foreground/50';
 	});
-	let settingsModified = $derived.by(() => {
+	let settingsTitle = $derived.by(() => {
+		const parts = ['Settings'];
 		const parsedPort = parseDevicePort(session.port);
 		const customPort =
-			session.port.trim().length > 0 && parsedPort !== null && parsedPort !== DEFAULT_OGP_PORT;
-		return (
-			customPort || session.intervalMs !== DEFAULT_POLL_INTERVAL_MS || session.mode === 'serial'
-		);
+			session.mode === 'network' &&
+			session.port.trim().length > 0 &&
+			parsedPort !== null &&
+			parsedPort !== DEFAULT_OGP_PORT;
+		if (session.mode === 'serial') parts.push('Serial');
+		if (customPort) parts.push(`:${parsedPort}`);
+		if (session.intervalMs !== DEFAULT_POLL_INTERVAL_MS) {
+			parts.push(formatIntervalLabel(session.intervalMs));
+		}
+		return parts.join(' · ');
 	});
 
 	function formatIntervalLabel(ms: PollIntervalMs): string {
@@ -227,17 +234,10 @@
 			data-landmark="settings-toggle"
 			data-testid="settings-toggle"
 			aria-label="Settings"
-			title="Settings"
-			class={cn(buttonVariants({ variant: 'outline', size: 'icon-sm' }), 'relative shrink-0')}
+			title={settingsTitle}
+			class={cn(buttonVariants({ variant: 'outline', size: 'icon-sm' }), 'shrink-0')}
 		>
 			<Settings class="size-3.5" />
-			{#if settingsModified}
-				<span
-					data-testid="settings-dot"
-					class="absolute top-1 right-1 size-1.5 rounded-full bg-primary"
-					aria-hidden="true"
-				></span>
-			{/if}
 		</DialogTrigger>
 
 		<DialogContent data-testid="settings-dialog" class="flex flex-col gap-3">
@@ -348,7 +348,7 @@
 	</Dialog>
 
 	<div
-		class="flex h-8 w-28 shrink-0 items-center gap-2 overflow-hidden px-1"
+		class="flex h-8 w-28 shrink-0 items-center gap-2 overflow-hidden px-1 contain-strict"
 		data-landmark="session-status"
 		data-testid="session-status"
 	>

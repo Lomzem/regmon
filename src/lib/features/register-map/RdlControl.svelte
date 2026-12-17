@@ -4,6 +4,7 @@
 	import Upload from '@lucide/svelte/icons/upload';
 	import X from '@lucide/svelte/icons/x';
 	import { Button } from '$lib/components/ui/button';
+	import { cn } from '$lib/utils';
 	import type { RegisterMapModel } from './model.svelte';
 
 	type Props = {
@@ -47,7 +48,10 @@
 	<Button
 		variant="outline"
 		size="sm"
-		class="h-8 min-w-0 flex-1 justify-start contain-strict"
+		class={cn(
+			'h-8 min-w-0 flex-1 contain-strict',
+			isPending || isLoaded ? 'justify-start' : 'justify-center'
+		)}
 		disabled={isPending}
 		title={registerMap.fileName ?? registerMap.pendingFileName ?? undefined}
 		aria-label={registerMap.fileName ? `Replace RDL ${registerMap.fileName}` : 'Load RDL'}
@@ -69,7 +73,7 @@
 			</span>
 		{:else}
 			<Upload class="shrink-0" />
-			<span class="truncate text-left">Load RDL</span>
+			<span>Load RDL</span>
 		{/if}
 	</Button>
 	<Button

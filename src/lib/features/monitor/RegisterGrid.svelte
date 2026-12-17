@@ -475,7 +475,7 @@
 							</span>
 							<span
 								class="shrink-0 font-mono break-all tabular-nums {entry.changed
-									? 'font-medium text-warning-foreground'
+									? 'font-medium text-warning-ink'
 									: 'text-foreground'}"
 							>
 								{#if entry.changed && entry.baselineDisplayValue !== null && entry.displayValue !== null}

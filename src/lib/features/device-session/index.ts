@@ -1,4 +1,5 @@
 export { default as ConnectionControl } from './ConnectionControl.svelte';
+export { EVENT_MAX_GLOBAL, EVENT_MAX_PER_ADDRESS } from './events.svelte';
 export { type FrameTransition } from './frame.svelte';
 export { DeviceSession, createDeviceSession, formatTargetSearch } from './session.svelte';
 export {
@@ -11,7 +12,13 @@ export {
 	type ServerClientErrorCode
 } from './server-client';
 export { formatSessionErrorLabel, formatSessionStatusLabel } from './status-labels';
-export { formatIsoTimestamp, formatTimestampMs, formatTimestampSec } from './time';
+export {
+	formatFilenameTimestamp,
+	formatIsoTimestamp,
+	formatLocalIsoTimestamp,
+	formatTimestampMs,
+	formatTimestampSec
+} from './time';
 export {
 	DEFAULT_POLL_INTERVAL_MS,
 	POLL_INTERVALS,

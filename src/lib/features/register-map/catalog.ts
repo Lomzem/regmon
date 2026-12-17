@@ -39,7 +39,7 @@ type ResolvedMatch = {
 	readonly matchedEnum: string | null;
 };
 
-const DEFAULT_SEARCH_LIMIT = 20;
+const DEFAULT_SEARCH_LIMIT = REGISTER_COUNT;
 const PREFIXED_HEX_RE = /^0[xX]([0-9a-fA-F]{1,2})$/;
 const STRICT_HEX_PAIR_RE = /^(?=.*[a-fA-F])[0-9a-fA-F]{2}$/;
 const DECIMAL_RE = /^[0-9]{1,3}$/;

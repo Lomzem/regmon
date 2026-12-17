@@ -20,6 +20,16 @@ import {
 	type RegisterMapModel
 } from '$lib/features/register-map';
 import {
+	buildHistoryExport,
+	formatExportFilename,
+	resolveScopeAddressSet,
+	serializeHistoryCsv,
+	serializeHistoryJson,
+	type HistoryExportFormat,
+	type HistoryExportScope,
+	type HistoryExportTarget
+} from './history-export';
+import {
 	createPreferencesWriter,
 	loadMonitorPreferences,
 	type MonitorSettings
@@ -27,6 +37,12 @@ import {
 
 export type MonitorTab = 'registers' | 'watch' | 'log';
 export type LogViewMode = 'events' | 'raw';
+
+export interface HistoryExportArtifact {
+	readonly name: string;
+	readonly mime: string;
+	readonly text: string;
+}
 
 export interface MonitorModelOptions {
 	readonly storage?: Storage | null;
@@ -57,6 +73,7 @@ export interface MonitorModel {
 	commitDraft(): Promise<WriteOutcome | null>;
 	discardDraft(): void;
 	stageHistoryValue(from: number): void;
+	exportHistory(scope: HistoryExportScope, format: HistoryExportFormat): HistoryExportArtifact;
 	initBrowser(): void;
 	dispose(): void;
 }
@@ -325,6 +342,53 @@ export function createMonitorModel(options: MonitorModelOptions = {}): MonitorMo
 		setDraft(from);
 	}
 
+	function resolveExportTarget(): HistoryExportTarget {
+		if (session.mode === 'serial') {
+			if (!session.connected && !session.frame.hasData) return null;
+			const label = session.ports[session.selectedPortIndex]?.label ?? null;
+			return { mode: 'serial', label };
+		}
+		const target = session.connectedTarget ?? session.loadedTarget;
+		if (target === null) return null;
+		return { mode: 'network', host: target.host, port: target.port, slot: target.slot };
+	}
+
+	function exportHistory(
+		scope: HistoryExportScope,
+		format: HistoryExportFormat
+	): HistoryExportArtifact {
+		const exportedAtMs = Date.now();
+		const target = resolveExportTarget();
+		const addresses = resolveScopeAddressSet(scope, selectedAddress, watchedList);
+		const events = session.events.collectEvents(addresses);
+		const doc = buildHistoryExport({
+			scope,
+			selectedAddress,
+			watches: watchedList,
+			events,
+			catalog: registerMap.catalog,
+			rdlFileName: registerMap.fileName,
+			target,
+			pollIntervalMs: session.intervalMs,
+			hasData: session.frame.hasData,
+			capturedAt: session.frame.capturedAt,
+			baselineAt: session.frame.baselineAt,
+			readByte: (address) => session.frame.read(address),
+			readBaseline: (address) => session.frame.readBaseline(address),
+			exportedAtMs
+		});
+		const name = formatExportFilename({
+			target,
+			scope,
+			selectedAddress,
+			format,
+			exportedAtMs
+		});
+		const mime = format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8';
+		const text = format === 'csv' ? serializeHistoryCsv(doc) : serializeHistoryJson(doc);
+		return { name, mime, text };
+	}
+
 	function dispose(): void {
 		if (disposed) return;
 		disposed = true;
@@ -367,6 +431,7 @@ export function createMonitorModel(options: MonitorModelOptions = {}): MonitorMo
 		commitDraft,
 		discardDraft,
 		stageHistoryValue,
+		exportHistory,
 		initBrowser,
 		dispose
 	};

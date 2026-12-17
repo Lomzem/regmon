@@ -30,6 +30,7 @@ Multiple coworkers viewing the same `(host, port, slot)` share a single persiste
 - **Baseline (`b`)**: auto-captures on first snapshot and highlights diffs in the Grid, Watch, and Inspector fields until reset.
 - **Register Writes (`POST /api/write`)**: in Network mode on writable registers, stage bit toggles, Hex/Dec/Bin edits, or RDL enum selections in the Inspector and commit via OGP `fpgarw` (same-origin CSRF enforced). Read-only RDL fields (`sw=r`) stay locked.
 - **Logs**: switch between timestamped `Events` (default, zero extra network traffic) and `Raw` dumps (`HH:MM:SS.mmm`).
+- **History Export**: download per-register, Watch, or all-register event history and current snapshots as CSV or JSON from the Inspector or Log toolbar.
 
 > **Trusted LAN Deployment**: Regmon exposes an unauthenticated `/api` proxy (including `POST /api/write`) for lab LANs and sends OGP admission `force=1` by default so it can recover stale frame connections. Keep it on a trusted private network (never expose directly to the public internet), set `REGMON_READ_ONLY=1` (or `--read-only`) to disable register writes, and set `REGMON_NO_FORCE=1` (or `--no-force`) if another controller must not be evicted when a frame's connection slots are full.
 

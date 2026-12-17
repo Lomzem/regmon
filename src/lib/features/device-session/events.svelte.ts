@@ -122,6 +122,48 @@ export class EventStore {
 		return result;
 	}
 
+	collectEvents(addresses?: ReadonlySet<number>): readonly RegisterEventEntry[] {
+		if (this.revision < 0) return [];
+		const seen = new Set<number>();
+		const collected: RegisterEventEntry[] = [];
+
+		for (let index = 0; index < this.globalLength; index += 1) {
+			const entry = this.readGlobal(index);
+			if (!entry) continue;
+			if (addresses && !addresses.has(entry.address)) continue;
+			if (seen.has(entry.seq)) continue;
+			seen.add(entry.seq);
+			collected.push(entry);
+		}
+
+		if (addresses) {
+			for (const address of addresses) {
+				this.collectAddressRing(address, seen, collected);
+			}
+		} else {
+			for (let address = 0; address < REGISTER_COUNT; address += 1) {
+				this.collectAddressRing(address, seen, collected);
+			}
+		}
+
+		collected.sort((left, right) => left.seq - right.seq);
+		return collected;
+	}
+
+	private collectAddressRing(address: number, seen: Set<number>, out: RegisterEventEntry[]): void {
+		if (!isValidRegisterAddress(address)) return;
+		const count = this.addrCount[address];
+		if (count === 0) return;
+		const base = address * EVENT_MAX_PER_ADDRESS;
+		const head = this.addrHead[address];
+		for (let offset = 0; offset < count; offset += 1) {
+			const entry = this.addrRing[base + ((head + offset) % EVENT_MAX_PER_ADDRESS)];
+			if (!entry || seen.has(entry.seq)) continue;
+			seen.add(entry.seq);
+			out.push(entry);
+		}
+	}
+
 	formatAllText(resolveName?: (address: number) => string | null): string {
 		if (this.globalLength === 0) return '';
 		const lines: string[] = [];
