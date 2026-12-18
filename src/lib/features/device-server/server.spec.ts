@@ -405,25 +405,25 @@ describe.concurrent('device-server HTTP API and OGP acquisition', () => {
 			runHealthcheckCli(server.port)
 		]);
 
-		// Write bound = one connection window + (8 queued + 1) x (read-batch boundary + OGP write),
-		// each window one OGP timeout: 19 timeouts. Default timeout 2000 ms; `--timeout 750` below.
+		// Write bound = (8 queued + 1) x (connect/handshake + read boundary + OGP write), each one OGP
+		// timeout: 27 timeouts. Default timeout 2000 ms; `--timeout 750` below.
 		expect(res.status).toBe(200);
 		expect(Effect.runSync(decodeDeviceHealth(await res.text()))).toEqual({
 			ok: true,
 			writable: true,
-			writeDeadlineMs: 38_000
+			writeDeadlineMs: 54_000
 		});
 		expect(roRes.status).toBe(200);
 		expect(Effect.runSync(decodeDeviceHealth(await roRes.text()))).toEqual({
 			ok: true,
 			writable: false,
-			writeDeadlineMs: 14_250
+			writeDeadlineMs: 20_250
 		});
 		expect(envRoRes.status).toBe(200);
 		expect(Effect.runSync(decodeDeviceHealth(await envRoRes.text()))).toEqual({
 			ok: true,
 			writable: false,
-			writeDeadlineMs: 38_000
+			writeDeadlineMs: 54_000
 		});
 		expect(okExit).toBe(0);
 

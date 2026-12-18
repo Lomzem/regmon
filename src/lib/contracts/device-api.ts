@@ -25,13 +25,21 @@ export const WRITE_TRANSPORT_MARGIN_MS = 1000;
 
 /**
  * The longest a register write can take on a server whose OGP timeout is `timeoutMs`, from the
- * moment it accepts the request to its reply: one connection and handshake window, then, for
- * every write that can be ahead in the target's queue plus this one, a register-read batch
- * reaching its boundary and the OGP write itself. The server advertises this bound in
- * `/api/health`; a client derives it from the default timeout for a server that does not.
+ * moment it accepts the request to its reply. Each of the up to `MAX_PENDING_WRITES_PER_TARGET`
+ * writes in the target's queue, plus one for slack, is charged one window each for:
+ * - connect and handshake: a write's own timer covers them, and a write timeout closes the
+ *   connection, so every later queued write can pay a new one;
+ * - the register-read boundary: only the first write of a queue run waits for a read in flight,
+ *   at most two windows (a dump's wait for its ACK and for its rows), which these charges cover;
+ * - the OGP write itself: its timer restarts when the command is sent.
+ * The server advertises this bound in `/api/health`; a client derives it from the default
+ * timeout for a server that does not.
  */
 export function deviceWriteBoundMs(timeoutMs: number): number {
-	return timeoutMs + (MAX_PENDING_WRITES_PER_TARGET + 1) * (timeoutMs + timeoutMs);
+	const connectWindowMs = timeoutMs;
+	const readBoundaryMs = timeoutMs;
+	const writeMs = timeoutMs;
+	return (MAX_PENDING_WRITES_PER_TARGET + 1) * (connectWindowMs + readBoundaryMs + writeMs);
 }
 
 export const DEVICE_WRITE_BOUND_MIN_MS = deviceWriteBoundMs(DEVICE_TIMEOUT_MIN_MS);

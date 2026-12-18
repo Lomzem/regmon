@@ -1255,7 +1255,7 @@ describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and re
 					healthServed = true;
 				});
 				res.writeHead(200, { 'Content-Type': 'application/json' });
-				res.end(JSON.stringify({ ok: true, writable: true, writeDeadlineMs: 1_900 }));
+				res.end(JSON.stringify({ ok: true, writable: true, writeDeadlineMs: 2_700 }));
 			},
 			onStream: (conn, res) => {
 				res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
@@ -1296,8 +1296,8 @@ describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and re
 		await waitFor(() => healthServed && session.lifecycle.kind === 'live');
 		await session.disconnect();
 
-		// The advertised bound (1900 ms) plus the 1000 ms transport margin.
-		const deadlineMs = 2_900;
+		// The advertised bound (2700 ms) plus the 1000 ms transport margin.
+		const deadlineMs = 3_700;
 		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 		const write = session.writeRegister(0x04, 0xaa, 0xff);
 		await waitForIo(() => server.writeRequests.length === 1);
