@@ -1863,6 +1863,40 @@ describe('DeviceSession serial 1-click connect', () => {
 		expect(session.frame.read(0xff)).toBe(0x5b);
 	});
 
+	it('ignores a port list that settles after a newer one so it cannot end the live session', async () => {
+		const portA = makeFakeSerialPort(0x11);
+		const portB = makeFakeSerialPort(0x22);
+		let releaseFirstList: (ports: SerialPort[]) => void = () => undefined;
+		let listCalls = 0;
+		const serial = {
+			getPorts: () => {
+				listCalls += 1;
+				if (listCalls > 1) return Promise.resolve([portA, portB]);
+				return new Promise<SerialPort[]>((resolve) => {
+					releaseFirstList = resolve;
+				});
+			},
+			requestPort: async () => Promise.reject(new DOMException('cancelled', 'AbortError')),
+			addEventListener: () => undefined,
+			removeEventListener: () => undefined
+		} as unknown as Serial;
+
+		const session = createDeviceSession({ initialMode: 'serial', serial });
+		session.initBrowser();
+		activeSessions.push(session);
+		await session.refreshPorts();
+		session.selectPort(1);
+		session.connect();
+		await waitFor(() => session.lifecycle.kind === 'live');
+		expect(session.frame.read(0)).toBe(0x22);
+
+		releaseFirstList([portA]);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(session.lifecycle.kind).toBe('live');
+		expect(session.ports.map((entry) => entry.port)).toEqual([portA, portB]);
+		expect(session.selectedPortIndex).toBe(1);
+	});
+
 	it('clears selectedPortIndex instead of silently switching to another identical VID:PID port on disconnect', async () => {
 		let portAOpens = 0;
 		const portA = makeFakeSerialPort(0x11);

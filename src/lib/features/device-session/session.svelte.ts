@@ -257,6 +257,9 @@ export class DeviceSession {
 	private activeSerial: SerialConnection | null = null;
 	private activeSerialPort: SerialPort | null = null;
 	private suppressAutoPortSelect = false;
+	private portListSeq = 0;
+	private pendingPortSelect: { readonly port: SerialPort; readonly generation: number } | null =
+		null;
 	private connectionFiber: Fiber.RuntimeFiber<void, never> | undefined;
 	private pollFiber: Fiber.RuntimeFiber<void, never> | undefined;
 	private pollTimer: ReturnType<typeof setTimeout> | undefined;
@@ -344,6 +347,8 @@ export class DeviceSession {
 		this.loadedTarget = null;
 		this.onSessionReset?.();
 		this.emitConfigCommit();
+		// A list in flight across the generation change is dropped, so fetch a current one.
+		if (resolved === 'serial') void this.refreshPorts();
 	}
 
 	setHost(value: string): void {
@@ -419,10 +424,14 @@ export class DeviceSession {
 		this.suppressAutoPortSelect = false;
 	}
 
+	/** Applies the result only if no newer list was requested and the generation is unchanged. */
 	async refreshPorts(): Promise<void> {
 		if (!this.serial || this.disposed) return;
+		const generation = this.generation;
+		const request = ++this.portListSeq;
 		const exit = await Effect.runPromiseExit(listAuthorizedPorts(this.serial));
 		if (this.disposed || Exit.isFailure(exit)) return;
+		if (generation !== this.generation || request !== this.portListSeq) return;
 		this.applyPortList(exit.value);
 	}
 
@@ -438,13 +447,8 @@ export class DeviceSession {
 			return;
 		}
 		this.suppressAutoPortSelect = false;
+		this.pendingPortSelect = { port: exit.value, generation };
 		await this.refreshPorts();
-		if (!this.isCurrentIdle(generation)) return;
-		const index = this.ports.findIndex((entry) => entry.port === exit.value);
-		if (index >= 0) {
-			this.selectedPortIndex = index;
-			this.activeSerialPort = null;
-		}
 	}
 
 	/** Starts an attempt from idle with the current form. Connect and Retry both land here. */
@@ -1061,10 +1065,26 @@ export class DeviceSession {
 		} else {
 			this.selectedPortIndex = !this.suppressAutoPortSelect && found.length > 0 ? 0 : -1;
 		}
+		this.applyPendingPortSelect(found);
 
 		if (this.activeSerial && !found.includes(this.activeSerial.port)) {
 			void this.endAttempt({ code: 'port-lost' });
 		}
+	}
+
+	/** Selects a port the user just granted once a current list contains it. */
+	private applyPendingPortSelect(found: readonly SerialPort[]): void {
+		const pending = this.pendingPortSelect;
+		if (pending === null) return;
+		if (pending.generation !== this.generation) {
+			this.pendingPortSelect = null;
+			return;
+		}
+		const index = found.indexOf(pending.port);
+		if (index === -1) return;
+		this.pendingPortSelect = null;
+		this.selectedPortIndex = index;
+		this.activeSerialPort = null;
 	}
 
 	private connectSerial(): void {
@@ -1093,9 +1113,8 @@ export class DeviceSession {
 				const port = existingPort ?? (yield* choosePort(serial));
 				if (!existingPort) {
 					this.suppressAutoPortSelect = false;
+					this.pendingPortSelect = { port, generation };
 					yield* Effect.promise(() => this.refreshPorts());
-					const index = this.ports.findIndex((entry) => entry.port === port);
-					if (index >= 0) this.selectedPortIndex = index;
 				}
 				return yield* openSerialPort(port);
 			}
