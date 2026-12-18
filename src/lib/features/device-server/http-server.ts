@@ -9,6 +9,7 @@ import {
 	HEADER_SNAPSHOT_CAPTURED_AT,
 	HEADER_SNAPSHOT_SEQ,
 	decodeDeviceWriteRequest,
+	deviceWriteBoundMs,
 	encodeSseEvent,
 	parsePollIntervalMs,
 	validateDeviceTarget,
@@ -414,7 +415,11 @@ async function readBoundedBodyText(request: Request, maxBytes: number): Promise<
 	return Either.isRight(decoded) ? decoded.right : null;
 }
 
-function handleHealthRequest(request: Request, readOnly: boolean, timeoutMs: number): Response {
+function handleHealthRequest(
+	request: Request,
+	readOnly: boolean,
+	writeDeadlineMs: number
+): Response {
 	if (request.method === 'HEAD') {
 		return new Response(null, {
 			status: 200,
@@ -430,7 +435,7 @@ function handleHealthRequest(request: Request, readOnly: boolean, timeoutMs: num
 			headers: { Allow: 'GET, HEAD' }
 		});
 	}
-	return jsonResponse({ ok: true, writable: !readOnly, timeoutMs }, 200);
+	return jsonResponse({ ok: true, writable: !readOnly, writeDeadlineMs }, 200);
 }
 
 async function handleWriteRequest(
@@ -643,12 +648,12 @@ function handleApiRequest(
 	url: URL,
 	hub: TargetHub,
 	readOnly: boolean,
-	timeoutMs: number,
+	writeDeadlineMs: number,
 	heartbeatMs: number,
 	activeStreams: Set<() => void>
 ): Response | Promise<Response> {
 	if (url.pathname === '/api/health') {
-		return handleHealthRequest(request, readOnly, timeoutMs);
+		return handleHealthRequest(request, readOnly, writeDeadlineMs);
 	}
 	if (url.pathname === '/api/snapshot') {
 		return handleSnapshotRequest(request, url, hub);
@@ -671,6 +676,7 @@ export function startDeviceServer(config: DeviceServerConfig): DeviceServerHandl
 		regReadConcurrency: config.regReadConcurrency,
 		debug: config.debug
 	});
+	const writeDeadlineMs = deviceWriteBoundMs(config.timeoutMs);
 	const activeStreams = new Set<() => void>();
 	const staticHandler =
 		config.staticDir !== null ? createStaticAssetHandler(config.staticDir) : null;
@@ -691,7 +697,7 @@ export function startDeviceServer(config: DeviceServerConfig): DeviceServerHandl
 					url,
 					hub,
 					readOnly,
-					config.timeoutMs,
+					writeDeadlineMs,
 					config.sseHeartbeatMs,
 					activeStreams
 				);

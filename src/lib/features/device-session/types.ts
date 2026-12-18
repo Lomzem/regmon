@@ -37,9 +37,10 @@ export interface SessionError {
  * Register writes are not owned by the lifecycle. No transition aborts one. A write always settles
  * (its owning request releases the address), but its local effects (frame byte, event, displayed
  * outcome) apply only while the loaded target is non-null, network, and equal to the write's target.
- * Each write has its own deadline (`deviceWriteDeadlineMs` of the server's `/api/health` timeout).
- * When it expires the request is aborted, the address is released, and the outcome is `timeout`;
- * the device may still have been written, and nothing is replayed.
+ * Each write has its own deadline: the server's end-to-end write bound (`writeDeadlineMs` in
+ * `/api/health`, else `deviceWriteBoundMs` of the default timeout) plus transport slack. When it
+ * expires the request is aborted, the address is released, and the outcome is `timeout`; the
+ * device may still have been written, and nothing is replayed.
  */
 export type ConnectionLifecycle =
 	| { readonly kind: 'idle'; readonly lastError: SessionError | null }

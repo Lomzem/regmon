@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { Either } from 'effect';
 import {
+	MAX_PENDING_WRITES_PER_TARGET,
 	POLL_INTERVAL_MAX_MS,
 	POLL_INTERVAL_MIN_MS,
 	canonicalTargetKey,
@@ -16,7 +17,6 @@ import { OgpTargetClient, type OgpError, type OgpSnapshotResult, type OgpWriteRe
 
 const BASE_ERROR_BACKOFF_MS = 1000;
 const MAX_ERROR_BACKOFF_MS = 4000;
-const MAX_PENDING_WRITES = 8;
 const INCOMPLETE_DETAIL_RE = /^(?:1[0-6]|[0-9])\/16$/;
 const SAFE_DETAIL_RE = /^[a-z0-9][a-z0-9._:/-]{0,31}$/;
 
@@ -195,7 +195,7 @@ export class TargetHub {
 		}
 
 		const entry = this.getOrCreateEntry(target);
-		if (entry.pendingWriteCount >= MAX_PENDING_WRITES) {
+		if (entry.pendingWriteCount >= MAX_PENDING_WRITES_PER_TARGET) {
 			return Promise.resolve(Either.left({ code: 'busy' }));
 		}
 

@@ -250,7 +250,7 @@ export class DeviceSession {
 	private readonly onConfigCommit?: (config: DeviceSessionConfig) => void;
 	private readonly onSessionReset?: () => void;
 	private healthAbort: AbortController | null = null;
-	private serverTimeoutMs: number | undefined;
+	private serverWriteBoundMs: number | undefined;
 	private networkAbort: AbortController | null = null;
 	private refreshAbort: AbortController | null = null;
 	private readonly writeAborts = new Map<number, AbortController>();
@@ -515,7 +515,7 @@ export class DeviceSession {
 		const deadline = setTimeout(() => {
 			timedOut = true;
 			controller.abort();
-		}, deviceWriteDeadlineMs(this.serverTimeoutMs));
+		}, deviceWriteDeadlineMs(this.serverWriteBoundMs));
 		const settled = await writeNetworkRegister(
 			target,
 			address,
@@ -786,7 +786,7 @@ export class DeviceSession {
 				if (this.healthAbort === controller) this.healthAbort = null;
 				if (this.disposed || controller.signal.aborted) return;
 				this.serverWritable = health.writable;
-				this.serverTimeoutMs = health.timeoutMs;
+				this.serverWriteBoundMs = health.writeDeadlineMs;
 			},
 			() => {
 				if (this.healthAbort === controller) this.healthAbort = null;

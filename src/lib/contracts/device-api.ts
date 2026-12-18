@@ -17,16 +17,31 @@ export const DEFAULT_DEVICE_TIMEOUT_MS = 2000;
 export const DEVICE_TIMEOUT_MIN_MS = 100;
 export const DEVICE_TIMEOUT_MAX_MS = 30_000;
 
-/** Slack on top of the server's own write bound for HTTP and scheduling delays. */
-export const WRITE_DEADLINE_MARGIN_MS = 1000;
+/** Writes the server admits per target, the active write included; more get `busy`. */
+export const MAX_PENDING_WRITES_PER_TARGET = 8;
+
+/** Slack on top of the server's advertised write bound for HTTP and scheduling delays. */
+export const WRITE_TRANSPORT_MARGIN_MS = 1000;
 
 /**
- * The browser's deadline for one register write. The server bounds a write by its OGP timeout,
- * but a queued write may first wait up to one more timeout window for an in-flight register read
- * batch to reach a boundary. Past this deadline the request has stalled outside the server's bound.
+ * The longest a register write can take on a server whose OGP timeout is `timeoutMs`, from the
+ * moment it accepts the request to its reply: one connection and handshake window, then, for
+ * every write that can be ahead in the target's queue plus this one, a register-read batch
+ * reaching its boundary and the OGP write itself. The server advertises this bound in
+ * `/api/health`; a client derives it from the default timeout for a server that does not.
  */
-export function deviceWriteDeadlineMs(serverTimeoutMs: number = DEFAULT_DEVICE_TIMEOUT_MS): number {
-	return 2 * serverTimeoutMs + WRITE_DEADLINE_MARGIN_MS;
+export function deviceWriteBoundMs(timeoutMs: number): number {
+	return timeoutMs + (MAX_PENDING_WRITES_PER_TARGET + 1) * (timeoutMs + timeoutMs);
+}
+
+export const DEVICE_WRITE_BOUND_MIN_MS = deviceWriteBoundMs(DEVICE_TIMEOUT_MIN_MS);
+export const DEVICE_WRITE_BOUND_MAX_MS = deviceWriteBoundMs(DEVICE_TIMEOUT_MAX_MS);
+
+/** The browser's deadline for one register write: the server's write bound plus transport slack. */
+export function deviceWriteDeadlineMs(
+	serverWriteBoundMs: number = deviceWriteBoundMs(DEFAULT_DEVICE_TIMEOUT_MS)
+): number {
+	return serverWriteBoundMs + WRITE_TRANSPORT_MARGIN_MS;
 }
 
 export const HEADER_SNAPSHOT_SEQ = 'x-regmon-seq';
@@ -254,15 +269,15 @@ export const DeviceWriteNotificationSchema = Schema.Struct({
 
 export type DeviceWriteNotification = Schema.Schema.Type<typeof DeviceWriteNotificationSchema>;
 
-export const DeviceTimeoutSchema = Schema.Int.pipe(
-	Schema.between(DEVICE_TIMEOUT_MIN_MS, DEVICE_TIMEOUT_MAX_MS)
+export const DeviceWriteBoundSchema = Schema.Int.pipe(
+	Schema.between(DEVICE_WRITE_BOUND_MIN_MS, DEVICE_WRITE_BOUND_MAX_MS)
 );
 
-/** `timeoutMs` is the server's OGP deadline; older servers omit it. */
+/** `writeDeadlineMs` is the server's end-to-end write bound (`deviceWriteBoundMs`); older servers omit it. */
 export const DeviceHealthSchema = Schema.Struct({
 	ok: Schema.Literal(true),
 	writable: Schema.Boolean,
-	timeoutMs: Schema.optional(DeviceTimeoutSchema)
+	writeDeadlineMs: Schema.optional(DeviceWriteBoundSchema)
 });
 
 export type DeviceHealth = Schema.Schema.Type<typeof DeviceHealthSchema>;

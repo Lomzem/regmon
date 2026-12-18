@@ -465,18 +465,26 @@ describe('device-api contract', () => {
 		).toEqual({ ok: true, writable: false });
 		expect(
 			Effect.runSync(
-				decodeDeviceHealth(JSON.stringify({ ok: true, writable: true, timeoutMs: 750 }))
+				decodeDeviceHealth(JSON.stringify({ ok: true, writable: true, writeDeadlineMs: 14_250 }))
 			)
-		).toEqual({ ok: true, writable: true, timeoutMs: 750 });
+		).toEqual({ ok: true, writable: true, writeDeadlineMs: 14_250 });
+		for (const writeDeadlineMs of [1_900, 570_000]) {
+			expect(
+				Effect.runSync(
+					decodeDeviceHealth(JSON.stringify({ ok: true, writable: true, writeDeadlineMs }))
+				)
+			).toEqual({ ok: true, writable: true, writeDeadlineMs });
+		}
 
 		for (const badHealth of [
 			{ ok: false, writable: true },
 			{ ok: true },
 			{ writable: true },
-			{ ok: true, writable: true, timeoutMs: 99 },
-			{ ok: true, writable: true, timeoutMs: 30_001 },
-			{ ok: true, writable: true, timeoutMs: 750.5 },
-			{ ok: true, writable: true, timeoutMs: '750' }
+			// The bound is 19 OGP timeouts, so the 100..30000 ms timeout range gives 1900..570000 ms.
+			{ ok: true, writable: true, writeDeadlineMs: 1_899 },
+			{ ok: true, writable: true, writeDeadlineMs: 570_001 },
+			{ ok: true, writable: true, writeDeadlineMs: 14_250.5 },
+			{ ok: true, writable: true, writeDeadlineMs: '14250' }
 		]) {
 			expect(
 				Either.isLeft(Effect.runSync(Effect.either(decodeDeviceHealth(JSON.stringify(badHealth)))))
