@@ -24,9 +24,18 @@ export interface SessionError {
 /**
  * The one owned connection lifecycle. `target` is the pinned network target, or null for Serial.
  * - idle: no stream, port, timer, or poll is active. `lastError` explains why the last attempt ended.
- * - connecting: an attempt holds a resource but has not received a frame yet. A failure ends it.
+ * - connecting: an attempt holds a resource but has not received a frame yet. Any failure ends it.
  * - live: the attempt has received a frame and the last read succeeded.
  * - degraded: the attempt has received a frame, the last read failed, and recovery continues.
+ *
+ * After the first frame, a structured device error (an SSE `error` event, a snapshot whose register
+ * data does not decode, a failed Serial read) enters degraded and keeps the stream or poll running.
+ * Terminal transport loss is the exception: SSE end-of-stream, any stream rejection (including an
+ * SSE block that does not parse), and Serial port loss end the attempt and return to idle with
+ * `lastError`, so the form unlocks and offers Retry.
+ *
+ * Register writes are not owned by the lifecycle. No transition aborts one; each write settles with
+ * its server outcome while its loaded target is unchanged.
  */
 export type ConnectionLifecycle =
 	| { readonly kind: 'idle'; readonly lastError: SessionError | null }
