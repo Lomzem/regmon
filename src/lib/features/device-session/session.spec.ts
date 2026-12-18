@@ -1545,20 +1545,42 @@ describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and re
 		expect(session.lifecycle).toMatchObject({ kind: 'degraded', error: { code: 'unreachable' } });
 		expect(session.frame.read(0)).toBe(0x10);
 
-		// Delayed HTTP refresh started before unexpected SSE stream EOF
+		// Delayed HTTP refresh started before unexpected SSE stream EOF. The snapshot fetch ignores
+		// the abort, so only the session's staleness guard can keep its late result out.
+		const relativeFetch = globalThis.fetch;
+		let resolveLateRefresh: (response: Response) => void = () => undefined;
+		let lateBodyRead = false;
+		vi.stubGlobal('fetch', (input: string | URL | Request, init?: RequestInit) => {
+			if (typeof input === 'string' && input.startsWith('/api/snapshot')) {
+				return new Promise<Response>((resolve) => {
+					resolveLateRefresh = resolve;
+				});
+			}
+			return relativeFetch(input, init);
+		});
 		await session.disconnect();
 		session.connect();
 		await waitFor(() => server.streams.length === 2 && session.lifecycle.kind === 'live');
 		session.refresh();
-		await waitFor(() => pendingReleases.length === 1);
 		server.streams[1]?.close();
 		await waitFor(() => session.lifecycle.kind === 'idle');
 
-		pendingReleases.shift()?.();
-		await waitFor(() => server.snapshotRequests.length === 2);
+		const late = new Response(Buffer.from(snapRefresh), {
+			headers: { [HEADER_SNAPSHOT_SEQ]: '10', [HEADER_SNAPSHOT_CAPTURED_AT]: '9000' }
+		});
+		const readBody = late.arrayBuffer.bind(late);
+		late.arrayBuffer = () => {
+			lateBodyRead = true;
+			return readBody();
+		};
+		resolveLateRefresh(late);
+		await waitFor(() => lateBodyRead);
+		// The remaining steps of the refresh callback are microtasks; one macrotask drains them.
+		await new Promise((resolve) => setTimeout(resolve, 0));
 		expect(session.refreshing).toBe(false);
 		expect(session.lifecycle).toEqual({ kind: 'idle', lastError: { code: 'disconnected' } });
 		expect(session.frame.read(0)).toBe(0x10);
+		expect(session.frame.capturedAt).not.toBe(9000);
 	});
 
 	it('restarts an active SSE stream on interval and rawLogEnabled changes while in error state', async () => {
