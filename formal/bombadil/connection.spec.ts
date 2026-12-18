@@ -55,7 +55,7 @@ export const requiredControls = always(() => ui.current.mounted);
 
 /**
  * The scripted opening phase reaches its end: the URL target (a silent peer) times out, the Host is
- * edited to the responsive peer, that connect goes live, and Disconnect stops it.
+ * edited to the responsive peer, that connect goes live, and Disconnect visibly stops it.
  */
 export const openingPhaseCompletes = eventually(() => ui.current.script === 'done').within(
 	30,
@@ -116,7 +116,7 @@ const scriptStep = registerCustomAction(
 			Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(field, host);
 			field.dispatchEvent(new Event('input', { bubbles: true }));
 			field.blur();
-		} else {
+		} else if (step !== 'done') {
 			const button = document.querySelector<HTMLButtonElement>('[data-testid="session-action"]');
 			if (button === null || button.disabled) return;
 			button.click();
@@ -127,14 +127,17 @@ const scriptStep = registerCustomAction(
 
 /** The next scripted opening step, derived from the page so each step runs once and in order. */
 function openingStep(): ReturnType<typeof scriptStep> | 'Wait' {
-	const { script, action, status, host, editable } = ui.current;
+	const { script, action, actionEnabled, status, host, editable } = ui.current;
 	const step = (name: string) => scriptStep(name, SCRIPT_KEY, RESPONSIVE_HOST);
 	if (script === '' && action === 'Retry' && editable) return step('edited');
 	const canStart = action === 'Retry' || action === 'Connect';
 	if (script === 'edited' && host === RESPONSIVE_HOST && canStart) return step('connecting');
 	if (script === 'connecting' && status === 'Connected' && action === 'Disconnect') {
-		return step('done');
+		return step('stopping');
 	}
+	// The stop counts only once the page shows its result: idle, an enabled Connect, editable fields.
+	const stopped = status === 'Idle' && action === 'Connect' && actionEnabled && editable;
+	if (script === 'stopping' && stopped) return step('done');
 	return 'Wait';
 }
 
