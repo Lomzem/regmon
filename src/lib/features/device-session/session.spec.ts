@@ -5,6 +5,7 @@ import {
 	HEADER_CLIENT_ID,
 	HEADER_SNAPSHOT_CAPTURED_AT,
 	HEADER_SNAPSHOT_SEQ,
+	deviceWriteDeadlineMs,
 	encodeSnapshotBase64,
 	encodeSseEvent,
 	type StreamEvent
@@ -196,6 +197,7 @@ function installRelativeApiFetch(baseUrl: string): void {
 }
 
 afterEach(async () => {
+	vi.useRealTimers();
 	while (activeSessions.length > 0) {
 		const session = activeSessions.pop();
 		if (session) {
@@ -1234,6 +1236,63 @@ describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and re
 		expect(session.frame.read(0x05)).toBe(0x15);
 		expect(session.getWriteOutcome(0x05)).toBeNull();
 		expect(session.hasPendingWrite(0x05)).toBe(false);
+	});
+
+	it('gives an unanswered register write its own deadline, then releases the address with a timeout outcome', async () => {
+		let healthServed = false;
+		const server = await startMockApiServer({
+			onHealth: (_req, res) => {
+				res.on('finish', () => {
+					healthServed = true;
+				});
+				res.writeHead(200, { 'Content-Type': 'application/json' });
+				res.end(JSON.stringify({ ok: true, writable: true, timeoutMs: 300 }));
+			},
+			onStream: (conn, res) => {
+				res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+				conn.sendEvent({
+					type: 'snapshot',
+					seq: 1,
+					capturedAt: 1000,
+					data: encodeSnapshotBase64(makeSnapshot(0x10))
+				});
+			},
+			onWrite: () => undefined
+		});
+		activeServers.push(server);
+		installRelativeApiFetch(server.baseUrl);
+
+		const session = createDeviceSession({
+			initialHost: '10.0.0.22',
+			initialSlot: '1',
+			serial: null
+		});
+		session.initBrowser();
+		activeSessions.push(session);
+		session.connect();
+		await waitFor(() => healthServed && session.lifecycle.kind === 'live');
+		await session.disconnect();
+
+		const deadlineMs = deviceWriteDeadlineMs(300);
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'], shouldAdvanceTime: true });
+		const write = session.writeRegister(0x04, 0xaa, 0xff);
+		await waitFor(() => server.writeRequests.length === 1);
+		expect(session.hasPendingWrite(0x04)).toBe(true);
+
+		await vi.advanceTimersByTimeAsync(deadlineMs);
+		await waitFor(() => !session.hasPendingWrite(0x04));
+		await expect(write).resolves.toMatchObject({ status: 'error', error: { code: 'timeout' } });
+		expect(session.getWriteOutcome(0x04)).toMatchObject({
+			status: 'error',
+			error: { code: 'timeout' }
+		});
+		expect(session.hasPendingWrite(0x04)).toBe(false);
+		expect(session.frame.read(0x04)).toBe(0x14);
+
+		void session.writeRegister(0x04, 0xbb, 0xff);
+		await waitFor(() => server.writeRequests.length === 2);
+		expect(session.hasPendingWrite(0x04)).toBe(true);
+		vi.useRealTimers();
 	});
 
 	it('restarts SSE on interval and rawLogEnabled changes without clearing frame or flickering idle', async () => {

@@ -17,6 +17,18 @@ export const DEFAULT_DEVICE_TIMEOUT_MS = 2000;
 export const DEVICE_TIMEOUT_MIN_MS = 100;
 export const DEVICE_TIMEOUT_MAX_MS = 30_000;
 
+/** Slack on top of the server's own write bound for HTTP and scheduling delays. */
+export const WRITE_DEADLINE_MARGIN_MS = 1000;
+
+/**
+ * The browser's deadline for one register write. The server bounds a write by its OGP timeout,
+ * but a queued write may first wait up to one more timeout window for an in-flight register read
+ * batch to reach a boundary. Past this deadline the request has stalled outside the server's bound.
+ */
+export function deviceWriteDeadlineMs(serverTimeoutMs: number = DEFAULT_DEVICE_TIMEOUT_MS): number {
+	return 2 * serverTimeoutMs + WRITE_DEADLINE_MARGIN_MS;
+}
+
 export const HEADER_SNAPSHOT_SEQ = 'x-regmon-seq';
 export const HEADER_SNAPSHOT_CAPTURED_AT = 'x-regmon-captured-at';
 export const HEADER_CLIENT_ID = 'x-regmon-client';

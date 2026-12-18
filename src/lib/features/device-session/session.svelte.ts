@@ -3,6 +3,7 @@ import {
 	DEFAULT_OGP_PORT,
 	canonicalTargetKey,
 	decodeSnapshotBase64,
+	deviceWriteDeadlineMs,
 	validateDeviceTarget,
 	type DeviceTarget,
 	type DeviceWriteNotification,
@@ -249,6 +250,7 @@ export class DeviceSession {
 	private readonly onConfigCommit?: (config: DeviceSessionConfig) => void;
 	private readonly onSessionReset?: () => void;
 	private healthAbort: AbortController | null = null;
+	private serverTimeoutMs: number | undefined;
 	private networkAbort: AbortController | null = null;
 	private refreshAbort: AbortController | null = null;
 	private readonly writeAborts = new Map<number, AbortController>();
@@ -506,6 +508,14 @@ export class DeviceSession {
 			[address]: { value: requested, editMask: mask, requestedAt }
 		};
 
+		// The write's own deadline, independent of the lifecycle: past it the request has stalled
+		// outside the server's bound, so the address is released with a timeout outcome. The device
+		// may still have been written; nothing is undone or replayed.
+		let timedOut = false;
+		const deadline = setTimeout(() => {
+			timedOut = true;
+			controller.abort();
+		}, deviceWriteDeadlineMs(this.serverTimeoutMs));
 		const settled = await writeNetworkRegister(
 			target,
 			address,
@@ -516,6 +526,7 @@ export class DeviceSession {
 			(result) => ({ ok: true as const, result }),
 			(cause: unknown) => ({ ok: false as const, cause })
 		);
+		clearTimeout(deadline);
 
 		// Only the request that still owns the address may clear its pending marker.
 		if (this.writeAborts.get(address) === controller) {
@@ -525,7 +536,7 @@ export class DeviceSession {
 
 		// Settlement above is unconditional; applying the result locally needs the request's target
 		// to still be the loaded network target. Lifecycle transitions alone never discard it.
-		if (controller.signal.aborted || !this.isLoadedNetworkTarget(targetKey)) {
+		if ((controller.signal.aborted && !timedOut) || !this.isLoadedNetworkTarget(targetKey)) {
 			return {
 				status: 'error',
 				address,
@@ -535,6 +546,10 @@ export class DeviceSession {
 			};
 		}
 
+		if (timedOut && !settled.ok) {
+			const expired = new ServerClientError({ code: 'timeout', message: 'Write deadline expired' });
+			return this.handleWriteFailure(address, requested, expired);
+		}
 		if (!settled.ok) {
 			return this.handleWriteFailure(address, requested, settled.cause);
 		}
@@ -769,7 +784,9 @@ export class DeviceSession {
 		void fetchServerHealth(controller.signal).then(
 			(health) => {
 				if (this.healthAbort === controller) this.healthAbort = null;
-				if (!this.disposed && !controller.signal.aborted) this.serverWritable = health.writable;
+				if (this.disposed || controller.signal.aborted) return;
+				this.serverWritable = health.writable;
+				this.serverTimeoutMs = health.timeoutMs;
 			},
 			() => {
 				if (this.healthAbort === controller) this.healthAbort = null;
