@@ -736,6 +736,27 @@ describe('Regmon page', () => {
 		})().finally(restoreSerial);
 	});
 
+	it('keeps Find open while the window loses focus and closes it when the user moves focus away', async () => {
+		installFakeDeviceApi();
+		render(Page);
+
+		await userEvent.keyboard('/');
+		const findInput = page.getByRole('combobox', { name: 'Find register' });
+		await userEvent.fill(findInput, '0x0');
+		const results = page.getByRole('listbox', { name: 'Search results' });
+		await expect.element(results.getByRole('option').first()).toBeVisible();
+		const input = findInput.element() as HTMLInputElement;
+
+		// A window or frame blur fires focusout with no related target and leaves the input active.
+		input.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: null }));
+		await new Promise((resolve) => requestAnimationFrame(resolve));
+		expect(document.activeElement).toBe(input);
+		await expect.element(results.getByRole('option').first()).toBeVisible();
+
+		input.blur();
+		await expect.element(results).not.toBeInTheDocument();
+	});
+
 	it('lists all 40 mapped registers in Find with ArrowDown navigation and exports CSV/JSON history from Inspector and Log', async () => {
 		const fakeApi = installFakeDeviceApi();
 		const capturedBlobs: Blob[] = [];

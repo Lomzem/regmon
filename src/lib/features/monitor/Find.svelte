@@ -93,7 +93,11 @@
 		const container = event.currentTarget as HTMLElement;
 		const next = event.relatedTarget as Node | null;
 		if (next && container.contains(next)) return;
-		open = false;
+		// A window or frame blur also fires focusout but leaves the input active; only close when
+		// focus has really left Find.
+		queueMicrotask(() => {
+			if (!container.contains(document.activeElement)) open = false;
+		});
 	}
 </script>
 
