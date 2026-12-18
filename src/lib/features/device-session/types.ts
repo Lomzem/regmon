@@ -23,7 +23,8 @@ export interface SessionError {
 
 /**
  * The one owned connection lifecycle. `target` is the pinned network target, or null for Serial.
- * - idle: no stream, port, timer, or poll is active. `lastError` explains why the last attempt ended.
+ * - idle: no attempt-owned stream, port, timer, or poll is active (a register write in flight keeps
+ *   its own deadline timer; see below). `lastError` explains why the last attempt ended.
  * - connecting: an attempt holds a resource but has not received a frame yet. Any failure ends it.
  * - live: the attempt has received a frame and the last read succeeded.
  * - degraded: the attempt has received a frame, the last read failed, and recovery continues.

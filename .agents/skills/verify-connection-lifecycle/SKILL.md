@@ -5,7 +5,7 @@ description: Model-check and fuzz the device connection lifecycle. Use for any c
 
 # Verify the connection lifecycle
 
-Two checks guard one promise: **the user can always get back to an editable Connect form with one click, and an idle session holds no stream, port, timer, or poll.**
+Two checks guard one promise: **the user can always get back to an editable Connect form with one click, and an idle session holds no attempt-owned stream, port, timer, or poll.** A register write in flight keeps its own deadline timer in idle; writes are outside the lifecycle.
 
 - `formal/tla/ConnectionLifecycle.tla` is a TLA+ model of `DeviceSession`. TLC checks every order of the modeled user actions, device events, port-list results, and late async completions, for both transports. The coverage table lists what is modeled; the gaps list names what is not.
 - `formal/bombadil/connection.spec.ts` is a Bombadil spec. It drives the real built app against a responsive OGP peer and a silent one, and checks what the user sees.
