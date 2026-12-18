@@ -414,7 +414,7 @@ async function readBoundedBodyText(request: Request, maxBytes: number): Promise<
 	return Either.isRight(decoded) ? decoded.right : null;
 }
 
-function handleHealthRequest(request: Request, readOnly: boolean): Response {
+function handleHealthRequest(request: Request, readOnly: boolean, timeoutMs: number): Response {
 	if (request.method === 'HEAD') {
 		return new Response(null, {
 			status: 200,
@@ -430,7 +430,7 @@ function handleHealthRequest(request: Request, readOnly: boolean): Response {
 			headers: { Allow: 'GET, HEAD' }
 		});
 	}
-	return jsonResponse({ ok: true, writable: !readOnly }, 200);
+	return jsonResponse({ ok: true, writable: !readOnly, timeoutMs }, 200);
 }
 
 async function handleWriteRequest(
@@ -643,11 +643,12 @@ function handleApiRequest(
 	url: URL,
 	hub: TargetHub,
 	readOnly: boolean,
+	timeoutMs: number,
 	heartbeatMs: number,
 	activeStreams: Set<() => void>
 ): Response | Promise<Response> {
 	if (url.pathname === '/api/health') {
-		return handleHealthRequest(request, readOnly);
+		return handleHealthRequest(request, readOnly, timeoutMs);
 	}
 	if (url.pathname === '/api/snapshot') {
 		return handleSnapshotRequest(request, url, hub);
@@ -685,7 +686,15 @@ export function startDeviceServer(config: DeviceServerConfig): DeviceServerHandl
 			}
 			const url = parsed.right;
 			if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
-				return handleApiRequest(request, url, hub, readOnly, config.sseHeartbeatMs, activeStreams);
+				return handleApiRequest(
+					request,
+					url,
+					hub,
+					readOnly,
+					config.timeoutMs,
+					config.sseHeartbeatMs,
+					activeStreams
+				);
 			}
 			if (staticHandler !== null) {
 				return staticHandler(request, url);

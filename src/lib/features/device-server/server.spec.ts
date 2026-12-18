@@ -8,6 +8,7 @@ import { Effect, Either } from 'effect';
 import { afterAll, describe, expect, it } from 'vitest';
 import {
 	HEADER_CLIENT_ID,
+	DEFAULT_DEVICE_TIMEOUT_MS,
 	HEADER_SNAPSHOT_CAPTURED_AT,
 	HEADER_SNAPSHOT_SEQ,
 	decodeDeviceErrorPayload,
@@ -391,10 +392,10 @@ function waitUntil(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
 }
 
 describe.concurrent('device-server HTTP API and OGP acquisition', () => {
-	it('serves /api/health with writable flag and exits 0/1 cleanly via --healthcheck CLI', async () => {
+	it('serves /api/health with writable flag and OGP timeout and exits 0/1 cleanly via --healthcheck CLI', async () => {
 		const [server, readOnlyServer, envReadOnlyServer] = await Promise.all([
 			startTestServer(['--no-static']),
-			startTestServer(['--no-static', '--read-only']),
+			startTestServer(['--no-static', '--read-only', '--timeout', '750']),
 			startTestServer(['--no-static'], { REGMON_READ_ONLY: 'true' })
 		]);
 
@@ -408,17 +409,20 @@ describe.concurrent('device-server HTTP API and OGP acquisition', () => {
 		expect(res.status).toBe(200);
 		expect(Effect.runSync(decodeDeviceHealth(await res.text()))).toEqual({
 			ok: true,
-			writable: true
+			writable: true,
+			timeoutMs: DEFAULT_DEVICE_TIMEOUT_MS
 		});
 		expect(roRes.status).toBe(200);
 		expect(Effect.runSync(decodeDeviceHealth(await roRes.text()))).toEqual({
 			ok: true,
-			writable: false
+			writable: false,
+			timeoutMs: 750
 		});
 		expect(envRoRes.status).toBe(200);
 		expect(Effect.runSync(decodeDeviceHealth(await envRoRes.text()))).toEqual({
 			ok: true,
-			writable: false
+			writable: false,
+			timeoutMs: DEFAULT_DEVICE_TIMEOUT_MS
 		});
 		expect(okExit).toBe(0);
 

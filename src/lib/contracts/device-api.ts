@@ -242,9 +242,15 @@ export const DeviceWriteNotificationSchema = Schema.Struct({
 
 export type DeviceWriteNotification = Schema.Schema.Type<typeof DeviceWriteNotificationSchema>;
 
+export const DeviceTimeoutSchema = Schema.Int.pipe(
+	Schema.between(DEVICE_TIMEOUT_MIN_MS, DEVICE_TIMEOUT_MAX_MS)
+);
+
+/** `timeoutMs` is the server's OGP deadline; older servers omit it. */
 export const DeviceHealthSchema = Schema.Struct({
 	ok: Schema.Literal(true),
-	writable: Schema.Boolean
+	writable: Schema.Boolean,
+	timeoutMs: Schema.optional(DeviceTimeoutSchema)
 });
 
 export type DeviceHealth = Schema.Schema.Type<typeof DeviceHealthSchema>;

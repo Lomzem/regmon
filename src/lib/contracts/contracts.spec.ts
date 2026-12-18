@@ -463,8 +463,21 @@ describe('device-api contract', () => {
 		expect(
 			Effect.runSync(decodeDeviceHealth(JSON.stringify({ ok: true, writable: false })))
 		).toEqual({ ok: true, writable: false });
+		expect(
+			Effect.runSync(
+				decodeDeviceHealth(JSON.stringify({ ok: true, writable: true, timeoutMs: 750 }))
+			)
+		).toEqual({ ok: true, writable: true, timeoutMs: 750 });
 
-		for (const badHealth of [{ ok: false, writable: true }, { ok: true }, { writable: true }]) {
+		for (const badHealth of [
+			{ ok: false, writable: true },
+			{ ok: true },
+			{ writable: true },
+			{ ok: true, writable: true, timeoutMs: 99 },
+			{ ok: true, writable: true, timeoutMs: 30_001 },
+			{ ok: true, writable: true, timeoutMs: 750.5 },
+			{ ok: true, writable: true, timeoutMs: '750' }
+		]) {
 			expect(
 				Either.isLeft(Effect.runSync(Effect.either(decodeDeviceHealth(JSON.stringify(badHealth)))))
 			).toBe(true);
