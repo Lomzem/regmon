@@ -1161,6 +1161,65 @@ describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and re
 		expect(server.writeRequests).toHaveLength(writesBefore);
 	});
 
+	it('lets a register write in flight across Disconnect keep its pending marker and settle with its server outcome', async () => {
+		let releaseWrite: () => void = () => undefined;
+		const server = await startMockApiServer({
+			onStream: (conn, res) => {
+				res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+				conn.sendEvent({
+					type: 'snapshot',
+					seq: 1,
+					capturedAt: 1000,
+					data: encodeSnapshotBase64(makeSnapshot(0x10))
+				});
+			},
+			onWrite: (request, res) => {
+				const body = JSON.parse(request.body) as { address: number; value: number };
+				releaseWrite = () => {
+					res.writeHead(200, { 'Content-Type': 'application/json' });
+					res.end(
+						JSON.stringify({
+							address: body.address,
+							requested: body.value,
+							reported: body.value,
+							seq: 2,
+							at: 2000,
+							raw: 'ok\n'
+						})
+					);
+				};
+			}
+		});
+		activeServers.push(server);
+		installRelativeApiFetch(server.baseUrl);
+
+		const session = createDeviceSession({
+			initialHost: '10.0.0.21',
+			initialSlot: '1',
+			serial: null
+		});
+		session.initBrowser();
+		activeSessions.push(session);
+
+		session.connect();
+		await waitFor(() => session.lifecycle.kind === 'live');
+		const write = session.writeRegister(0x04, 0xaa, 0xff);
+		await waitFor(() => server.writeRequests.length === 1);
+
+		await session.disconnect();
+		expect(session.lifecycle).toEqual({ kind: 'idle', lastError: null });
+		expect(session.hasPendingWrite(0x04)).toBe(true);
+		const replacement = await session.writeRegister(0x04, 0xcc, 0xff);
+		expect(replacement).toMatchObject({ status: 'error', error: { code: 'busy' } });
+		expect(server.writeRequests).toHaveLength(1);
+
+		releaseWrite();
+		await expect(write).resolves.toMatchObject({ status: 'ok', address: 0x04, reported: 0xaa });
+		expect(session.getWriteOutcome(0x04)).toMatchObject({ status: 'ok', reported: 0xaa });
+		expect(session.frame.read(0x04)).toBe(0xaa);
+		expect(session.hasPendingWrite(0x04)).toBe(false);
+	});
+
 	it('restarts SSE on interval and rawLogEnabled changes without clearing frame or flickering idle', async () => {
 		const snap = makeSnapshot(0x12);
 		const server = await startMockApiServer({

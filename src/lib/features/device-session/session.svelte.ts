@@ -497,7 +497,6 @@ export class DeviceSession {
 
 		const mask = editMask & 0xff;
 		const requestedAt = Date.now();
-		const startGeneration = this.generation;
 		const targetKey = canonicalTargetKey(target);
 		const controller = new AbortController();
 		this.writeAborts.set(address, controller);
@@ -517,14 +516,15 @@ export class DeviceSession {
 			(cause: unknown) => ({ ok: false as const, cause })
 		);
 
+		// Only the request that still owns the address may clear its pending marker.
 		if (this.writeAborts.get(address) === controller) {
 			this.writeAborts.delete(address);
+			this.clearPendingWrite(address);
 		}
-		this.clearPendingWrite(address);
 
+		// A write outlives lifecycle transitions; only a change of loaded target discards its result.
 		if (
 			this.disposed ||
-			startGeneration !== this.generation ||
 			controller.signal.aborted ||
 			(this.lastTargetKey !== null && this.lastTargetKey !== targetKey)
 		) {
@@ -558,6 +558,7 @@ export class DeviceSession {
 		this.serial?.removeEventListener('connect', this.handleSerialChange);
 		this.serial?.removeEventListener('disconnect', this.handleSerialChange);
 		this.log.dispose();
+		this.abortWriteHandles();
 		void this.disconnect();
 	}
 
@@ -571,7 +572,8 @@ export class DeviceSession {
 
 	/**
 	 * Releases every resource an attempt can hold and returns to idle. Every later completion of
-	 * the attempt sees a stale generation and is ignored. Safe to repeat.
+	 * the attempt sees a stale generation and is ignored. Register writes are not part of an
+	 * attempt: they settle with their server outcome. Safe to repeat.
 	 */
 	private endAttempt(lastError: SessionError | null): Promise<void> {
 		this.generation += 1;
@@ -579,14 +581,12 @@ export class DeviceSession {
 		this.lastAppliedSeq = 0;
 		this.sseEventCount = 0;
 		this.abortNetworkHandles();
-		this.abortWriteHandles();
 		this.clearPollTimer();
 		this.refreshQueued = false;
 		this.refreshing = false;
 		this.activeSerial = null;
 		this.activeSerialPort = null;
 		this.lastEtag = null;
-		this.pendingWrites = {};
 		this.lifecycle = { kind: 'idle', lastError };
 
 		const activePoll = this.pollFiber;
