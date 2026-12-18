@@ -57,16 +57,6 @@
 		);
 	}
 
-	function canRefreshSession(): boolean {
-		const session = model.session;
-		if (session.mode === 'network') {
-			return (
-				session.networkTargetValid && !session.refreshing && session.status.kind !== 'connecting'
-			);
-		}
-		return session.connected && !session.refreshing;
-	}
-
 	function handleShortcutKey(key: string, event: KeyboardEvent): void {
 		if (key === '/') {
 			event.preventDefault();
@@ -78,7 +68,7 @@
 			model.session.resetBaseline();
 			return;
 		}
-		if ((key === 'r' || key === 'R') && canRefreshSession()) {
+		if ((key === 'r' || key === 'R') && model.session.controls.canRefresh) {
 			event.preventDefault();
 			model.session.refresh();
 			return;

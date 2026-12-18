@@ -7,6 +7,7 @@ import {
 	HEADER_SNAPSHOT_SEQ,
 	encodeSnapshotBase64,
 	encodeSseEvent,
+	type DeviceErrorCode,
 	type StreamEvent
 } from '$lib/contracts/device-api';
 import Page from './+page.svelte';
@@ -42,7 +43,7 @@ interface FakeApiController {
 	readonly setNextWriteReported: (reported: number | null) => void;
 	readonly emitSnapshot: (base: number, includeRaw?: boolean) => void;
 	readonly emitSnapshotBytes: (bytes: Uint8Array, includeRaw?: boolean) => void;
-	readonly emitError: (code: 'incomplete' | 'unreachable', detail?: string) => void;
+	readonly emitError: (code: DeviceErrorCode, detail?: string) => void;
 	readonly closeStream: () => void;
 }
 
@@ -171,7 +172,7 @@ function installFakeDeviceApi(options?: { readonly writable?: boolean }): FakeAp
 			emitBytes(buildSnapshotBytes(base), includeRaw);
 		},
 		emitSnapshotBytes: emitBytes,
-		emitError: (code: 'incomplete' | 'unreachable', detail?: string) => {
+		emitError: (code: DeviceErrorCode, detail?: string) => {
 			push({
 				type: 'error',
 				code,
@@ -268,11 +269,37 @@ describe('Regmon page', () => {
 
 		fakeApi.emitError('incomplete', '10/16');
 		await expect.element(page.getByTestId('session-status')).toHaveTextContent('Incomplete 10/16');
-		await expect.element(page.getByRole('button', { name: 'Retry' })).toBeEnabled();
+		await expect.element(page.getByRole('button', { name: 'Disconnect' })).toBeEnabled();
+		await expect.element(page.getByLabelText('Host')).toBeDisabled();
 
 		fakeApi.closeStream();
 		await expect.element(page.getByRole('button', { name: 'Retry' })).toBeVisible();
 		await expect.element(page.getByTestId('session-status')).toHaveTextContent('Disconnected');
+	});
+
+	it('unlocks Host and Slot after a connect timeout and connects to the edited target', async () => {
+		const fakeApi = installFakeDeviceApi();
+		render(Page);
+
+		await userEvent.fill(page.getByLabelText('Host'), '10.0.0.9');
+		await page.getByRole('button', { name: 'Connect' }).click();
+		await expect.poll(() => fakeApi.streamUrls.length).toBe(1);
+
+		fakeApi.emitError('timeout');
+		await expect.element(page.getByTestId('session-status')).toHaveTextContent('Timeout');
+		await expect.element(page.getByLabelText('Host')).toBeEnabled();
+		await expect.element(page.getByLabelText('Slot')).toBeEnabled();
+
+		await userEvent.fill(page.getByLabelText('Host'), '10.0.0.12');
+		await userEvent.fill(page.getByLabelText('Slot'), '4');
+		await page.getByRole('button', { name: 'Retry' }).click();
+		await expect.poll(() => fakeApi.streamUrls.length).toBe(2);
+		expect(fakeApi.streamUrls[1]).toContain('host=10.0.0.12');
+		expect(fakeApi.streamUrls[1]).toContain('slot=4');
+
+		fakeApi.emitSnapshot(0x33);
+		await expect.element(page.getByTestId('session-status')).toHaveTextContent('Connected');
+		await expect.element(page.getByRole('button', { name: 'Disconnect' })).toBeEnabled();
 	});
 
 	it('honors ?addr= deep link, hides RDL chrome when absent, shows hover tooltip/crosshair, and resets Baseline', async () => {

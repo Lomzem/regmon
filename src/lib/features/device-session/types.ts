@@ -21,11 +21,22 @@ export interface SessionError {
 	readonly detail?: string;
 }
 
-export type SessionStatus =
-	| { readonly kind: 'idle' }
-	| { readonly kind: 'connecting' }
-	| { readonly kind: 'connected' }
-	| { readonly kind: 'error'; readonly error: SessionError };
+/**
+ * The one owned connection lifecycle. `target` is the pinned network target, or null for Serial.
+ * - idle: no stream, port, timer, or poll is active. `lastError` explains why the last attempt ended.
+ * - connecting: an attempt holds a resource but has not received a frame yet. A failure ends it.
+ * - live: the attempt has received a frame and the last read succeeded.
+ * - degraded: the attempt has received a frame, the last read failed, and recovery continues.
+ */
+export type ConnectionLifecycle =
+	| { readonly kind: 'idle'; readonly lastError: SessionError | null }
+	| { readonly kind: 'connecting'; readonly target: DeviceTarget | null }
+	| { readonly kind: 'live'; readonly target: DeviceTarget | null }
+	| {
+			readonly kind: 'degraded';
+			readonly target: DeviceTarget | null;
+			readonly error: SessionError;
+	  };
 
 export type LogEntryKind = 'rx' | 'tx' | 'err';
 

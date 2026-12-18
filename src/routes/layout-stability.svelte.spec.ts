@@ -607,7 +607,7 @@ describe('zero layout shift contract', () => {
 				.toBe('80');
 			await check('all-bytes change');
 
-			// 4. Error events (unreachable, incomplete 5/16) -> Retry -> Recovery
+			// 4. Error events (unreachable, incomplete 5/16) -> Disconnect -> Connect -> Recovery
 			api.emitError('unreachable');
 			await expect.element(page.getByTestId('session-status')).toHaveTextContent('Unreachable');
 			await check('unreachable error');
@@ -616,7 +616,11 @@ describe('zero layout shift contract', () => {
 			await expect.element(page.getByTestId('session-status')).toHaveTextContent('Incomplete 5/16');
 			await check('incomplete error');
 
-			await page.getByRole('button', { name: 'Retry' }).click();
+			await page.getByRole('button', { name: 'Disconnect' }).click();
+			await expect.element(page.getByTestId('session-status')).toHaveTextContent('Idle');
+			await check('disconnect while degraded');
+
+			await page.getByRole('button', { name: 'Connect' }).click();
 			await expect.poll(() => api.streamUrls.length).toBe(2);
 			api.emitSnapshot(allChanged);
 			await expect.element(page.getByTestId('session-status')).toHaveTextContent('Connected');

@@ -344,7 +344,7 @@ export function createMonitorModel(options: MonitorModelOptions = {}): MonitorMo
 
 	function resolveExportTarget(): HistoryExportTarget {
 		if (session.mode === 'serial') {
-			if (!session.connected && !session.frame.hasData) return null;
+			if (session.lifecycle.kind === 'idle' && !session.frame.hasData) return null;
 			const label = session.ports[session.selectedPortIndex]?.label ?? null;
 			return { mode: 'serial', label };
 		}

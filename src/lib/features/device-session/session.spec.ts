@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import {
 	HEADER_CLIENT_ID,
 	HEADER_SNAPSHOT_CAPTURED_AT,
@@ -9,6 +9,7 @@ import {
 	encodeSseEvent,
 	type StreamEvent
 } from '$lib/contracts/device-api';
+import type { ConnectionControls, StartAction } from './controls';
 import { EVENT_MAX_GLOBAL, EVENT_MAX_PER_ADDRESS, EventStore } from './events.svelte';
 import { FrameStore } from './frame.svelte';
 import { LOG_MAX_LINES, LogStore } from './log.svelte';
@@ -20,11 +21,12 @@ import {
 	writeNetworkRegister
 } from './server-client';
 import { createDeviceSession, formatTargetSearch, type DeviceSession } from './session.svelte';
-import { formatSessionStatusLabel } from './status-labels';
+import { formatLifecycleLabel } from './status-labels';
 import { formatTimestampMs } from './time';
 
 interface StreamConnection {
 	readonly url: URL;
+	isClosed(): boolean;
 	sendRaw(chunk: string): void;
 	sendEvent(event: StreamEvent): void;
 	close(): void;
@@ -114,9 +116,14 @@ async function startMockApiServer(handlers: MockApiHandlers = {}): Promise<MockA
 		if (url.pathname === '/api/stream') {
 			streamRequests.push(url);
 			openResponses.add(res);
-			res.on('close', () => openResponses.delete(res));
+			let closed = false;
+			res.on('close', () => {
+				closed = true;
+				openResponses.delete(res);
+			});
 			const conn: StreamConnection = {
 				url,
+				isClosed: () => closed,
 				sendRaw(chunk: string) {
 					if (!res.writableEnded) res.write(chunk);
 				},
@@ -340,7 +347,7 @@ describe('EventStore dual-index consistency', () => {
 		expect(noisyOnly).toHaveLength(EVENT_MAX_GLOBAL);
 		expect(noisyOnly[0]?.seq).toBe(22);
 
-		expect(formatSessionStatusLabel({ kind: 'connected' })).toBe('Connected');
+		expect(formatLifecycleLabel({ kind: 'live', target: null })).toBe('Connected');
 
 		// Per-address ring for 0x10 retains the newest 16 entries in newest-first order
 		const history10 = events.readHistory(0x10);
@@ -621,7 +628,7 @@ describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and re
 		expect(session.mode).toBe('network');
 
 		session.connect();
-		expect(session.status).toEqual({ kind: 'connecting' });
+		expect(session.lifecycle.kind).toBe('connecting');
 		await waitFor(() => server.streams.length === 1);
 		expect(server.streamRequests[0]?.searchParams.get('host')).toBe('10.0.0.9');
 		expect(server.streamRequests[0]?.searchParams.get('port')).toBe('5253');
@@ -634,7 +641,7 @@ describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and re
 			capturedAt: 1000,
 			data: encodeSnapshotBase64(snap1)
 		});
-		await waitFor(() => session.status.kind === 'connected');
+		await waitFor(() => session.lifecycle.kind === 'live');
 		expect(session.frame.read(0)).toBe(4);
 		expect(session.frame.revision).toBe(1);
 		expect(session.events.globalCount).toBe(0);
@@ -642,7 +649,7 @@ describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and re
 		server.streams[0]?.sendEvent({ type: 'tick', seq: 2, capturedAt: 1250 });
 		await waitFor(() => session.frame.capturedAt === 1250);
 		expect(session.frame.revision).toBe(1);
-		expect(session.status).toEqual({ kind: 'connected' });
+		expect(session.lifecycle.kind).toBe('live');
 
 		server.streams[0]?.sendEvent({
 			type: 'snapshot',
@@ -671,9 +678,9 @@ describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and re
 			detail: '5/16',
 			raw: '00: 04 05\n'
 		});
-		await waitFor(() => session.status.kind === 'error');
-		expect(session.status).toEqual({
-			kind: 'error',
+		await waitFor(() => session.lifecycle.kind === 'degraded');
+		expect(session.lifecycle).toMatchObject({
+			kind: 'degraded',
 			error: { code: 'incomplete', detail: '5/16' }
 		});
 		expect(session.log.lineAt(0)).toMatchObject({ kind: 'err', text: '00: 04 05' });
@@ -717,26 +724,25 @@ describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and re
 		});
 		session.initBrowser();
 		activeSessions.push(session);
-		expect(session.status).toEqual({ kind: 'idle' });
+		expect(session.lifecycle).toEqual({ kind: 'idle', lastError: null });
 
 		// First one-shot refresh while idle
 		session.refresh();
 		await waitFor(() => session.frame.read(0) === 0x10 && !session.refreshing);
 		expect(server.streamRequests).toHaveLength(0);
-		expect(session.connected).toBe(false);
-		expect(session.status).toEqual({ kind: 'idle' });
+		expect(session.lifecycle).toEqual({ kind: 'idle', lastError: null });
 		expect(server.snapshotRequests[0]?.url.searchParams.get('fresh')).toBe('1');
 
 		// Error on one-shot refresh puts session in error, then next one-shot refresh recovers back to idle
 		failNext = true;
 		session.refresh();
-		await waitFor(() => session.status.kind === 'error' && !session.refreshing);
-		expect(session.status).toEqual({ kind: 'error', error: { code: 'unreachable' } });
+		await waitFor(() => session.lifecycle.kind === 'idle' && session.lifecycle.lastError !== null);
+		expect(session.refreshing).toBe(false);
+		expect(session.lifecycle).toEqual({ kind: 'idle', lastError: { code: 'unreachable' } });
 
 		session.refresh();
 		await waitFor(() => session.frame.read(0x02) === 0x99 && !session.refreshing);
-		expect(session.status).toEqual({ kind: 'idle' });
-		expect(session.connected).toBe(false);
+		expect(session.lifecycle).toEqual({ kind: 'idle', lastError: null });
 		expect(session.events.readHistory(0x02)[0]).toMatchObject({
 			address: 0x02,
 			from: snapA1[0x02],
@@ -850,7 +856,7 @@ describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and re
 		activeSessions.push(session);
 
 		session.connect();
-		await waitFor(() => session.status.kind === 'connected');
+		await waitFor(() => session.lifecycle.kind === 'live');
 		const origByte = session.frame.read(0x04)!;
 
 		// 1. Optimistic pending write + HTTP-first then accompanying SSE deduplication
@@ -1108,7 +1114,7 @@ describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and re
 
 		// Part A: Stale HTTP POST /api/write (seq=2, 0xAA) settling after newer SSE (seq=3, 0xBB) must NOT overwrite 0xBB
 		session.connect();
-		await waitFor(() => session.status.kind === 'connected');
+		await waitFor(() => session.lifecycle.kind === 'live');
 		expect(session.canWriteNetworkTarget).toBe(true);
 
 		const writePromise = session.writeRegister(0x04, 0xaa, 0xff);
@@ -1182,17 +1188,17 @@ describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and re
 		activeSessions.push(session);
 
 		session.connect();
-		await waitFor(() => session.status.kind === 'connected');
+		await waitFor(() => session.lifecycle.kind === 'live');
 		expect(session.frame.read(0)).toBe(0x12);
 
 		session.setIntervalMs(100);
-		expect(session.status).toEqual({ kind: 'connected' });
+		expect(session.lifecycle.kind).toBe('live');
 		expect(session.frame.read(0)).toBe(0x12);
 		await waitFor(() => server.streamRequests.length === 2);
 		expect(server.streamRequests[1]?.searchParams.get('interval')).toBe('100');
 
 		session.setRawLogEnabled(true);
-		expect(session.status).toEqual({ kind: 'connected' });
+		expect(session.lifecycle.kind).toBe('live');
 		expect(session.frame.read(0)).toBe(0x12);
 		await waitFor(() => server.streamRequests.length === 3);
 		expect(server.streamRequests[2]?.searchParams.get('raw')).toBe('1');
@@ -1236,9 +1242,9 @@ describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and re
 		expect(session.host).toBe('frame.lab');
 		expect(session.port).toBe('6001');
 		expect(session.slot).toBe('7');
-		expect(session.status).toEqual({ kind: 'connecting' });
+		expect(session.lifecycle.kind).toBe('connecting');
 
-		await waitFor(() => session.status.kind === 'connected');
+		await waitFor(() => session.lifecycle.kind === 'live');
 		expect(server.streamRequests[0]?.searchParams.get('host')).toBe('frame.lab');
 		expect(server.streamRequests[0]?.searchParams.get('port')).toBe('6001');
 		expect(server.streamRequests[0]?.searchParams.get('slot')).toBe('7');
@@ -1297,7 +1303,7 @@ describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and re
 		activeSessions.push(session);
 
 		session.connect();
-		await waitFor(() => session.status.kind === 'connected');
+		await waitFor(() => session.lifecycle.kind === 'live');
 		expect(session.frame.read(0)).toBe(0x10);
 
 		// Start slow HTTP refresh while SSE advances to seq 2
@@ -1345,7 +1351,7 @@ describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and re
 		activeSessions.push(session);
 
 		session.connect();
-		expect(session.status).toEqual({ kind: 'connecting' });
+		expect(session.lifecycle.kind).toBe('connecting');
 		await waitFor(() => server.streamRequests.length === 1);
 
 		session.setIntervalMs(100);
@@ -1406,7 +1412,7 @@ describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and re
 		activeSessions.push(session);
 
 		session.connect();
-		await waitFor(() => session.status.kind === 'connected');
+		await waitFor(() => session.lifecycle.kind === 'live');
 		expect(session.frame.read(0)).toBe(0x11);
 
 		// Manual refresh stores ETag for A
@@ -1468,31 +1474,32 @@ describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and re
 		activeSessions.push(session);
 
 		session.connect();
-		await waitFor(() => session.status.kind === 'connected');
+		await waitFor(() => session.lifecycle.kind === 'live');
 
 		// Delayed HTTP refresh started before SSE error event
 		session.refresh();
 		await waitFor(() => pendingReleases.length === 1);
 		server.streams[0]?.sendEvent({ type: 'error', code: 'unreachable' });
-		await waitFor(() => session.status.kind === 'error');
+		await waitFor(() => session.lifecycle.kind === 'degraded');
 
 		pendingReleases.shift()?.();
 		await waitFor(() => !session.refreshing);
-		expect(session.status).toEqual({ kind: 'error', error: { code: 'unreachable' } });
+		expect(session.lifecycle).toMatchObject({ kind: 'degraded', error: { code: 'unreachable' } });
 		expect(session.frame.read(0)).toBe(0x10);
 
 		// Delayed HTTP refresh started before unexpected SSE stream EOF
-		session.retry();
-		await waitFor(() => server.streams.length === 2 && session.status.kind === 'connected');
+		await session.disconnect();
+		session.connect();
+		await waitFor(() => server.streams.length === 2 && session.lifecycle.kind === 'live');
 		session.refresh();
 		await waitFor(() => pendingReleases.length === 1);
 		server.streams[1]?.close();
-		await waitFor(() => session.status.kind === 'error' && !session.connected);
+		await waitFor(() => session.lifecycle.kind === 'idle');
 
 		pendingReleases.shift()?.();
-		await waitFor(() => !session.refreshing);
-		expect(session.status).toEqual({ kind: 'error', error: { code: 'disconnected' } });
-		expect(session.connected).toBe(false);
+		await waitFor(() => server.snapshotRequests.length === 2);
+		expect(session.refreshing).toBe(false);
+		expect(session.lifecycle).toEqual({ kind: 'idle', lastError: { code: 'disconnected' } });
 		expect(session.frame.read(0)).toBe(0x10);
 	});
 
@@ -1522,10 +1529,16 @@ describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and re
 			capturedAt: 1000,
 			data: encodeSnapshotBase64(snap)
 		});
-		await waitFor(() => session.status.kind === 'connected');
+		await waitFor(() => session.lifecycle.kind === 'live');
 
 		server.streams[0]?.sendEvent({ type: 'error', code: 'incomplete', detail: '4/16' });
-		await waitFor(() => session.status.kind === 'error');
+		await waitFor(() => session.lifecycle.kind === 'degraded');
+		expect(server.streams[0]?.isClosed()).toBe(false);
+		expect(session.controls).toEqual({
+			locked: true,
+			action: { kind: 'disconnect', enabled: true },
+			canRefresh: true
+		});
 
 		session.setIntervalMs(100);
 		await waitFor(() => server.streamRequests.length === 2);
@@ -1534,6 +1547,115 @@ describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and re
 		session.setRawLogEnabled(true);
 		await waitFor(() => server.streamRequests.length === 3);
 		expect(server.streamRequests[2]?.searchParams.get('raw')).toBe('1');
+
+		await session.disconnect();
+		await expect.poll(() => server.streams[2]?.isClosed(), { timeout: 1500 }).toBe(true);
+		expect(session.controls.locked).toBe(false);
+	});
+
+	it('ends a network attempt that fails before its first frame so the target can be edited and reconnected', async () => {
+		const snap = makeSnapshot(0x61);
+		const server = await startMockApiServer({
+			onStream: (_conn, res) => {
+				res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+			}
+		});
+		activeServers.push(server);
+		installRelativeApiFetch(server.baseUrl);
+
+		const session = createDeviceSession({
+			initialHost: '10.0.0.30',
+			initialSlot: '1',
+			serial: null
+		});
+		session.initBrowser();
+		activeSessions.push(session);
+
+		session.connect();
+		await waitFor(() => server.streams.length === 1);
+		server.streams[0]?.sendEvent({ type: 'error', code: 'timeout' });
+		await expect.poll(() => server.streams[0]?.isClosed(), { timeout: 1500 }).toBe(true);
+		expect(session.lifecycle).toEqual({ kind: 'idle', lastError: { code: 'timeout' } });
+		expect(session.controls).toEqual({
+			locked: false,
+			action: { kind: 'retry', enabled: true },
+			canRefresh: true
+		});
+		expectTypeOf<{
+			readonly locked: true;
+			readonly action: StartAction;
+			readonly canRefresh: boolean;
+		}>().not.toExtend<ConnectionControls>();
+		expectTypeOf<{
+			readonly locked: true;
+			readonly action: { readonly kind: 'disconnect'; readonly enabled: false };
+			readonly canRefresh: boolean;
+		}>().not.toExtend<ConnectionControls>();
+
+		session.setHost('10.0.0.31');
+		session.setSlot('3');
+		session.connect();
+		await waitFor(() => server.streams.length === 2);
+		expect(server.streamRequests[1]?.searchParams.get('host')).toBe('10.0.0.31');
+		expect(server.streamRequests[1]?.searchParams.get('slot')).toBe('3');
+		server.streams[1]?.sendEvent({
+			type: 'snapshot',
+			seq: 1,
+			capturedAt: 1000,
+			data: encodeSnapshotBase64(snap)
+		});
+		await waitFor(() => session.frame.read(0) === 0x61);
+		expect(session.lifecycle.kind).toBe('live');
+	});
+
+	it.each([
+		['host', (session: DeviceSession) => session.setHost('10.0.0.42')],
+		['slot', (session: DeviceSession) => session.setSlot('5')],
+		['port', (session: DeviceSession) => session.setPort('6001')],
+		['transport', (session: DeviceSession) => session.setMode('serial')]
+	])('abandons a pending disconnected refresh when the %s is edited', async (_field, edit) => {
+		const pending: Array<{ readonly aborted: () => boolean; readonly release: () => void }> = [];
+		const server = await startMockApiServer({
+			onSnapshot: (_req, _url, res) => {
+				let aborted = false;
+				res.on('close', () => {
+					if (!res.writableEnded) aborted = true;
+				});
+				pending.push({
+					aborted: () => aborted,
+					release: () => {
+						res.writeHead(200, {
+							'Content-Type': 'application/octet-stream',
+							ETag: '"s-stale"',
+							[HEADER_SNAPSHOT_SEQ]: '1',
+							[HEADER_SNAPSHOT_CAPTURED_AT]: '1000'
+						});
+						res.end(Buffer.from(makeSnapshot(0x70)));
+					}
+				});
+			}
+		});
+		activeServers.push(server);
+		installRelativeApiFetch(server.baseUrl);
+
+		const serial = {
+			getPorts: async () => [],
+			requestPort: async () => Promise.reject(new DOMException('cancelled', 'AbortError')),
+			addEventListener: () => undefined,
+			removeEventListener: () => undefined
+		} as unknown as Serial;
+		const session = createDeviceSession({ initialHost: '10.0.0.41', initialSlot: '2', serial });
+		session.initBrowser();
+		activeSessions.push(session);
+
+		session.refresh();
+		await waitFor(() => pending.length === 1);
+		edit(session);
+		await expect.poll(() => pending[0]?.aborted(), { timeout: 1500 }).toBe(true);
+		pending[0]?.release();
+		expect(session.refreshing).toBe(false);
+		expect(session.frame.hasData).toBe(false);
+		expect(session.loadedTarget).toBeNull();
 	});
 });
 
@@ -1591,9 +1713,9 @@ describe('DeviceSession serial 1-click connect', () => {
 		activeSessions.push(session);
 
 		session.connect();
-		expect(session.status).toEqual({ kind: 'connecting' });
+		expect(session.lifecycle.kind).toBe('connecting');
 
-		await waitFor(() => session.status.kind === 'connected');
+		await waitFor(() => session.lifecycle.kind === 'live');
 		expect(requestCount).toBe(1);
 		expect(session.ports).toHaveLength(1);
 		expect(session.ports[0]?.label).toBe('USB 1234:5678');
@@ -1613,10 +1735,10 @@ describe('DeviceSession serial 1-click connect', () => {
 		activeSessions.push(session);
 
 		session.connect();
-		expect(session.status).toEqual({ kind: 'connecting' });
+		expect(session.lifecycle.kind).toBe('connecting');
 
-		await waitFor(() => session.status.kind === 'idle');
-		expect(session.status).toEqual({ kind: 'idle' });
+		await waitFor(() => session.lifecycle.kind === 'idle');
+		expect(session.lifecycle).toEqual({ kind: 'idle', lastError: null });
 	});
 
 	it('defaults a fresh session to network transport even when Web Serial is available', () => {
@@ -1639,7 +1761,40 @@ describe('DeviceSession serial 1-click connect', () => {
 		expect(withSavedDefault.mode).toBe('network');
 	});
 
-	it('discards delayed tail row from a timed-out serial response so it never splices into retry', async () => {
+	it('ends a serial attempt whose first dump times out and closes the port', async () => {
+		let closes = 0;
+		const port = {
+			readable: new ReadableStream<Uint8Array>(),
+			writable: new WritableStream<Uint8Array>(),
+			getInfo: () => ({ usbVendorId: 0x1234, usbProductId: 0x5678 }),
+			open: async () => undefined,
+			close: async () => {
+				closes += 1;
+			}
+		} as unknown as SerialPort;
+		const serial = {
+			getPorts: async () => [port],
+			requestPort: async () => port,
+			addEventListener: () => undefined,
+			removeEventListener: () => undefined
+		} as unknown as Serial;
+
+		const session = createDeviceSession({ initialMode: 'serial', requestTimeoutMs: 40, serial });
+		session.initBrowser();
+		activeSessions.push(session);
+		await session.refreshPorts();
+
+		session.connect();
+		await expect.poll(() => closes, { timeout: 1500 }).toBe(1);
+		expect(session.lifecycle).toEqual({ kind: 'idle', lastError: { code: 'timeout' } });
+		expect(session.controls).toEqual({
+			locked: false,
+			action: { kind: 'retry', enabled: true },
+			canRefresh: false
+		});
+	});
+
+	it('discards a delayed tail row from a timed-out serial response so it never splices into the next poll', async () => {
 		const encoder = new TextEncoder();
 		let controller!: ReadableStreamDefaultController<Uint8Array>;
 		let writeCount = 0;
@@ -1661,6 +1816,12 @@ describe('DeviceSession serial 1-click connect', () => {
 			write() {
 				writeCount += 1;
 				if (writeCount === 1) {
+					for (let row = 0; row < 16; row += 1) {
+						controller.enqueue(formatRow(row, 0x11));
+					}
+					return;
+				}
+				if (writeCount === 2) {
 					for (let row = 0; row < 15; row += 1) {
 						controller.enqueue(formatRow(row, 0xaa));
 					}
@@ -1698,13 +1859,19 @@ describe('DeviceSession serial 1-click connect', () => {
 		await session.refreshPorts();
 
 		session.connect();
-		await waitFor(() => session.status.kind === 'error');
-		expect(session.status).toEqual({
-			kind: 'error',
+		await waitFor(() => session.frame.read(0x00) === 0x11);
+		await waitFor(() => session.lifecycle.kind === 'degraded');
+		expect(session.lifecycle).toMatchObject({
+			kind: 'degraded',
 			error: { code: 'incomplete', detail: '15/16' }
 		});
+		expect(session.controls).toEqual({
+			locked: true,
+			action: { kind: 'disconnect', enabled: true },
+			canRefresh: true
+		});
 
-		await waitFor(() => session.status.kind === 'connected');
+		await waitFor(() => session.lifecycle.kind === 'live');
 		expect(session.frame.read(0x00)).toBe(0x5b);
 		expect(session.frame.read(0xff)).toBe(0x5b);
 	});
@@ -1747,18 +1914,18 @@ describe('DeviceSession serial 1-click connect', () => {
 
 		session.selectPort(1);
 		session.connect();
-		await waitFor(() => session.status.kind === 'connected');
+		await waitFor(() => session.lifecycle.kind === 'live');
 		expect(session.frame.read(0)).toBe(0x22);
 		expect(portAOpens).toBe(0);
 
 		authorized = [portA];
 		for (const fn of listeners.get('disconnect') ?? []) fn();
-		await waitFor(() => session.status.kind === 'error');
-		expect(session.status).toEqual({ kind: 'error', error: { code: 'port-lost' } });
+		await waitFor(() => session.lifecycle.kind === 'idle');
+		expect(session.lifecycle).toEqual({ kind: 'idle', lastError: { code: 'port-lost' } });
 		expect(session.selectedPortIndex).toBe(-1);
 
-		session.retry();
-		await waitFor(() => requestPortCalls === 1 && session.status.kind === 'idle');
+		session.connect();
+		await waitFor(() => requestPortCalls === 1 && session.lifecycle.kind === 'idle');
 		expect(portAOpens).toBe(0);
 	});
 
@@ -1800,21 +1967,21 @@ describe('DeviceSession serial 1-click connect', () => {
 
 		session.selectPort(0);
 		session.connect();
-		await waitFor(() => session.status.kind === 'connected');
+		await waitFor(() => session.lifecycle.kind === 'live');
 		expect(session.frame.read(0)).toBe(0x11);
 		expect(portBOpens).toBe(0);
 
 		authorized = [portB];
 		for (const fn of listeners.get('disconnect') ?? []) fn();
-		await waitFor(() => session.status.kind === 'error');
-		expect(session.status).toEqual({ kind: 'error', error: { code: 'port-lost' } });
+		await waitFor(() => session.lifecycle.kind === 'idle');
+		expect(session.lifecycle).toEqual({ kind: 'idle', lastError: { code: 'port-lost' } });
 		expect(session.selectedPortIndex).toBe(-1);
 
 		await session.refreshPorts();
 		expect(session.selectedPortIndex).toBe(-1);
 
 		session.connect();
-		await waitFor(() => requestPortCalls === 1 && session.status.kind === 'idle');
+		await waitFor(() => requestPortCalls === 1 && session.lifecycle.kind === 'idle');
 		expect(portBOpens).toBe(0);
 
 		session.selectPort(0);

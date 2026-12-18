@@ -22,14 +22,14 @@
 	import { Input } from '$lib/components/ui/input';
 	import { cn } from '$lib/utils';
 	import type { DeviceSession } from './session.svelte';
-	import { formatSessionStatusLabel } from './status-labels';
+	import { formatLifecycleLabel, lifecycleTone } from './status-labels';
 	import { DEFAULT_POLL_INTERVAL_MS, POLL_INTERVALS, type PollIntervalMs } from './types';
 
 	let { session }: { session: DeviceSession } = $props();
 
 	let settingsOpen = $state(false);
 
-	let transportLocked = $derived(session.connected || session.status.kind === 'connecting');
+	let controls = $derived(session.controls);
 	let hostInvalid = $derived(
 		session.host.trim().length > 0 && normalizeDeviceHost(session.host) === null
 	);
@@ -39,21 +39,13 @@
 	let portInvalid = $derived(
 		session.port.trim().length > 0 && parseDevicePort(session.port) === null
 	);
-	let canConnect = $derived(
-		session.mode === 'network' ? session.networkTargetValid : session.serialSupported
-	);
-	let canRefresh = $derived(
-		session.mode === 'network'
-			? session.networkTargetValid && !session.refreshing && session.status.kind !== 'connecting'
-			: session.connected && !session.refreshing
-	);
-	let isError = $derived(session.status.kind === 'error');
-	let statusLabel = $derived(formatSessionStatusLabel(session.status));
+	let tone = $derived(lifecycleTone(session.lifecycle));
+	let isError = $derived(tone === 'error');
+	let statusLabel = $derived(formatLifecycleLabel(session.lifecycle));
 	let dotClass = $derived.by(() => {
-		const kind = session.status.kind;
-		if (kind === 'connected') return 'bg-primary';
-		if (kind === 'connecting') return 'bg-warning';
-		if (kind === 'error') return 'bg-destructive';
+		if (tone === 'live') return 'bg-primary';
+		if (tone === 'pending') return 'bg-warning';
+		if (tone === 'error') return 'bg-destructive';
 		return 'bg-muted-foreground/50';
 	});
 	let settingsTitle = $derived.by(() => {
@@ -91,11 +83,7 @@
 
 	function handleSubmit(event: SubmitEvent): void {
 		event.preventDefault();
-		if (transportLocked || !canConnect) return;
-		if (isError) {
-			session.retry();
-			return;
-		}
+		if (controls.locked || !controls.action.enabled) return;
 		session.connect();
 	}
 </script>
@@ -111,7 +99,7 @@
 					class="h-8 w-44 shrink-0 rounded-md border border-input bg-background px-2 text-xs text-foreground shadow-xs outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50"
 					aria-label="Serial port"
 					value={String(session.selectedPortIndex)}
-					disabled={transportLocked}
+					disabled={controls.locked}
 					onchange={handleSerialPortChange}
 				>
 					{#if session.ports.length === 0}
@@ -130,7 +118,7 @@
 					class={cn(buttonVariants({ variant: 'outline', size: 'icon-sm' }), 'shrink-0')}
 					aria-label="Add port"
 					title="Add port"
-					disabled={transportLocked}
+					disabled={controls.locked}
 					onclick={() => void session.addPort()}
 				>
 					<Plus />
@@ -144,7 +132,7 @@
 					aria-invalid={hostInvalid}
 					placeholder="10.0.0.1"
 					class="h-8 w-40 shrink-0 px-2 font-mono text-xs"
-					disabled={transportLocked}
+					disabled={controls.locked}
 					value={session.host}
 					oninput={(event) => session.setHost((event.currentTarget as HTMLInputElement).value)}
 					onblur={() => session.commitTargetConfig()}
@@ -156,7 +144,7 @@
 					aria-invalid={slotInvalid}
 					placeholder="1"
 					class="h-8 w-14 shrink-0 px-2 text-center font-mono text-xs tabular-nums"
-					disabled={transportLocked}
+					disabled={controls.locked}
 					value={session.slot}
 					oninput={(event) => session.setSlot((event.currentTarget as HTMLInputElement).value)}
 					onblur={() => session.commitTargetConfig()}
@@ -164,32 +152,7 @@
 			</div>
 		{/if}
 
-		{#if session.status.kind === 'connecting'}
-			<button
-				type="button"
-				data-testid="session-action"
-				class={cn(
-					buttonVariants({ variant: 'outline', size: 'sm' }),
-					'w-24 shrink-0 justify-center'
-				)}
-				onclick={() => void session.cancel()}
-			>
-				Cancel
-			</button>
-		{:else if isError}
-			<button
-				type="button"
-				data-testid="session-action"
-				class={cn(
-					buttonVariants({ variant: 'default', size: 'sm' }),
-					'w-24 shrink-0 justify-center'
-				)}
-				disabled={!canConnect}
-				onclick={() => session.retry()}
-			>
-				Retry
-			</button>
-		{:else if session.connected}
+		{#if controls.locked}
 			<button
 				type="button"
 				data-testid="session-action"
@@ -199,7 +162,11 @@
 				)}
 				onclick={() => void session.disconnect()}
 			>
-				Disconnect
+				{#if controls.action.kind === 'cancel'}
+					Cancel
+				{:else}
+					Disconnect
+				{/if}
 			</button>
 		{:else}
 			<button
@@ -209,9 +176,13 @@
 					buttonVariants({ variant: 'default', size: 'sm' }),
 					'w-24 shrink-0 justify-center'
 				)}
-				disabled={!canConnect}
+				disabled={!controls.action.enabled}
 			>
-				Connect
+				{#if controls.action.kind === 'retry'}
+					Retry
+				{:else}
+					Connect
+				{/if}
 			</button>
 		{/if}
 	</form>
@@ -223,7 +194,7 @@
 		aria-label="Refresh"
 		title="Refresh"
 		class={cn(buttonVariants({ variant: 'outline', size: 'icon-sm' }), 'shrink-0')}
-		disabled={!canRefresh}
+		disabled={!controls.canRefresh}
 		onclick={() => session.refresh()}
 	>
 		<RefreshCw class={cn('size-3.5', session.refreshing && 'animate-spin')} />
@@ -267,7 +238,7 @@
 									'flex-1 justify-center'
 								)}
 								aria-pressed={session.mode === 'network'}
-								disabled={transportLocked}
+								disabled={controls.locked}
 								onclick={() => session.setMode('network')}
 							>
 								Network
@@ -283,7 +254,7 @@
 									'flex-1 justify-center'
 								)}
 								aria-pressed={session.mode === 'serial'}
-								disabled={transportLocked}
+								disabled={controls.locked}
 								onclick={() => session.setMode('serial')}
 							>
 								Serial
@@ -303,7 +274,7 @@
 							aria-invalid={portInvalid}
 							placeholder={String(DEFAULT_OGP_PORT)}
 							class="h-8 w-full px-2 font-mono text-xs tabular-nums"
-							disabled={transportLocked}
+							disabled={controls.locked}
 							value={session.port}
 							oninput={handlePortInput}
 							onblur={() => session.commitTargetConfig()}

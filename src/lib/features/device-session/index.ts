@@ -11,7 +11,13 @@ export {
 	type OpenDeviceStreamOptions,
 	type ServerClientErrorCode
 } from './server-client';
-export { formatSessionErrorLabel, formatSessionStatusLabel } from './status-labels';
+export {
+	deriveConnectionControls,
+	type ConnectionControls,
+	type StartAction,
+	type StopAction
+} from './controls';
+export { formatLifecycleLabel, formatSessionErrorLabel } from './status-labels';
 export {
 	formatFilenameTimestamp,
 	formatIsoTimestamp,
@@ -22,6 +28,7 @@ export {
 export {
 	DEFAULT_POLL_INTERVAL_MS,
 	POLL_INTERVALS,
+	type ConnectionLifecycle,
 	type DeviceSessionConfig,
 	type DeviceSessionOptions,
 	type DeviceTarget,
@@ -34,7 +41,6 @@ export {
 	type RegisterEventInput,
 	type SessionError,
 	type SessionErrorCode,
-	type SessionStatus,
 	type TransportMode,
 	type WriteOutcome
 } from './types';
