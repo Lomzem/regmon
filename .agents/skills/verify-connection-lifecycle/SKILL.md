@@ -62,7 +62,7 @@ Map the counterexample back to code with the coverage table, step by step.
 
 ## Coverage
 
-Last synced commit: 8e88b51
+Last synced commit: bf93335
 
 All functions are in `src/lib/features/device-session/session.svelte.ts` unless noted.
 
@@ -127,7 +127,7 @@ Bombadil covers the same functions end to end, plus `ConnectionControl.svelte`, 
 - `formTarget` stands for both the network form and the Serial selection. A port list in network mode changes the hidden Serial selection only, so `ListSettled` leaves `formTarget` alone there. `SetMode` keeps `formTarget`.
 - A port list's contents are any subset of {A, B}, chosen when it settles. When the selected port is missing in idle, the model selects the other port if present; the code may also clear the selection (`selectedPortIndex = -1`).
 - Not modeled, and so not checked by TLC:
-  - register writes (`writeRegister`): they are outside the lifecycle, settle on their own or at their deadline, and apply only to the loaded network target; `session.spec.ts` owns them;
+  - register writes (`writeRegister`): they are outside the lifecycle, settle on their own or at their deadline (the server's advertised write bound plus transport slack), and apply only to the loaded network target; `session.spec.ts` owns them, and `server.spec.ts` owns the advertised bound;
   - the Serial chooser and its port list inside `connectSerial` (`acquirePort` with no selected port); serial `Connect` always starts from a selected port;
   - a port list that changes the visible selection while a Serial port is still opening;
   - physical serial port closing after `endAttempt` (bounded teardown in `serial.ts`);
