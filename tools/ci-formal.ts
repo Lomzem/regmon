@@ -54,6 +54,14 @@ const TLC_RUNS: ReadonlyArray<{ readonly config: string; readonly expect: string
 	{
 		config: 'variants/no-refresh-abandon.cfg',
 		expect: 'Action property LoadedMatchesForm is violated'
+	},
+	{
+		config: 'variants/stale-same-label-refresh.cfg',
+		expect: 'Action property LoadedMatchesForm is violated'
+	},
+	{
+		config: 'variants/no-port-list-guard.cfg',
+		expect: 'Action property LateCompletionsInert is violated'
 	}
 ];
 
