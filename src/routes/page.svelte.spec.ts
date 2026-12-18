@@ -753,7 +753,9 @@ describe('Regmon page', () => {
 		expect(document.activeElement).toBe(input);
 		await expect.element(results.getByRole('option').first()).toBeVisible();
 
-		input.blur();
+		const host = page.getByLabelText('Host');
+		await userEvent.click(host);
+		await expect.element(host).toHaveFocus();
 		await expect.element(results).not.toBeInTheDocument();
 	});
 
