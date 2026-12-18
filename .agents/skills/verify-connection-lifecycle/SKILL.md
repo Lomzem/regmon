@@ -62,7 +62,7 @@ Map the counterexample back to code with the coverage table, step by step.
 
 ## Coverage
 
-Last synced commit: 2d04285
+Last synced commit: 9ebe805
 
 All functions are in `src/lib/features/device-session/session.svelte.ts` unless noted.
 
@@ -123,6 +123,7 @@ Bombadil covers the same functions end to end, plus `ConnectionControl.svelte`, 
 
 - Two targets (A, B) stand for every host/port/slot or serial port. One owned refresh, one chooser, and one current port list at a time; stale completions are tracked as per-target sets or one flag per kind, so several stale completions of one kind collapse into one. TLC explores 296,696 distinct states.
 - Each action is one synchronous JS turn. Effect `catchAllCause` plus `ensuring` in `connectSerial` count as one turn because no async boundary separates them.
+- In Serial mode `loadedTarget` stands for the port whose bytes are in the frame; the code keeps `loadedTarget = null` for Serial and labels nothing.
 - `formTarget` stands for both the network form and the Serial selection. A port list in network mode changes the hidden Serial selection only, so `ListSettled` leaves `formTarget` alone there. `SetMode` keeps `formTarget`.
 - A port list's contents are any subset of {A, B}, chosen when it settles. When the selected port is missing in idle, the model selects the other port if present; the code may also clear the selection (`selectedPortIndex = -1`).
 - Not modeled, and so not checked by TLC:
