@@ -830,8 +830,13 @@ describe('zero layout shift contract', () => {
 			await userEvent.keyboard('/');
 			const findInput = page.getByRole('combobox', { name: 'Find register' });
 			await userEvent.fill(findInput, 'LONG_ENUM');
+			const findResults = page.getByRole('listbox', { name: 'Search results' });
+			await expect
+				.element(findResults.getByRole('option', { selected: true }))
+				.toHaveTextContent('0x03');
 			await check('find open with matches', true, true);
-			await userEvent.keyboard('{Enter}');
+			await userEvent.type(findInput, '{Enter}');
+			await expect.element(findResults).not.toBeInTheDocument();
 			await expect.element(page.getByTestId('register-inspector')).toHaveTextContent('0x03');
 			await check('find select match and close', true, true);
 
