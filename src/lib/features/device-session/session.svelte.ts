@@ -941,17 +941,18 @@ export class DeviceSession {
 				if (this.networkAbort === controller) this.networkAbort = null;
 			},
 			(cause: unknown) => {
-				if (this.networkAbort === controller) this.networkAbort = null;
 				if (
 					this.disposed ||
 					generation !== this.generation ||
 					streamGen !== this.streamGeneration ||
 					controller.signal.aborted
 				) {
+					if (this.networkAbort === controller) this.networkAbort = null;
 					return;
 				}
 				const { error, raw } = errorFromServerFailure(cause);
 				if (raw && raw.length > 0) this.log.append(raw, Date.now(), 'err');
+				// The session still owns the controller here, so endAttempt aborts it.
 				void this.endAttempt(error);
 			}
 		);

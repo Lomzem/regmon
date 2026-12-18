@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { afterEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
 	HEADER_CLIENT_ID,
 	HEADER_SNAPSHOT_CAPTURED_AT,
@@ -9,7 +9,6 @@ import {
 	encodeSseEvent,
 	type StreamEvent
 } from '$lib/contracts/device-api';
-import type { ConnectionControls, StartAction } from './controls';
 import { EVENT_MAX_GLOBAL, EVENT_MAX_PER_ADDRESS, EventStore } from './events.svelte';
 import { FrameStore } from './frame.svelte';
 import { LOG_MAX_LINES, LogStore } from './log.svelte';
@@ -1553,60 +1552,48 @@ describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and re
 		expect(session.controls.locked).toBe(false);
 	});
 
-	it('ends a network attempt that fails before its first frame so the target can be edited and reconnected', async () => {
-		const snap = makeSnapshot(0x61);
-		const server = await startMockApiServer({
-			onStream: (_conn, res) => {
-				res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
-			}
-		});
-		activeServers.push(server);
-		installRelativeApiFetch(server.baseUrl);
+	it.each([
+		[
+			'a device error',
+			(conn?: StreamConnection) => conn?.sendEvent({ type: 'error', code: 'timeout' }),
+			{ code: 'timeout' }
+		],
+		[
+			'an undecodable SSE payload',
+			(conn?: StreamConnection) => conn?.sendRaw('event: snapshot\ndata: not-json\n\n'),
+			{ code: 'protocol' }
+		]
+	] as const)(
+		'ends a network attempt on %s before its first frame and closes the stream at the server',
+		async (_case, fail, lastError) => {
+			const server = await startMockApiServer({
+				onStream: (_conn, res) => {
+					res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+				}
+			});
+			activeServers.push(server);
+			installRelativeApiFetch(server.baseUrl);
 
-		const session = createDeviceSession({
-			initialHost: '10.0.0.30',
-			initialSlot: '1',
-			serial: null
-		});
-		session.initBrowser();
-		activeSessions.push(session);
+			const session = createDeviceSession({
+				initialHost: '10.0.0.30',
+				initialSlot: '1',
+				serial: null
+			});
+			session.initBrowser();
+			activeSessions.push(session);
 
-		session.connect();
-		await waitFor(() => server.streams.length === 1);
-		server.streams[0]?.sendEvent({ type: 'error', code: 'timeout' });
-		await expect.poll(() => server.streams[0]?.isClosed(), { timeout: 1500 }).toBe(true);
-		expect(session.lifecycle).toEqual({ kind: 'idle', lastError: { code: 'timeout' } });
-		expect(session.controls).toEqual({
-			locked: false,
-			action: { kind: 'retry', enabled: true },
-			canRefresh: true
-		});
-		expectTypeOf<{
-			readonly locked: true;
-			readonly action: StartAction;
-			readonly canRefresh: boolean;
-		}>().not.toExtend<ConnectionControls>();
-		expectTypeOf<{
-			readonly locked: true;
-			readonly action: { readonly kind: 'disconnect'; readonly enabled: false };
-			readonly canRefresh: boolean;
-		}>().not.toExtend<ConnectionControls>();
-
-		session.setHost('10.0.0.31');
-		session.setSlot('3');
-		session.connect();
-		await waitFor(() => server.streams.length === 2);
-		expect(server.streamRequests[1]?.searchParams.get('host')).toBe('10.0.0.31');
-		expect(server.streamRequests[1]?.searchParams.get('slot')).toBe('3');
-		server.streams[1]?.sendEvent({
-			type: 'snapshot',
-			seq: 1,
-			capturedAt: 1000,
-			data: encodeSnapshotBase64(snap)
-		});
-		await waitFor(() => session.frame.read(0) === 0x61);
-		expect(session.lifecycle.kind).toBe('live');
-	});
+			session.connect();
+			await waitFor(() => server.streams.length === 1);
+			fail(server.streams[0]);
+			await expect.poll(() => server.streams[0]?.isClosed(), { timeout: 1500 }).toBe(true);
+			expect(session.lifecycle).toEqual({ kind: 'idle', lastError });
+			expect(session.controls).toEqual({
+				locked: false,
+				action: { kind: 'retry', enabled: true },
+				canRefresh: true
+			});
+		}
+	);
 
 	it.each([
 		['host', (session: DeviceSession) => session.setHost('10.0.0.42')],

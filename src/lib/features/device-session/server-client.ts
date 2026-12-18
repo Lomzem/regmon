@@ -274,15 +274,20 @@ export async function openDeviceStream(
 	}
 
 	const reader = response.body.getReader();
-	const cancelOnAbort = (): void => {
-		void reader.cancel().then(
+	const cancelReader = (): Promise<void> =>
+		reader.cancel().then(
 			() => undefined,
 			() => undefined
 		);
+	const cancelOnAbort = (): void => {
+		void cancelReader();
 	};
 	options.signal.addEventListener('abort', cancelOnAbort, { once: true });
 
-	await consumeSseReader(reader, options.signal, options.onEvent).finally(() => {
+	// Every exit (abort, EOF, read failure, undecodable payload) cancels the body so the server
+	// sees the stream close, then drops the listener and the lock.
+	await consumeSseReader(reader, options.signal, options.onEvent).finally(async () => {
+		await cancelReader();
 		options.signal.removeEventListener('abort', cancelOnAbort);
 		Effect.runSync(Effect.ignore(Effect.try(() => reader.releaseLock())));
 	});
