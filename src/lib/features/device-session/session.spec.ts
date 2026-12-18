@@ -1978,6 +1978,43 @@ describe('DeviceSession serial 1-click connect', () => {
 		expect(session.selectedPortIndex).toBe(1);
 	});
 
+	it('keeps a manual port selection made while the list for a granted port is still loading', async () => {
+		const portA = makeFakeSerialPort(0x11);
+		const portB = makeFakeSerialPort(0x22);
+		let authorized: SerialPort[] = [portA];
+		const held: { release: (() => void) | null } = { release: null };
+		let holdLists = false;
+		const serial = {
+			getPorts: () => {
+				if (!holdLists) return Promise.resolve(authorized);
+				return new Promise<SerialPort[]>((resolve) => {
+					held.release = () => resolve(authorized);
+				});
+			},
+			requestPort: async () => {
+				authorized = [portA, portB];
+				holdLists = true;
+				return portB;
+			},
+			addEventListener: () => undefined,
+			removeEventListener: () => undefined
+		} as unknown as Serial;
+
+		const session = createDeviceSession({ initialMode: 'serial', serial });
+		session.initBrowser();
+		activeSessions.push(session);
+		await session.refreshPorts();
+		expect(session.selectedPortIndex).toBe(0);
+
+		const added = session.addPort();
+		await waitFor(() => held.release !== null);
+		session.selectPort(0);
+		held.release?.();
+		await added;
+		expect(session.ports).toHaveLength(2);
+		expect(session.selectedPortIndex).toBe(0);
+	});
+
 	it('clears selectedPortIndex instead of silently switching to another identical VID:PID port on disconnect', async () => {
 		let portAOpens = 0;
 		const portA = makeFakeSerialPort(0x11);

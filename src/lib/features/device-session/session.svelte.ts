@@ -422,6 +422,7 @@ export class DeviceSession {
 		this.selectedPortIndex = index >= 0 && index < this.ports.length ? index : -1;
 		this.activeSerialPort = null;
 		this.suppressAutoPortSelect = false;
+		this.pendingPortSelect = null;
 	}
 
 	/** Applies the result only if no newer list was requested and the generation is unchanged. */
