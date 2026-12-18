@@ -34,8 +34,9 @@ export interface SessionError {
  * SSE block that does not parse), and Serial port loss end the attempt and return to idle with
  * `lastError`, so the form unlocks and offers Retry.
  *
- * Register writes are not owned by the lifecycle. No transition aborts one; each write settles with
- * its server outcome while its loaded target is unchanged.
+ * Register writes are not owned by the lifecycle. No transition aborts one. A write always settles
+ * (its owning request releases the address), but its local effects (frame byte, event, displayed
+ * outcome) apply only while the loaded target is non-null, network, and equal to the write's target.
  */
 export type ConnectionLifecycle =
 	| { readonly kind: 'idle'; readonly lastError: SessionError | null }

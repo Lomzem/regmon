@@ -1161,7 +1161,7 @@ describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and re
 		expect(server.writeRequests).toHaveLength(writesBefore);
 	});
 
-	it('lets a register write in flight across Disconnect keep its pending marker and settle with its server outcome', async () => {
+	it('lets a register write in flight across Disconnect settle, and applies its result only to the target still loaded', async () => {
 		let releaseWrite: () => void = () => undefined;
 		const server = await startMockApiServer({
 			onStream: (conn, res) => {
@@ -1193,11 +1193,13 @@ describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and re
 		activeServers.push(server);
 		installRelativeApiFetch(server.baseUrl);
 
-		const session = createDeviceSession({
-			initialHost: '10.0.0.21',
-			initialSlot: '1',
-			serial: null
-		});
+		const serial = {
+			getPorts: async () => [],
+			requestPort: async () => Promise.reject(new DOMException('cancelled', 'AbortError')),
+			addEventListener: () => undefined,
+			removeEventListener: () => undefined
+		} as unknown as Serial;
+		const session = createDeviceSession({ initialHost: '10.0.0.21', initialSlot: '1', serial });
 		session.initBrowser();
 		activeSessions.push(session);
 
@@ -1218,6 +1220,20 @@ describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and re
 		expect(session.getWriteOutcome(0x04)).toMatchObject({ status: 'ok', reported: 0xaa });
 		expect(session.frame.read(0x04)).toBe(0xaa);
 		expect(session.hasPendingWrite(0x04)).toBe(false);
+
+		// A write that completes after a transport change has no loaded target to apply to.
+		const orphan = session.writeRegister(0x05, 0xbb, 0xff);
+		await waitFor(() => server.writeRequests.length === 2);
+		session.setMode('serial');
+		expect(session.loadedTarget).toBeNull();
+		releaseWrite();
+		await expect(orphan).resolves.toMatchObject({
+			status: 'error',
+			error: { code: 'disconnected' }
+		});
+		expect(session.frame.read(0x05)).toBe(0x15);
+		expect(session.getWriteOutcome(0x05)).toBeNull();
+		expect(session.hasPendingWrite(0x05)).toBe(false);
 	});
 
 	it('restarts SSE on interval and rawLogEnabled changes without clearing frame or flickering idle', async () => {

@@ -523,12 +523,9 @@ export class DeviceSession {
 			this.clearPendingWrite(address);
 		}
 
-		// A write outlives lifecycle transitions; only a change of loaded target discards its result.
-		if (
-			this.disposed ||
-			controller.signal.aborted ||
-			(this.lastTargetKey !== null && this.lastTargetKey !== targetKey)
-		) {
+		// Settlement above is unconditional; applying the result locally needs the request's target
+		// to still be the loaded network target. Lifecycle transitions alone never discard it.
+		if (controller.signal.aborted || !this.isLoadedNetworkTarget(targetKey)) {
 			return {
 				status: 'error',
 				address,
@@ -561,6 +558,15 @@ export class DeviceSession {
 		this.log.dispose();
 		this.abortWriteHandles();
 		void this.disconnect();
+	}
+
+	private isLoadedNetworkTarget(targetKey: string): boolean {
+		return (
+			!this.disposed &&
+			this.mode === 'network' &&
+			this.loadedTarget !== null &&
+			canonicalTargetKey(this.loadedTarget) === targetKey
+		);
 	}
 
 	private canEditTarget(): boolean {
