@@ -1,67 +1,28 @@
 /// <reference types="bun" />
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { connect } from 'node:net';
 import { join, resolve } from 'node:path';
-import { Either } from 'effect';
 import { chromium, type Browser } from 'playwright';
 import { HEADER_SNAPSHOT_SEQ } from '../src/lib/contracts/device-api';
 import { RegisterDumpAssembler } from '../src/lib/contracts/register-dump';
 import { bytesToHex, formatHexByte } from '../src/lib/contracts/register-values';
 import {
-	OGP_CONTROLLER_ADDR,
-	OGP_KIND_ADMISSION_REQ,
-	OGP_KIND_ADMISSION_RES,
-	OGP_KIND_COMMAND_ACK,
-	OGP_KIND_COMMAND_REQ,
-	OGP_KIND_PRINT,
-	OgpFrameDecoder,
-	encodeOgpFrame
-} from '../src/lib/features/device-server/ogp';
+	FPGARA_FIXTURE,
+	ackFrame,
+	printFrame,
+	startFpgaraMock,
+	startMockOgpServer,
+	type MockOgpTargetServer
+} from './ogp-peers';
+import { readReadyUrl } from './server-process';
 
 const ROOT_DIR = resolve(process.cwd());
 const SERVER_BUNDLE_PATH = join(ROOT_DIR, 'dist', 'server.js');
 const BUILD_DIR = join(ROOT_DIR, 'build');
-const FPGARA_FIXTURE = readFileSync(join(ROOT_DIR, 'examples', 'fpgara_output.txt'), 'utf8');
 const FPGARA_EXPECTED_BYTES = new RegisterDumpAssembler().push(FPGARA_FIXTURE)[0];
 const FPGARA_EXPECTED_HEX = bytesToHex(FPGARA_EXPECTED_BYTES);
 const REG_READ_BYTES = Uint8Array.from({ length: 256 }, (_, index) => ((index * 7) ^ 0x5a) & 0xff);
 const REG_READ_EXPECTED_HEX = bytesToHex(REG_READ_BYTES);
-
-interface MockSocketData {
-	readonly decoder: OgpFrameDecoder;
-}
-
-interface MockOgpTargetServer {
-	readonly port: number;
-	readonly commands: string[];
-	readonly connectionCount: () => number;
-	readonly stop: () => void;
-}
-
-function peerFrame(source: number, kind: number, payload: Uint8Array): Uint8Array {
-	const frame = Either.getOrThrow(encodeOgpFrame(1, kind, payload));
-	frame[4] = source & 0xff;
-	return frame;
-}
-
-function printFrame(slot: number, text: string): Uint8Array {
-	const encoded = new TextEncoder().encode(text);
-	const payload = new Uint8Array(encoded.length + 1);
-	payload.set(encoded, 0);
-	return peerFrame(OGP_CONTROLLER_ADDR + slot, OGP_KIND_PRINT, payload);
-}
-
-function ackFrame(slot: number, code = 0): Uint8Array {
-	return peerFrame(OGP_CONTROLLER_ADDR + slot, OGP_KIND_COMMAND_ACK, new Uint8Array([code]));
-}
-
-function admissionOkFrame(): Uint8Array {
-	return peerFrame(
-		OGP_CONTROLLER_ADDR,
-		OGP_KIND_ADMISSION_RES,
-		new Uint8Array([0, 0xff, 3, 2, 0, 1])
-	);
-}
 
 function ensureBuildArtifacts(): { readonly bundleBytes: number; readonly indexBrBytes: number } {
 	const indexHtml = join(BUILD_DIR, 'index.html');
@@ -82,65 +43,6 @@ function ensureBuildArtifacts(): { readonly bundleBytes: number; readonly indexB
 		throw new Error('Build artifacts are empty');
 	}
 	return { bundleBytes, indexBrBytes };
-}
-
-function startMockOgpServer(
-	onCommand: (commandText: string, write: (bytes: Uint8Array) => void) => void
-): MockOgpTargetServer {
-	let tcpConnections = 0;
-	const commands: string[] = [];
-
-	const listener = Bun.listen<MockSocketData>({
-		hostname: '127.0.0.1',
-		port: 0,
-		socket: {
-			binaryType: 'uint8array',
-			open(socket) {
-				tcpConnections += 1;
-				socket.data = { decoder: new OgpFrameDecoder() };
-			},
-			data(socket, chunk) {
-				const decoded = socket.data.decoder.push(chunk);
-				if (Either.isLeft(decoded)) return;
-				for (const message of decoded.right) {
-					if (message.kind === OGP_KIND_ADMISSION_REQ) {
-						socket.write(admissionOkFrame());
-						continue;
-					}
-					if (message.kind !== OGP_KIND_COMMAND_REQ) continue;
-					const end = message.payload[message.payload.length - 1] === 0 ? -1 : undefined;
-					const commandText = new TextDecoder().decode(message.payload.slice(0, end));
-					commands.push(commandText);
-					onCommand(commandText, (bytes) => {
-						socket.write(bytes);
-					});
-				}
-			}
-		}
-	});
-
-	return {
-		port: listener.port,
-		commands,
-		connectionCount: () => tcpConnections,
-		stop: () => listener.stop(true)
-	};
-}
-
-function startFpgaraMock(slot: number, delayMs = 0): MockOgpTargetServer {
-	const splitAt = Math.floor(FPGARA_FIXTURE.length / 2);
-	return startMockOgpServer((_commandText, write) => {
-		const sendDump = (): void => {
-			write(printFrame(slot, FPGARA_FIXTURE.slice(0, splitAt)));
-			write(printFrame(slot, FPGARA_FIXTURE.slice(splitAt)));
-			write(ackFrame(slot, 0));
-		};
-		if (delayMs > 0) {
-			setTimeout(sendDump, delayMs);
-			return;
-		}
-		sendDump();
-	});
 }
 
 function formatHexDump(bytes: Uint8Array): string {
@@ -196,31 +98,6 @@ function startRegReadMock(slot: number): MockOgpTargetServer {
 		);
 		write(ackFrame(slot, 0));
 	});
-}
-
-async function readReadyUrl(stream: ReadableStream<Uint8Array>): Promise<string> {
-	const reader = stream.getReader();
-	const decoder = new TextDecoder();
-	let buffer = '';
-
-	const timer = setTimeout(() => {
-		void reader.cancel();
-	}, 5_000);
-
-	for (;;) {
-		const step = await reader.read();
-		if (step.done) break;
-		buffer += decoder.decode(step.value, { stream: true });
-		const match = /^READY\s+(http:\/\/127\.0\.0\.1:\d+)/m.exec(buffer);
-		if (match) {
-			clearTimeout(timer);
-			void reader.cancel();
-			return match[1];
-		}
-	}
-
-	clearTimeout(timer);
-	throw new Error(`Server did not emit READY URL; output=${JSON.stringify(buffer)}`);
 }
 
 function sendRawHttp(port: number, rawRequest: string): Promise<string> {
