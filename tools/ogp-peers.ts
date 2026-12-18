@@ -20,6 +20,7 @@ export const FPGARA_FIXTURE = readFileSync(
 
 interface MockSocketData {
 	readonly decoder: OgpFrameDecoder;
+	readonly connection: number;
 }
 
 export interface MockOgpTargetServer {
@@ -35,6 +36,11 @@ export interface PeerAddress {
 }
 
 const LOOPBACK_ANY_PORT: PeerAddress = { hostname: '127.0.0.1', port: 0 };
+
+export interface MockOgpOptions {
+	/** Delay before answering the handshake on the given TCP connection (1 is the first). */
+	readonly admissionDelayMs?: (connection: number) => number;
+}
 
 function peerFrame(source: number, kind: number, payload: Uint8Array): Uint8Array {
 	const frame = Either.getOrThrow(encodeOgpFrame(1, kind, payload));
@@ -63,10 +69,17 @@ function admissionOkFrame(): Uint8Array {
 
 export function startMockOgpServer(
 	onCommand: (commandText: string, write: (bytes: Uint8Array) => void) => void,
-	address: PeerAddress = LOOPBACK_ANY_PORT
+	address: PeerAddress = LOOPBACK_ANY_PORT,
+	options: MockOgpOptions = {}
 ): MockOgpTargetServer {
 	let tcpConnections = 0;
 	const commands: string[] = [];
+
+	const admit = (socket: Bun.Socket<MockSocketData>): void => {
+		const delayMs = options.admissionDelayMs?.(socket.data.connection) ?? 0;
+		if (delayMs === 0) socket.write(admissionOkFrame());
+		else setTimeout(() => socket.write(admissionOkFrame()), delayMs);
+	};
 
 	const listener = Bun.listen<MockSocketData>({
 		hostname: address.hostname,
@@ -75,14 +88,14 @@ export function startMockOgpServer(
 			binaryType: 'uint8array',
 			open(socket) {
 				tcpConnections += 1;
-				socket.data = { decoder: new OgpFrameDecoder() };
+				socket.data = { decoder: new OgpFrameDecoder(), connection: tcpConnections };
 			},
 			data(socket, chunk) {
 				const decoded = socket.data.decoder.push(chunk);
 				if (Either.isLeft(decoded)) return;
 				for (const message of decoded.right) {
 					if (message.kind === OGP_KIND_ADMISSION_REQ) {
-						socket.write(admissionOkFrame());
+						admit(socket);
 						continue;
 					}
 					if (message.kind !== OGP_KIND_COMMAND_REQ) continue;
