@@ -5,13 +5,7 @@
 	"options": {
 		"typeAware": true
 	},
-	"ignorePatterns": [
-		".svelte-kit/**",
-		"build/**",
-		"dist/**",
-		"coverage/**",
-		"formal/bombadil/vendor/**"
-	],
+	"ignorePatterns": [".svelte-kit/**", "build/**", "dist/**", "coverage/**"],
 	"rules": {
 		"eslint/max-depth": ["error", { "max": 2 }],
 		"regmon/no-try": "error",

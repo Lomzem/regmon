@@ -90,12 +90,10 @@ jobs:
           key: ${{ runner.os }}-playwright-${{ hashFiles('bun.lock') }}
           restore-keys: |
             ${{ runner.os }}-playwright-
-      - name: Cache pinned formal tools
+      - name: Cache pinned TLA+ tools
         uses: actions/cache@v4
         with:
-          path: |
-            .cache/formal/tla2tools-1.8.0.jar
-            .cache/formal/bombadil-0.9.0-x86_64-linux
+          path: .cache/formal/tla2tools-1.8.0.jar
           key: ${{ runner.os }}-formal-${{ hashFiles('tools/ci-formal.ts') }}
       - name: Install dependencies
         run: bun install --frozen-lockfile

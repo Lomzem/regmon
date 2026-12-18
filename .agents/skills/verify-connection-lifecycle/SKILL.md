@@ -30,7 +30,7 @@ The lifecycle contract on `ConnectionLifecycle` in `types.ts` is what the model 
 
 ## Run
 
-`bun run ci:formal` runs everything: TLC on the fixed model, TLC on every broken variant (each must fail on its own property), `bun run build`, then Bombadil for 60 s against the built server. It needs `java` on `PATH` or `JAVA_HOME`, and x86_64 Linux. It downloads SHA-256-pinned `tla2tools.jar` 1.8.0 and `bombadil` 0.9.0 into `.cache/formal/`. Logs and the Bombadil trace land in `.cache/formal/out/`.
+`bun run ci:formal` runs everything: TLC on the fixed model, TLC on every broken variant (each must fail on its own property), `bun run build`, then Bombadil for 60 s against the built server. It needs `java` 11+ on `PATH`, or `JAVA_HOME` set to the JRE or JDK root (the directory that contains `bin/`). It downloads the SHA-256-pinned `tla2tools.jar` 1.8.0 into `.cache/formal/`. Bombadil runs from the exact-pinned `@antithesishq/bombadil` 0.9.0 devDependency (`bun.lock` holds its integrity hash) on linux-x64, linux-arm64, or darwin-arm64. Logs and the Bombadil trace land in `.cache/formal/out/`.
 
 - `bun run ci:formal tlc` runs only TLC, in about 20 s. Use it on every edit of the model.
 - `bun run ci:formal bombadil --time-limit 120` runs only Bombadil, for longer.

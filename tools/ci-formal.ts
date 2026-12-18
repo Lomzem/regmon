@@ -1,5 +1,5 @@
 /// <reference types="bun" />
-import { chmodSync, existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { chromium } from 'playwright';
 import { startFpgaraMock, startSilentTarget } from './ogp-peers';
@@ -14,21 +14,19 @@ interface PinnedTool {
 	readonly file: string;
 	readonly url: string;
 	readonly sha256: string;
-	readonly executable: boolean;
 }
 
 const TLA_TOOLS: PinnedTool = {
 	file: 'tla2tools-1.8.0.jar',
 	url: 'https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar',
-	sha256: 'b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7',
-	executable: false
+	sha256: 'b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7'
 };
 
-const BOMBADIL: PinnedTool = {
-	file: 'bombadil-0.9.0-x86_64-linux',
-	url: 'https://github.com/antithesishq/bombadil/releases/download/v0.9.0/bombadil-x86_64-linux',
-	sha256: '8c5d4a2963a2856931f3251630c5627b8b5e84cd1c5f02f0198f6db23c00b7a4',
-	executable: true
+/** Bombadil comes from the exact-pinned `@antithesishq/bombadil` devDependency; bun.lock holds its integrity hash. */
+const BOMBADIL_BINARIES: Readonly<Record<string, string>> = {
+	'linux-x64': 'bombadil-linux-x64',
+	'linux-arm64': 'bombadil-linux-arm64',
+	'darwin-arm64': 'bombadil-darwin-arm64'
 };
 
 /** The fixed model must pass. Each variant reintroduces one fault and must fail on its property. */
@@ -107,17 +105,24 @@ async function ensurePinned(tool: PinnedTool): Promise<string> {
 	}
 	const partial = `${path}.partial`;
 	writeFileSync(partial, bytes);
-	if (tool.executable) chmodSync(partial, 0o755);
 	renameSync(partial, path);
 	return path;
 }
 
 function resolveJava(): string {
 	const javaHome = process.env.JAVA_HOME;
-	if (javaHome && existsSync(join(javaHome, 'bin', 'java'))) return join(javaHome, 'bin', 'java');
+	if (javaHome) {
+		const java = join(javaHome, 'bin', 'java');
+		if (existsSync(java)) return java;
+		throw new Error(
+			`JAVA_HOME=${javaHome} has no bin/java. Set JAVA_HOME to the JRE or JDK root (the directory that contains bin/), not to bin/ itself.`
+		);
+	}
 	const onPath = Bun.which('java');
 	if (onPath) return onPath;
-	throw new Error('TLC needs Java 11+: put `java` on PATH or set JAVA_HOME.');
+	throw new Error(
+		'TLC needs Java 11+: put `java` on PATH or set JAVA_HOME to the JRE or JDK root (the directory that contains bin/).'
+	);
 }
 
 async function runLogged(cmd: readonly string[], logPath: string, cwd = ROOT_DIR) {
@@ -180,11 +185,20 @@ function chromeExecutable(): string {
 	return process.env.CHROME ?? chromium.executablePath();
 }
 
-async function runBombadil(options: Options): Promise<boolean> {
-	if (process.platform !== 'linux' || process.arch !== 'x64') {
-		throw new Error('The pinned Bombadil binary is x86_64 Linux only.');
+function resolveBombadil(): string {
+	const binary = BOMBADIL_BINARIES[`${process.platform}-${process.arch}`];
+	if (binary === undefined) {
+		throw new Error(
+			`@antithesishq/bombadil has no binary for ${process.platform}-${process.arch}.`
+		);
 	}
-	const bombadil = await ensurePinned(BOMBADIL);
+	const path = join(ROOT_DIR, 'node_modules', '@antithesishq', 'bombadil', 'binaries', binary);
+	if (!existsSync(path)) throw new Error(`Missing ${path}: run \`bun install\`.`);
+	return path;
+}
+
+async function runBombadil(options: Options): Promise<boolean> {
+	const bombadil = resolveBombadil();
 	process.env.CHROME = chromeExecutable();
 	if (options.build) {
 		const build = await runLogged(

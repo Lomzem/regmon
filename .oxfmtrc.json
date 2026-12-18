@@ -9,12 +9,5 @@
 		"stylesheet": "./src/routes/layout.css",
 		"functions": ["cn", "clsx", "cva", "tv"]
 	},
-	"ignorePatterns": [
-		".svelte-kit/**",
-		"build/**",
-		"dist/**",
-		"coverage/**",
-		"formal/bombadil/vendor/**",
-		"examples/**"
-	]
+	"ignorePatterns": [".svelte-kit/**", "build/**", "dist/**", "coverage/**", "examples/**"]
 }
