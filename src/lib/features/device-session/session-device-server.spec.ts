@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { resolve } from 'node:path';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { createDeviceSession, type DeviceSession } from './session.svelte';
@@ -9,6 +9,8 @@ import { createDeviceSession, type DeviceSession } from './session.svelte';
 // Every device answer comes at 0.9 x the server's OGP timeout, so each step meets the server's bound.
 const SERVER_TIMEOUT_MS = 800;
 const DEVICE_DELAY_MS = 720;
+const READY_TIMEOUT_MS = 5000;
+const STOP_TIMEOUT_MS = 1000;
 
 interface RealDeviceStack {
 	readonly url: string;
@@ -16,11 +18,15 @@ interface RealDeviceStack {
 	readonly slowPort: number;
 	/** Never answers a write to 0x08; answers the handshake of every later connection after the delay. */
 	readonly reconnectPort: number;
-	close(): Promise<void>;
 }
 
-/** Starts the real device server and two OGP peers in a Bun child. */
-function startRealDeviceStack(): Promise<RealDeviceStack> {
+/**
+ * Starts the real device server and two OGP peers in a Bun child. `onSpawn` receives the child's
+ * stop function as soon as it exists, before readiness.
+ */
+function startRealDeviceStack(
+	onSpawn: (stop: () => Promise<void>) => void
+): Promise<RealDeviceStack> {
 	const root = process.cwd();
 	const script = `
 		import { startDeviceServer } from ${JSON.stringify(resolve(root, 'src/lib/features/device-server/http-server.ts'))};
@@ -44,28 +50,47 @@ function startRealDeviceStack(): Promise<RealDeviceStack> {
 		process.stdin.once('end', () => { server.stop(); slow.stop(); reconnect.stop(); process.exit(0); });
 	`;
 	const child = spawn('bun', ['-e', script], { cwd: root, stdio: ['pipe', 'pipe', 'pipe'] });
+	// Cleanup is owned from the moment the child exists, so a stalled or failed setup cannot leak it.
+	onSpawn(() => stopChild(child));
 	let stderr = '';
 	child.stderr.on('data', (chunk: Buffer) => {
 		stderr += chunk.toString('utf8');
 	});
-	const close = (): Promise<void> =>
-		new Promise((resolveClose) => {
-			if (child.exitCode !== null) return resolveClose();
-			child.once('close', () => resolveClose());
-			child.stdin.end();
-		});
 	return new Promise((resolveStack, rejectStack) => {
+		const readyTimer = setTimeout(
+			() =>
+				rejectStack(new Error(`device stack not ready within ${READY_TIMEOUT_MS} ms: ${stderr}`)),
+			READY_TIMEOUT_MS
+		);
 		let stdout = '';
 		child.stdout.on('data', (chunk: Buffer) => {
 			stdout += chunk.toString('utf8');
 			const newline = stdout.indexOf('\n');
 			if (newline === -1) return;
-			const ready = JSON.parse(stdout.slice(0, newline)) as Omit<RealDeviceStack, 'close'>;
-			resolveStack({ ...ready, close });
+			clearTimeout(readyTimer);
+			resolveStack(JSON.parse(stdout.slice(0, newline)) as RealDeviceStack);
 		});
-		child.once('close', (code) =>
-			rejectStack(new Error(`device stack exited (${String(code)}): ${stderr}`))
-		);
+		child.once('error', (error) => {
+			clearTimeout(readyTimer);
+			rejectStack(error);
+		});
+		child.once('exit', (code) => {
+			clearTimeout(readyTimer);
+			rejectStack(new Error(`device stack exited (${String(code)}): ${stderr}`));
+		});
+	});
+}
+
+/** Asks the child to stop by closing its stdin, and kills it if it has not exited in time. */
+function stopChild(child: ChildProcess): Promise<void> {
+	return new Promise((resolveStop) => {
+		if (child.exitCode !== null || child.signalCode !== null) return resolveStop();
+		const killTimer = setTimeout(() => child.kill('SIGKILL'), STOP_TIMEOUT_MS);
+		child.once('exit', () => {
+			clearTimeout(killTimer);
+			resolveStop();
+		});
+		child.stdin?.end();
 	});
 }
 
@@ -81,21 +106,24 @@ async function waitFor(predicate: () => boolean, timeoutMs: number): Promise<voi
 const nativeFetch = globalThis.fetch;
 const sessions: DeviceSession[] = [];
 let stack: RealDeviceStack;
+let stopStack: () => Promise<void> = () => Promise.resolve();
 
 beforeAll(async () => {
-	stack = await startRealDeviceStack();
 	vi.stubGlobal('fetch', (input: string | URL | Request, init?: RequestInit) => {
 		if (typeof input === 'string' && input.startsWith('/')) {
 			return nativeFetch(`${stack.url}${input}`, init);
 		}
 		return nativeFetch(input, init);
 	});
+	stack = await startRealDeviceStack((stop) => {
+		stopStack = stop;
+	});
 });
 
 afterAll(async () => {
-	for (const session of sessions) session.dispose();
-	await stack.close();
 	vi.unstubAllGlobals();
+	for (const session of sessions) session.dispose();
+	await stopStack();
 });
 
 async function loadSession(peerPort: number): Promise<DeviceSession> {
