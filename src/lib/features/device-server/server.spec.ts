@@ -372,6 +372,49 @@ function sendRawHttpRequest(port: number, rawRequest: string): Promise<string> {
 	});
 }
 
+interface StalledBodyExchange {
+	/** The full response, or null when none arrived within `waitMs`. */
+	readonly response: string | null;
+	readonly elapsedMs: number;
+	/** Sends the withheld final byte of the body. */
+	finish(): void;
+}
+
+/** Sends a POST /api/write whose body lacks its final byte, then waits up to `waitMs` for a response. */
+function sendStalledWriteBody(
+	port: number,
+	body: string,
+	waitMs: number
+): Promise<StalledBodyExchange> {
+	return new Promise((resolveExchange, rejectExchange) => {
+		const socket = connect({ host: '127.0.0.1', port });
+		let data = '';
+		let startedAt = 0;
+		const finish = (): void => {
+			if (!socket.destroyed) socket.end(body.slice(-1));
+		};
+		const settle = (response: string | null): void => {
+			clearTimeout(failsafe);
+			resolveExchange({ response, elapsedMs: performance.now() - startedAt, finish });
+		};
+		const failsafe = setTimeout(() => settle(null), waitMs);
+		socket.on('connect', () => {
+			startedAt = performance.now();
+			socket.write(
+				`POST /api/write HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Type: application/json\r\n` +
+					`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body.slice(0, -1)}`
+			);
+		});
+		socket.on('data', (chunk: Buffer) => {
+			data += chunk.toString('utf8');
+			if (data.includes('\r\n\r\n') && data.includes('}')) settle(data);
+		});
+		socket.on('error', (error) => {
+			if (startedAt === 0) rejectExchange(error);
+		});
+	});
+}
+
 function waitUntil(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
 	return new Promise((resolveWait, rejectWait) => {
 		const started = Date.now();
@@ -405,25 +448,25 @@ describe.concurrent('device-server HTTP API and OGP acquisition', () => {
 			runHealthcheckCli(server.port)
 		]);
 
-		// Write bound = (8 queued + 1) x (connect/handshake + read boundary + OGP write), each one OGP
-		// timeout: 27 timeouts. Default timeout 2000 ms; `--timeout 750` below.
+		// Write bound = request body + (8 queued + 1) x (connect/handshake + read boundary + OGP write),
+		// each one OGP timeout: 28 timeouts. Default timeout 2000 ms; `--timeout 750` below.
 		expect(res.status).toBe(200);
 		expect(Effect.runSync(decodeDeviceHealth(await res.text()))).toEqual({
 			ok: true,
 			writable: true,
-			writeDeadlineMs: 54_000
+			writeDeadlineMs: 56_000
 		});
 		expect(roRes.status).toBe(200);
 		expect(Effect.runSync(decodeDeviceHealth(await roRes.text()))).toEqual({
 			ok: true,
 			writable: false,
-			writeDeadlineMs: 20_250
+			writeDeadlineMs: 21_000
 		});
 		expect(envRoRes.status).toBe(200);
 		expect(Effect.runSync(decodeDeviceHealth(await envRoRes.text()))).toEqual({
 			ok: true,
 			writable: false,
-			writeDeadlineMs: 54_000
+			writeDeadlineMs: 56_000
 		});
 		expect(okExit).toBe(0);
 
@@ -1083,6 +1126,41 @@ describe.concurrent('device-server HTTP API and OGP acquisition', () => {
 			detail: 'server-read-only'
 		});
 		expect(peer.commands).toEqual(['fpgarw 0x10 0x22']);
+	});
+
+	it('answers a stalled POST /api/write body with a timeout after one OGP window and never writes it', async () => {
+		const peer = await createMockOgpServer(1, (ctx) => {
+			const match = /^fpgarw 0x([0-9a-f]+) 0x([0-9a-f]+)$/.exec(ctx.commandText);
+			if (!match) return;
+			ctx.sendRaw(ackFrame(ctx.slot, 0));
+			ctx.sendRaw(printFrame(ctx.slot, `Register 0x${match[1]} = 0x${match[2]}`));
+		});
+		const timeoutMs = 300;
+		const server = await startTestServer(['--no-static', '--timeout', String(timeoutMs)]);
+		const body = (address: number): string =>
+			JSON.stringify({ host: '127.0.0.1', port: peer.port, slot: 1, address, value: 0xaa });
+
+		// The body budget is one OGP window; allow scheduling slack on top.
+		const stalled = await sendStalledWriteBody(server.port, body(0x04), timeoutMs + 1500);
+		expect(stalled.response).not.toBeNull();
+		expect(stalled.elapsedMs).toBeGreaterThanOrEqual(timeoutMs - 20);
+		expect(stalled.elapsedMs).toBeLessThan(timeoutMs + 700);
+		const [head = '', payload = ''] = (stalled.response ?? '').split('\r\n\r\n');
+		expect(head.split('\r\n')[0]).toBe('HTTP/1.1 504 Gateway Timeout');
+		expect(Effect.runSync(decodeDeviceErrorPayload(payload))).toEqual({ code: 'timeout' });
+
+		// The withheld byte arrives late; the request must not reach the device.
+		stalled.finish();
+		const complete = await fetch(`${server.url}/api/write`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: body(0x05)
+		});
+		expect(complete.status).toBe(200);
+		await new Promise((resolveWait) => setTimeout(resolveWait, timeoutMs));
+		expect(peer.commands.filter((command) => command.startsWith('fpgarw'))).toEqual([
+			'fpgarw 0x5 0xaa'
+		]);
 	});
 
 	it('executes FIFO write bursts in exact order, coalesces to 1 background capture, and returns 429 when queue exceeds 8', async () => {

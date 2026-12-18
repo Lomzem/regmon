@@ -378,41 +378,84 @@ function parseClientIdHeader(header: string | null): string | undefined {
 	return trimmed.slice(0, MAX_CLIENT_ID_LENGTH);
 }
 
-async function readBoundedBodyText(request: Request, maxBytes: number): Promise<string | null> {
+type BodyRead =
+	| { readonly kind: 'text'; readonly text: string }
+	| { readonly kind: 'invalid' }
+	| { readonly kind: 'timeout' };
+
+interface BodyChunk {
+	readonly done: boolean;
+	readonly value?: Uint8Array;
+}
+
+type BodyStep =
+	| { readonly kind: 'chunk'; readonly result: BodyChunk }
+	| { readonly kind: 'failed' }
+	| { readonly kind: 'timeout' };
+
+/**
+ * Reads at most `maxBytes` of the request body within `budgetMs`. Past the budget the reader is
+ * cancelled and the caller gets `timeout`, so a body that stalls cannot hold the request open.
+ */
+async function readBoundedBodyText(
+	request: Request,
+	maxBytes: number,
+	budgetMs: number
+): Promise<BodyRead> {
 	const rawLength = request.headers.get('content-length');
 	if (rawLength !== null) {
 		const declared = Number.parseInt(rawLength.trim(), 10);
-		if (Number.isFinite(declared) && declared > maxBytes) return null;
+		if (Number.isFinite(declared) && declared > maxBytes) return { kind: 'invalid' };
 	}
-	if (!request.body) return '';
+	if (!request.body) return { kind: 'text', text: '' };
 
 	const reader = request.body.getReader();
+	let budgetTimer: ReturnType<typeof setTimeout> | undefined;
+	const expired = new Promise<BodyStep>((resolve) => {
+		budgetTimer = setTimeout(() => resolve({ kind: 'timeout' }), budgetMs);
+	});
+	const read = await collectBody(() => reader.read(), maxBytes, expired);
+	clearTimeout(budgetTimer);
+	if (read.kind !== 'bytes') {
+		void reader.cancel().catch(() => undefined);
+		return read;
+	}
+	const decoded = Effect.runSync(Effect.either(Effect.try(() => UTF8_DECODER.decode(read.bytes))));
+	return Either.isRight(decoded) ? { kind: 'text', text: decoded.right } : { kind: 'invalid' };
+}
+
+async function collectBody(
+	readChunk: () => Promise<BodyChunk>,
+	maxBytes: number,
+	expired: Promise<BodyStep>
+): Promise<
+	{ readonly kind: 'bytes'; readonly bytes: Uint8Array } | Exclude<BodyRead, { kind: 'text' }>
+> {
 	const chunks: Uint8Array[] = [];
 	let total = 0;
-
 	for (;;) {
-		const step = await reader.read().then(
-			(value) => ({ ok: true as const, value }),
-			() => ({ ok: false as const })
-		);
-		if (!step.ok) return null;
-		if (step.value.done) break;
-		total += step.value.value.byteLength;
-		if (total > maxBytes) {
-			void reader.cancel().catch(() => undefined);
-			return null;
-		}
-		chunks.push(step.value.value);
+		const step = await Promise.race([
+			readChunk().then(
+				(result): BodyStep => ({ kind: 'chunk', result }),
+				(): BodyStep => ({ kind: 'failed' })
+			),
+			expired
+		]);
+		if (step.kind === 'timeout') return { kind: 'timeout' };
+		if (step.kind === 'failed') return { kind: 'invalid' };
+		const { done, value } = step.result;
+		if (done || value === undefined) break;
+		total += value.byteLength;
+		if (total > maxBytes) return { kind: 'invalid' };
+		chunks.push(value);
 	}
-
 	const combined = new Uint8Array(total);
 	let offset = 0;
 	for (const chunk of chunks) {
 		combined.set(chunk, offset);
 		offset += chunk.byteLength;
 	}
-	const decoded = Effect.runSync(Effect.either(Effect.try(() => UTF8_DECODER.decode(combined))));
-	return Either.isRight(decoded) ? decoded.right : null;
+	return { kind: 'bytes', bytes: combined };
 }
 
 function handleHealthRequest(
@@ -441,7 +484,8 @@ function handleHealthRequest(
 async function handleWriteRequest(
 	request: Request,
 	hub: TargetHub,
-	readOnly: boolean
+	readOnly: boolean,
+	bodyBudgetMs: number
 ): Promise<Response> {
 	if (request.method !== 'POST') {
 		return new Response('Method Not Allowed', {
@@ -463,12 +507,16 @@ async function handleWriteRequest(
 		return deviceErrorResponse({ code: 'invalid-target' });
 	}
 
-	const bodyText = await readBoundedBodyText(request, MAX_WRITE_BODY_BYTES);
-	if (bodyText === null) {
+	// The body budget is part of the advertised write bound; a request past it never reaches the queue.
+	const body = await readBoundedBodyText(request, MAX_WRITE_BODY_BYTES, bodyBudgetMs);
+	if (body.kind === 'timeout') {
+		return deviceErrorResponse({ code: 'timeout' });
+	}
+	if (body.kind === 'invalid') {
 		return deviceErrorResponse({ code: 'invalid-target' });
 	}
 
-	const parsed = Effect.runSync(Effect.either(decodeDeviceWriteRequest(bodyText)));
+	const parsed = Effect.runSync(Effect.either(decodeDeviceWriteRequest(body.text)));
 	if (Either.isLeft(parsed)) {
 		return deviceErrorResponse({ code: 'invalid-target' });
 	}
@@ -648,6 +696,7 @@ function handleApiRequest(
 	url: URL,
 	hub: TargetHub,
 	readOnly: boolean,
+	timeoutMs: number,
 	writeDeadlineMs: number,
 	heartbeatMs: number,
 	activeStreams: Set<() => void>
@@ -662,7 +711,7 @@ function handleApiRequest(
 		return handleStreamRequest(request, url, hub, heartbeatMs, activeStreams);
 	}
 	if (url.pathname === '/api/write') {
-		return handleWriteRequest(request, hub, readOnly);
+		return handleWriteRequest(request, hub, readOnly, timeoutMs);
 	}
 	return jsonResponse({ code: 'not-found' }, 404);
 }
@@ -697,6 +746,7 @@ export function startDeviceServer(config: DeviceServerConfig): DeviceServerHandl
 					url,
 					hub,
 					readOnly,
+					config.timeoutMs,
 					writeDeadlineMs,
 					config.sseHeartbeatMs,
 					activeStreams

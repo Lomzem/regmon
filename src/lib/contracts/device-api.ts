@@ -25,8 +25,10 @@ export const WRITE_TRANSPORT_MARGIN_MS = 1000;
 
 /**
  * The longest a register write can take on a server whose OGP timeout is `timeoutMs`, from the
- * moment it accepts the request to its reply. Each of the up to `MAX_PENDING_WRITES_PER_TARGET`
- * writes in the target's queue, plus one for slack, is charged one window each for:
+ * moment its HTTP handler starts to its reply. The request body gets one window; past it the
+ * server answers `timeout` and the write never enters the queue. Then each of the up to
+ * `MAX_PENDING_WRITES_PER_TARGET` writes in the target's queue, plus one for slack, is charged
+ * one window each for:
  * - connect and handshake: a write's own timer covers them, and a write timeout closes the
  *   connection, so every later queued write can pay a new one;
  * - the register-read boundary: only the first write of a queue run waits for a read in flight,
@@ -36,10 +38,14 @@ export const WRITE_TRANSPORT_MARGIN_MS = 1000;
  * timeout for a server that does not.
  */
 export function deviceWriteBoundMs(timeoutMs: number): number {
+	const bodyWindowMs = timeoutMs;
 	const connectWindowMs = timeoutMs;
 	const readBoundaryMs = timeoutMs;
 	const writeMs = timeoutMs;
-	return (MAX_PENDING_WRITES_PER_TARGET + 1) * (connectWindowMs + readBoundaryMs + writeMs);
+	return (
+		bodyWindowMs +
+		(MAX_PENDING_WRITES_PER_TARGET + 1) * (connectWindowMs + readBoundaryMs + writeMs)
+	);
 }
 
 export const DEVICE_WRITE_BOUND_MIN_MS = deviceWriteBoundMs(DEVICE_TIMEOUT_MIN_MS);
