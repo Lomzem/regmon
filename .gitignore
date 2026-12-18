@@ -6,6 +6,7 @@ node_modules
 .wrangler
 /.svelte-kit
 /build
+/.cache
 dist/
 
 .DS_Store

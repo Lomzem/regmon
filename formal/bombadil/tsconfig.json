@@ -1,0 +1,19 @@
+{
+	"compilerOptions": {
+		"target": "esnext",
+		"module": "esnext",
+		"moduleResolution": "bundler",
+		"strict": true,
+		"noEmit": true,
+		"skipLibCheck": true,
+		"lib": ["esnext", "dom", "dom.iterable"],
+		"types": [],
+		"paths": {
+			"@antithesishq/bombadil": ["./vendor/@antithesishq/bombadil/index.d.ts"],
+			"@antithesishq/bombadil/internal": ["./vendor/@antithesishq/bombadil/internal.d.ts"],
+			"@antithesishq/bombadil/actions": ["./vendor/@antithesishq/bombadil/actions.d.ts"],
+			"@antithesishq/bombadil/browser": ["./vendor/@antithesishq/bombadil/browser/index.d.ts"]
+		}
+	},
+	"include": ["./*.ts"]
+}

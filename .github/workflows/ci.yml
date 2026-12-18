@@ -62,8 +62,56 @@ jobs:
       - name: Run thorough CI
         run: bun run ci:thorough
 
+  formal-ci:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.5'
+      - name: Set up Java for TLC
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Cache Bun packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bun-
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-playwright-
+      - name: Cache pinned formal tools
+        uses: actions/cache@v4
+        with:
+          path: |
+            .cache/formal/tla2tools-1.8.0.jar
+            .cache/formal/bombadil-0.9.0-x86_64-linux
+          key: ${{ runner.os }}-formal-${{ hashFiles('tools/ci-formal.ts') }}
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Install Playwright Chromium and system dependencies
+        run: bunx playwright install --with-deps chromium
+      - name: Run formal CI
+        run: bun run ci:formal
+      - name: Upload formal logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: formal-logs
+          path: .cache/formal/out
+
   docker:
-    needs: [fast-ci, thorough-ci]
+    needs: [fast-ci, thorough-ci, formal-ci]
     runs-on: ubuntu-latest
     permissions:
       contents: read
