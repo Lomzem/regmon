@@ -258,11 +258,13 @@ async function runBombadil(options: Options): Promise<boolean> {
 			join(options.outDir, 'bombadil.log')
 		);
 		const seconds = ((performance.now() - started) / 1000).toFixed(1);
-		const passed = exitCode === 0;
 		const silentHits = silent.connectionCount();
 		const responsiveHits = responsive.connectionCount();
+		// A run that never reached both peers proves nothing, even if every property held.
+		const reachedPeers = silentHits > 0 && responsiveHits > 0;
+		const passed = exitCode === 0 && reachedPeers;
 		console.log(
-			`[${passed ? 'PASS' : 'FAIL'}] bombadil exit=${exitCode} in ${seconds}s (silent target ${silentHits} TCP, responsive target ${responsiveHits} TCP)`
+			`[${passed ? 'PASS' : 'FAIL'}] bombadil exit=${exitCode} in ${seconds}s (silent target ${silentHits} TCP, responsive target ${responsiveHits} TCP${reachedPeers ? '' : '; a peer was never reached'})`
 		);
 		if (!passed) process.stdout.write(output.slice(-4000));
 		return passed;

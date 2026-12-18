@@ -8,24 +8,34 @@ import {
 } from '@antithesishq/bombadil/browser';
 
 const STOP_ACTIONS = ['Cancel', 'Disconnect'];
+const RESPONSIVE_HOST = '127.0.0.1';
+/** sessionStorage key for the scripted opening phase; the app never reads it. */
+const SCRIPT_KEY = 'regmon-bombadil-script';
 
-const ui = extract(({ document }) => {
-	const fields = [
-		'input[aria-label="Host"]',
-		'input[aria-label="Slot"]',
-		'select[aria-label="Serial port"]'
-	]
-		.map((selector) => document.querySelector<HTMLInputElement | HTMLSelectElement>(selector))
-		.filter((field) => field !== null);
+const ui = extract(({ document, window }) => {
+	const field = (selector: string) =>
+		document.querySelector<HTMLInputElement | HTMLSelectElement>(selector);
+	const host = field('input[aria-label="Host"]');
+	const slot = field('input[aria-label="Slot"]');
+	const serialPort = field('select[aria-label="Serial port"]');
+	const settingsPort = field('input[aria-label="Port"]');
+	const fields = [host, slot, serialPort, settingsPort].filter((entry) => entry !== null);
 	const action = document.querySelector<HTMLButtonElement>('[data-testid="session-action"]');
-	const status =
-		document.querySelector('[data-testid="session-status"]')?.textContent?.trim() ?? '';
+	const statusNode = document.querySelector('[data-testid="session-status"]');
+	const status = statusNode?.textContent?.trim() ?? '';
 	return {
-		locked: fields.some((field) => field.disabled),
-		editable: fields.length > 0 && fields.every((field) => !field.disabled),
+		mounted:
+			statusNode !== null &&
+			action !== null &&
+			((host !== null && slot !== null) || serialPort !== null),
+		locked: fields.some((entry) => entry.disabled),
+		editable: fields.length > 0 && fields.every((entry) => !entry.disabled),
+		host: host?.value ?? '',
 		action: action?.textContent?.trim() ?? '',
 		actionEnabled: action !== null && !action.disabled,
-		failed: !['', 'Idle', 'Connecting', 'Connected'].includes(status)
+		status,
+		failed: !['', 'Idle', 'Connecting', 'Connected'].includes(status),
+		script: window.sessionStorage.getItem(SCRIPT_KEY) ?? ''
 	};
 });
 
@@ -39,6 +49,18 @@ const sessionAction = extract(({ document }) => {
 		point: { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
 	};
 });
+
+/** The status, the session button, and the current transport's target fields are always on the page. */
+export const requiredControls = always(() => ui.current.mounted);
+
+/**
+ * The scripted opening phase reaches its end: the URL target (a silent peer) times out, the Host is
+ * edited to the responsive peer, that connect goes live, and Disconnect stops it.
+ */
+export const openingPhaseCompletes = eventually(() => ui.current.script === 'done').within(
+	30,
+	'seconds'
+);
 
 export const lockedTargetHasStopAction = always(
 	() => !ui.current.locked || (STOP_ACTIONS.includes(ui.current.action) && ui.current.actionEnabled)
@@ -84,6 +106,38 @@ const switchTransport = registerCustomAction(
 	}
 );
 
+const scriptStep = registerCustomAction(
+	'scriptStep',
+	async (document: Document, window: Window, step: string, key: string, host: string) => {
+		if (step === 'edited') {
+			const field = document.querySelector<HTMLInputElement>('input[aria-label="Host"]');
+			if (field === null || field.disabled) return;
+			field.focus();
+			Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(field, host);
+			field.dispatchEvent(new Event('input', { bubbles: true }));
+			field.blur();
+		} else {
+			const button = document.querySelector<HTMLButtonElement>('[data-testid="session-action"]');
+			if (button === null || button.disabled) return;
+			button.click();
+		}
+		window.sessionStorage.setItem(key, step);
+	}
+);
+
+/** The next scripted opening step, derived from the page so each step runs once and in order. */
+function openingStep(): ReturnType<typeof scriptStep> | 'Wait' {
+	const { script, action, status, host, editable } = ui.current;
+	const step = (name: string) => scriptStep(name, SCRIPT_KEY, RESPONSIVE_HOST);
+	if (script === '' && action === 'Retry' && editable) return step('edited');
+	const canStart = action === 'Retry' || action === 'Connect';
+	if (script === 'edited' && host === RESPONSIVE_HOST && canStart) return step('connecting');
+	if (script === 'connecting' && status === 'Connected' && action === 'Disconnect') {
+		return step('done');
+	}
+	return 'Wait';
+}
+
 const lifecycleButton = actions(() =>
 	sessionAction.current === null ? [] : [{ Click: sessionAction.current }]
 );
@@ -99,9 +153,14 @@ const transport = actions(() => [switchTransport('Network'), switchTransport('Se
 
 const wait = actions(() => ['Wait']);
 
-export const lifecycleActions = weighted([
+const randomActions = weighted([
 	[6, lifecycleButton],
 	[3, editTarget],
 	[1, transport],
 	[2, wait]
+]);
+
+export const lifecycleActions = weighted([
+	[1, actions(() => [openingStep()]).when(() => ui.current.script !== 'done')],
+	[1, randomActions.when(() => ui.current.script === 'done')]
 ]);
