@@ -7,7 +7,6 @@ import {
 	HEADER_CLIENT_ID,
 	HEADER_SNAPSHOT_CAPTURED_AT,
 	HEADER_SNAPSHOT_SEQ,
-	deviceWriteDeadlineMs,
 	encodeSnapshotBase64,
 	encodeSseEvent,
 	type StreamEvent
@@ -179,6 +178,15 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1500): Promise<void
 		await new Promise((resolve) => setTimeout(resolve, 10));
 	}
 	throw new Error('Timed out waiting for condition');
+}
+
+/** Polls on the I/O loop, for use while fake timers own `setTimeout`. */
+async function waitForIo(predicate: () => boolean, maxTurns = 10_000): Promise<void> {
+	for (let turn = 0; turn < maxTurns; turn += 1) {
+		if (predicate()) return;
+		await new Promise((resolve) => setImmediate(resolve));
+	}
+	throw new Error('Condition not met on the I/O loop');
 }
 
 function makeSnapshot(seed: number): Uint8Array {
@@ -1297,8 +1305,9 @@ describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and re
 		expect(session.hasPendingWrite(0x05)).toBe(false);
 	});
 
-	it('gives an unanswered register write its own deadline, then releases the address with a timeout outcome', async () => {
+	it('gives a register write its own deadline from the advertised write bound, then releases the address', async () => {
 		let healthServed = false;
+		let answerWrites = false;
 		const server = await startMockApiServer({
 			onHealth: (_req, res) => {
 				res.on('finish', () => {
@@ -1316,7 +1325,21 @@ describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and re
 					data: encodeSnapshotBase64(makeSnapshot(0x10))
 				});
 			},
-			onWrite: () => undefined
+			onWrite: (request, res) => {
+				if (!answerWrites) return;
+				const payload = JSON.parse(request.body) as { address: number; value: number };
+				res.writeHead(200, { 'Content-Type': 'application/json' });
+				res.end(
+					JSON.stringify({
+						address: payload.address,
+						requested: payload.value,
+						reported: payload.value,
+						seq: 2,
+						at: 2000,
+						raw: 'Register 0x04 = 0xBB\n'
+					})
+				);
+			}
 		});
 		activeServers.push(server);
 		installRelativeApiFetch(server.baseUrl);
@@ -1332,25 +1355,34 @@ describe('DeviceSession network HTTP/SSE lifecycle, disconnected refresh, and re
 		await waitFor(() => healthServed && session.lifecycle.kind === 'live');
 		await session.disconnect();
 
-		const deadlineMs = deviceWriteDeadlineMs(1_900);
-		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'], shouldAdvanceTime: true });
+		// The advertised bound (1900 ms) plus the 1000 ms transport margin.
+		const deadlineMs = 2_900;
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 		const write = session.writeRegister(0x04, 0xaa, 0xff);
-		await waitFor(() => server.writeRequests.length === 1);
-		expect(session.hasPendingWrite(0x04)).toBe(true);
+		await waitForIo(() => server.writeRequests.length === 1);
 
-		await vi.advanceTimersByTimeAsync(deadlineMs);
-		await waitFor(() => !session.hasPendingWrite(0x04));
+		await vi.advanceTimersByTimeAsync(deadlineMs - 1);
+		expect(session.hasPendingWrite(0x04)).toBe(true);
+		expect(session.getWriteOutcome(0x04)).toBeNull();
+
+		await vi.advanceTimersByTimeAsync(1);
+		await waitForIo(() => !session.hasPendingWrite(0x04));
 		await expect(write).resolves.toMatchObject({ status: 'error', error: { code: 'timeout' } });
 		expect(session.getWriteOutcome(0x04)).toMatchObject({
 			status: 'error',
 			error: { code: 'timeout' }
 		});
-		expect(session.hasPendingWrite(0x04)).toBe(false);
 		expect(session.frame.read(0x04)).toBe(0x14);
 
-		void session.writeRegister(0x04, 0xbb, 0xff);
-		await waitFor(() => server.writeRequests.length === 2);
+		// An explicit retry is sent rather than refused as busy; once answered it leaves no timer.
+		answerWrites = true;
+		const retry = session.writeRegister(0x04, 0xbb, 0xff);
 		expect(session.hasPendingWrite(0x04)).toBe(true);
+		await expect(retry).resolves.toMatchObject({ status: 'ok', reported: 0xbb });
+		expect(server.writeRequests).toHaveLength(2);
+		expect(session.hasPendingWrite(0x04)).toBe(false);
+		expect(session.frame.read(0x04)).toBe(0xbb);
+		expect(vi.getTimerCount()).toBe(0);
 		vi.useRealTimers();
 	});
 
